@@ -1545,12 +1545,57 @@ pub async fn ws_handler(
         }))
 }
 
+/// Grace period before removing a disconnected user from Music Listen Together rooms so a
+/// brief mobile signal drop does not cost the host role or pause a solo room.
+pub const MUSIC_PARTY_DISCONNECT_GRACE: Duration = Duration::from_secs(60);
+
+/// Waits `grace` and removes `user_id` from Music Listen Together rooms only if this timer was
+/// not superseded/cancelled by a reconnect and the user still has no active hub WebSocket
+/// connection. Sign-out, bans, and access removal stay immediate.
+pub(crate) fn schedule_music_party_disconnect_leave(
+    state: Arc<AppState>,
+    user_id: String,
+    grace: Duration,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    let gen = state.music.party.begin_disconnect_leave(&user_id);
+    let state_for_task = Arc::clone(&state);
+    let uid_for_task = user_id.clone();
+    let join_handle = handle.spawn(async move {
+        tokio::time::sleep(grace).await;
+        if state_for_task
+            .music
+            .party
+            .finish_disconnect_leave(&uid_for_task, gen)
+            && !state_for_task.chat.has_user_connections(&uid_for_task)
+        {
+            state_for_task
+                .music
+                .leave_all_parties_and_broadcast(&state_for_task.chat, &uid_for_task);
+        }
+    });
+    state
+        .music
+        .party
+        .attach_disconnect_abort_handle(&user_id, gen, join_handle.abort_handle());
+    Some(join_handle)
+}
+
 /// Removes a disconnected user from all Tube watch parties once their final WebSocket closes
 /// (must be declared BEFORE `_user_conn_guard` so reverse drop order runs this after the
 /// connection is removed from `ChatHub::user_conns`).
+/// Music rooms follow after [`MUSIC_PARTY_DISCONNECT_GRACE`], cancelling any prior pending timer
+/// on reconnect.
 struct TubePartyDisconnectGuard {
     user_id: String,
     state: Arc<AppState>,
+}
+
+impl TubePartyDisconnectGuard {
+    fn new(user_id: String, state: Arc<AppState>) -> Self {
+        state.music.party.cancel_disconnect_leave(&user_id);
+        Self { user_id, state }
+    }
 }
 
 impl Drop for TubePartyDisconnectGuard {
@@ -1559,6 +1604,11 @@ impl Drop for TubePartyDisconnectGuard {
             self.state
                 .tube
                 .leave_all_parties_and_broadcast(&self.state.chat, &self.user_id);
+            let _ = schedule_music_party_disconnect_leave(
+                Arc::clone(&self.state),
+                self.user_id.clone(),
+                MUSIC_PARTY_DISCONNECT_GRACE,
+            );
         }
     }
 }
@@ -1566,10 +1616,7 @@ impl Drop for TubePartyDisconnectGuard {
 async fn handle_ws(state: Arc<AppState>, mut auth: AuthUser, mut socket: WebSocket) {
     let uid = auth.session.user.id.clone();
     let conn_id = state.chat.next_connection_id();
-    let _tube_party_guard = TubePartyDisconnectGuard {
-        user_id: uid.clone(),
-        state: Arc::clone(&state),
-    };
+    let _tube_party_guard = TubePartyDisconnectGuard::new(uid.clone(), Arc::clone(&state));
     let (_presence_guard, online) = state.chat.register_connection(auth.session.user.clone());
     let (_user_conn_guard, mut user_rx, mut close_rx) = state.chat.register_user_channel(
         &uid,

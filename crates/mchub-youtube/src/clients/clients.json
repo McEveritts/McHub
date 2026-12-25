@@ -142,6 +142,37 @@
       "needs_pot": true,
       "supports_made_for_kids": true,
       "supports_hls": false
+    },
+    {
+      "key": "web_remix",
+      "role": "metadata",
+      "client_name": "WEB_REMIX",
+      "client_version": "1.20261222.01.00",
+      "innertube_client_id": 67,
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+      "origin": "https://music.youtube.com",
+      "referer": "https://music.youtube.com/",
+      "platform": "DESKTOP",
+      "use_music_host": true,
+      "needs_js": false,
+      "needs_pot": false,
+      "supports_made_for_kids": false,
+      "supports_hls": false
+    },
+    {
+      "key": "android_music",
+      "role": "metadata",
+      "client_name": "ANDROID_MUSIC",
+      "client_version": "7.21.50",
+      "innertube_client_id": 21,
+      "user_agent": "com.google.android.apps.youtube.music/7.21.50 (Linux; U; Android 14) gzip",
+      "origin": "https://music.youtube.com",
+      "referer": "https://music.youtube.com/",
+      "use_music_host": true,
+      "needs_js": false,
+      "needs_pot": false,
+      "supports_made_for_kids": false,
+      "supports_hls": false
     }
   ]
 }

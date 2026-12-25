@@ -11,6 +11,7 @@ use crate::error::{ApiError, ApiResult};
 use anyhow::Context;
 use bytes::Bytes;
 use mchub_models::{TubeClientHealthEntry, TubeVideoKind, TubeVideoSummary};
+use mchub_youtube::music::RawTrack;
 use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -23,7 +24,16 @@ use std::time::{Duration, SystemTime};
 
 pub const TUBE_CACHE_FILE_NAME: &str = "tube-cache.sqlite";
 pub const TUBE_THUMB_DIR_NAME: &str = "tube-thumbs";
-const CACHE_SCHEMA_VERSION: i64 = 1;
+const CACHE_SCHEMA_VERSION: i64 = 2;
+
+/// `player_cache.client` namespace used for persisted audio-only extractions.
+pub const AUDIO_PLAYER_CACHE_CLIENT: &str = "audio";
+/// Maximum entries kept in `music_kv_cache`.
+pub const MUSIC_KV_MAX_ENTRIES: usize = 4_000;
+/// Maximum total payload bytes kept in `music_kv_cache` (64 MiB).
+pub const MUSIC_KV_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum single payload accepted into `music_kv_cache` (4 MiB).
+pub const MUSIC_KV_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Max cached feed videos kept per channel.
 pub const FEED_MAX_VIDEOS_PER_CHANNEL: usize = 30;
@@ -56,7 +66,7 @@ const RELATED_MAX_AGE_SECS: i64 = 120 * 86_400;
 const RELATED_MAX_SOURCES: i64 = 5_000;
 const KNOWN_MAX_VIDEOS: i64 = 60_000;
 
-const CACHE_TABLES: [&str; 14] = [
+const CACHE_TABLES: [&str; 15] = [
     "visitor_session",
     "player_cache",
     "player_js",
@@ -68,6 +78,7 @@ const CACHE_TABLES: [&str; 14] = [
     "tube_videos",
     "tube_branding_cache",
     "tube_channel_kinds",
+    "music_kv_cache",
     "tube_known_videos",
     "tube_related_sources",
     "tube_related_edges",
@@ -171,6 +182,14 @@ CREATE TABLE IF NOT EXISTS tube_channel_kinds (
     next_attempt_at INTEGER NOT NULL DEFAULT 0,
     checked_at INTEGER
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS music_kv_cache (
+    cache_key TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_music_kv_cache_expires ON music_kv_cache(expires_at);
 CREATE TABLE IF NOT EXISTS tube_known_videos (
     video_id TEXT PRIMARY KEY,
     channel_id TEXT NOT NULL,
@@ -432,6 +451,7 @@ pub struct CachePruneStats {
     pub jsc_results: usize,
     pub videos: usize,
     pub branding: usize,
+    pub music_kv: usize,
     pub related_sources: usize,
 }
 
@@ -574,6 +594,45 @@ pub struct TubeCache {
     pool: Pool<SqliteConnectionManager>,
     path: PathBuf,
     warm_poll_secs: i64,
+    seen_songs: Arc<Mutex<SeenSongs>>,
+    kv_writes: Arc<AtomicU64>,
+}
+
+/// Songs met in recently loaded Music pages, so that saving one needs no request to YouTube.
+/// When the newer half is full it becomes the older half, and the songs before it are dropped.
+#[derive(Default)]
+struct SeenSongs {
+    newer: HashMap<String, RawTrack>,
+    older: HashMap<String, RawTrack>,
+}
+
+/// How many writes to `music_kv_cache` pass between two checks of its size.
+const KV_WRITES_PER_SIZE_CHECK: u64 = 16;
+
+/// Songs per half of [`SeenSongs`].
+const SEEN_SONGS_HALF: usize = 5_000;
+
+impl SeenSongs {
+    fn get(&self, video_id: &str) -> Option<&RawTrack> {
+        self.newer
+            .get(video_id)
+            .or_else(|| self.older.get(video_id))
+    }
+
+    fn put(&mut self, song: &RawTrack) {
+        if song.title.trim().is_empty() || song.artists.is_empty() || song.thumbnails.is_empty() {
+            return;
+        }
+        // Keep the entry that knows more: only some pages name the year.
+        let known = self.newer.get(&song.video_id);
+        if known.is_some_and(|k| k.year.is_some() || song.year.is_none()) {
+            return;
+        }
+        if self.newer.len() >= SEEN_SONGS_HALF {
+            self.older = std::mem::take(&mut self.newer);
+        }
+        self.newer.insert(song.video_id.clone(), song.clone());
+    }
 }
 
 impl TubeCache {
@@ -600,6 +659,8 @@ impl TubeCache {
             pool,
             path: path.to_path_buf(),
             warm_poll_secs: POLL_WARM_SECS,
+            seen_songs: Arc::default(),
+            kv_writes: Arc::default(),
         };
         cache.init_schema()?;
         crate::db::tighten_db_file_permissions(path);
@@ -619,6 +680,26 @@ impl TubeCache {
         &self.path
     }
 
+    /// Remembers the details of `songs` for [`Self::seen_song`].
+    pub fn note_seen_songs<'a>(&self, songs: impl IntoIterator<Item = &'a RawTrack>) {
+        let mut seen = self
+            .seen_songs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for song in songs {
+            seen.put(song);
+        }
+    }
+
+    /// Details of a song that was part of a recently loaded page.
+    pub fn seen_song(&self, video_id: &str) -> Option<RawTrack> {
+        self.seen_songs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(video_id)
+            .cloned()
+    }
+
     pub(super) fn conn(&self) -> ApiResult<PooledConnection<SqliteConnectionManager>> {
         self.pool.get().map_err(ApiError::from)
     }
@@ -629,7 +710,11 @@ impl TubeCache {
             .get()
             .context("Failed to acquire tube cache connection")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != 0 && version != CACHE_SCHEMA_VERSION {
+        if version == 1 {
+            // Additive v1 -> v2 upgrade: preserves existing v1 cache rows while
+            // creating the new `music_kv_cache` table and index below.
+            tracing::info!("Upgrading ephemeral tube cache schema from v1 to v2");
+        } else if version != 0 && version != CACHE_SCHEMA_VERSION {
             tracing::warn!(
                 found = version,
                 expected = CACHE_SCHEMA_VERSION,
@@ -730,6 +815,187 @@ impl TubeCache {
             |r| r.get(0),
         )?;
         Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    // ----- generic music response cache (`music_kv_cache`) -----------------------------------
+
+    /// Returns a fresh cached Music response payload for `cache_key`.
+    pub fn get_music_kv(&self, cache_key: &str) -> ApiResult<Option<String>> {
+        self.get_music_kv_at(cache_key, super::now_unix())
+    }
+
+    /// Deterministic-clock variant of [`Self::get_music_kv`].
+    pub fn get_music_kv_at(&self, cache_key: &str, now: i64) -> ApiResult<Option<String>> {
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(
+                "SELECT payload_json FROM music_kv_cache
+                 WHERE cache_key = ?1 AND expires_at > ?2",
+                params![cache_key, now],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Stores a Music response payload in `music_kv_cache` with `ttl`, enforcing
+    /// the entry-size and total-cache caps. Zero-TTL or oversized payloads are
+    /// skipped cleanly without failing the caller.
+    pub fn put_music_kv(
+        &self,
+        cache_key: &str,
+        kind: &str,
+        payload_json: &str,
+        ttl: Duration,
+    ) -> ApiResult<()> {
+        self.put_music_kv_at(cache_key, kind, payload_json, ttl, super::now_unix())
+    }
+
+    /// Deterministic-clock variant of [`Self::put_music_kv`].
+    pub fn put_music_kv_at(
+        &self,
+        cache_key: &str,
+        kind: &str,
+        payload_json: &str,
+        ttl: Duration,
+        now: i64,
+    ) -> ApiResult<()> {
+        let ttl_secs = i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX);
+        if cache_key.trim().is_empty()
+            || kind.trim().is_empty()
+            || ttl_secs <= 0
+            || payload_json.len() > MUSIC_KV_MAX_ENTRY_BYTES
+        {
+            return Ok(());
+        }
+        let expires_at = now.saturating_add(ttl_secs);
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT INTO music_kv_cache (cache_key, kind, payload_json, expires_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                 kind = excluded.kind,
+                 payload_json = excluded.payload_json,
+                 expires_at = excluded.expires_at,
+                 updated_at = excluded.updated_at",
+            params![cache_key, kind, payload_json, expires_at, now],
+        )?;
+        // Adding up all sizes reads the whole table, so only some writes do it.
+        let writes = self.kv_writes.fetch_add(1, Ordering::Relaxed);
+        if !writes.is_multiple_of(KV_WRITES_PER_SIZE_CHECK) {
+            return Ok(());
+        }
+        let (count, total_bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0)
+             FROM music_kv_cache",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if usize::try_from(count).unwrap_or(0) > MUSIC_KV_MAX_ENTRIES
+            || usize::try_from(total_bytes).unwrap_or(0) > MUSIC_KV_MAX_TOTAL_BYTES
+        {
+            drop(conn);
+            let _ = self.prune_music_kv(now)?;
+        }
+        Ok(())
+    }
+
+    /// Removes one cached entry from `music_kv_cache`.
+    pub fn delete_music_kv(&self, cache_key: &str) -> ApiResult<bool> {
+        Ok(self.conn()?.execute(
+            "DELETE FROM music_kv_cache WHERE cache_key = ?1",
+            params![cache_key],
+        )? > 0)
+    }
+
+    /// Purges all `music_kv_cache` entries (or only those of `kind`).
+    pub fn clear_music_kv(&self, kind: Option<&str>) -> ApiResult<usize> {
+        let conn = self.conn()?;
+        let removed = match kind {
+            Some(k) => conn.execute("DELETE FROM music_kv_cache WHERE kind = ?1", params![k])?,
+            None => conn.execute("DELETE FROM music_kv_cache", [])?,
+        };
+        Ok(removed)
+    }
+
+    /// Number of unexpired entries in `music_kv_cache`.
+    pub fn count_music_kv(&self, now: i64) -> ApiResult<usize> {
+        let n: i64 = self.conn()?.query_row(
+            "SELECT COUNT(*) FROM music_kv_cache WHERE expires_at > ?1",
+            params![now],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Total payload bytes stored in `music_kv_cache`.
+    pub fn music_kv_bytes(&self) -> ApiResult<usize> {
+        let n: i64 = self.conn()?.query_row(
+            "SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) FROM music_kv_cache",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    /// Prunes expired `music_kv_cache` rows and trims the oldest entries to
+    /// enforce [`MUSIC_KV_MAX_ENTRIES`] and [`MUSIC_KV_MAX_TOTAL_BYTES`].
+    pub fn prune_music_kv(&self, now: i64) -> ApiResult<usize> {
+        self.prune_music_kv_with_limits(now, MUSIC_KV_MAX_ENTRIES, MUSIC_KV_MAX_TOTAL_BYTES)
+    }
+
+    /// Prunes `music_kv_cache` against explicit entry and byte caps.
+    pub fn prune_music_kv_with_limits(
+        &self,
+        now: i64,
+        max_entries: usize,
+        max_total_bytes: usize,
+    ) -> ApiResult<usize> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut removed = tx.execute(
+            "DELETE FROM music_kv_cache WHERE expires_at <= ?1",
+            params![now],
+        )?;
+        let max_entries_i64 = i64::try_from(max_entries).unwrap_or(i64::MAX);
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM music_kv_cache", [], |r| r.get(0))?;
+        if count > max_entries_i64 {
+            let excess = count - max_entries_i64;
+            removed += tx.execute(
+                "DELETE FROM music_kv_cache WHERE cache_key IN (
+                     SELECT cache_key FROM music_kv_cache
+                     ORDER BY updated_at ASC, expires_at ASC, cache_key ASC
+                     LIMIT ?1
+                 )",
+                params![excess],
+            )?;
+        }
+        let mut total_bytes: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) FROM music_kv_cache",
+            [],
+            |r| r.get(0),
+        )?;
+        let max_bytes_i64 = i64::try_from(max_total_bytes).unwrap_or(i64::MAX);
+        if total_bytes > max_bytes_i64 {
+            let victims: Vec<(String, i64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT cache_key, LENGTH(CAST(payload_json AS BLOB))
+                     FROM music_kv_cache
+                     ORDER BY updated_at ASC, expires_at ASC, cache_key ASC",
+                )?;
+                let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<Result<Vec<_>, _>>()?
+            };
+            let mut del = tx.prepare("DELETE FROM music_kv_cache WHERE cache_key = ?1")?;
+            for (key, sz) in victims {
+                if total_bytes <= max_bytes_i64 {
+                    break;
+                }
+                removed += del.execute(params![key])?;
+                total_bytes = total_bytes.saturating_sub(sz);
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     // ----- player JS -------------------------------------------------------------------------
@@ -1852,6 +2118,8 @@ impl TubeCache {
              )",
             params![now - RELATED_MAX_AGE_SECS, KNOWN_MAX_VIDEOS],
         )?;
+        drop(conn);
+        stats.music_kv = self.prune_music_kv(now)?;
         Ok(stats)
     }
 
@@ -2796,5 +3064,147 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn upgrades_v1_cache_without_losing_data_and_rebuilds_unknown_version() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join(TUBE_CACHE_FILE_NAME);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE visitor_session (
+                     id INTEGER PRIMARY KEY CHECK (id = 1),
+                     visitor_data TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE player_cache (
+                     video_id TEXT NOT NULL,
+                     client TEXT NOT NULL,
+                     payload_json TEXT NOT NULL,
+                     expires_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL,
+                     PRIMARY KEY (video_id, client)
+                 ) WITHOUT ROWID;
+                 INSERT INTO visitor_session (id, visitor_data, updated_at)
+                     VALUES (1, 'CgtWMVZpc2l0b3I', 100);
+                 INSERT INTO player_cache (video_id, client, payload_json, expires_at, updated_at)
+                     VALUES ('phLb_SoPBlA', 'audio', '{\"ok\":true}', 9999, 100);
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let upgraded = TubeCache::open_at(&db_path).expect("v1 -> v2 upgrade succeeds");
+        let version: i64 = upgraded
+            .conn()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CACHE_SCHEMA_VERSION);
+        assert_eq!(
+            upgraded.get_visitor_data(1000, 150).unwrap(),
+            Some(("CgtWMVZpc2l0b3I".to_string(), 100))
+        );
+        assert_eq!(
+            upgraded
+                .get_player("phLb_SoPBlA", AUDIO_PLAYER_CACHE_CLIENT, 200)
+                .unwrap()
+                .as_deref(),
+            Some("{\"ok\":true}")
+        );
+        upgraded
+            .put_music_kv_at(
+                "album:MPREb_1",
+                "album",
+                "{\"title\":\"GNX\"}",
+                Duration::from_secs(600),
+                200,
+            )
+            .unwrap();
+        assert_eq!(
+            upgraded
+                .get_music_kv_at("album:MPREb_1", 250)
+                .unwrap()
+                .as_deref(),
+            Some("{\"title\":\"GNX\"}")
+        );
+        drop(upgraded);
+
+        // Unknown future schema version rebuilds cleanly without failing startup.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        let rebuilt = TubeCache::open_at(&db_path).expect("unknown version rebuilds");
+        let version: i64 = rebuilt
+            .conn()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CACHE_SCHEMA_VERSION);
+        assert_eq!(rebuilt.get_music_kv_at("album:MPREb_1", 250).unwrap(), None);
+    }
+
+    #[test]
+    fn music_kv_cache_roundtrip_expiry_and_size_cap_pruning() {
+        let (_dir, cache) = temp_cache();
+        cache
+            .put_music_kv_at(
+                "k1",
+                "search",
+                &"a".repeat(100),
+                Duration::from_secs(60),
+                1_000,
+            )
+            .unwrap();
+        cache
+            .put_music_kv_at(
+                "k2",
+                "album",
+                &"b".repeat(100),
+                Duration::from_secs(600),
+                1_010,
+            )
+            .unwrap();
+        cache
+            .put_music_kv_at(
+                "k3",
+                "artist",
+                &"c".repeat(100),
+                Duration::from_secs(600),
+                1_020,
+            )
+            .unwrap();
+        assert_eq!(
+            cache.get_music_kv_at("k1", 1_050).unwrap().map(|s| s.len()),
+            Some(100)
+        );
+        assert_eq!(cache.get_music_kv_at("k1", 1_060).unwrap(), None);
+        assert_eq!(cache.count_music_kv(1_050).unwrap(), 3);
+        assert_eq!(cache.music_kv_bytes().unwrap(), 300);
+
+        // Prune expired first (k1), then enforce byte cap of 150 bytes (evicts oldest k2, keeps k3).
+        let removed = cache.prune_music_kv_with_limits(1_070, 10, 150).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(cache.get_music_kv_at("k1", 1_070).unwrap(), None);
+        assert_eq!(cache.get_music_kv_at("k2", 1_070).unwrap(), None);
+        assert!(cache.get_music_kv_at("k3", 1_070).unwrap().is_some());
+        assert!(cache.music_kv_bytes().unwrap() <= 150);
+
+        // Entry count cap also trims oldest entries.
+        cache
+            .put_music_kv_at("k4", "radio", "x", Duration::from_secs(600), 1_080)
+            .unwrap();
+        cache
+            .put_music_kv_at("k5", "radio", "y", Duration::from_secs(600), 1_090)
+            .unwrap();
+        let removed = cache.prune_music_kv_with_limits(1_095, 1, 10_000).unwrap();
+        assert_eq!(removed, 2);
+        assert_eq!(
+            cache.get_music_kv_at("k5", 1_095).unwrap().as_deref(),
+            Some("y")
+        );
+        assert_eq!(cache.clear_music_kv(Some("radio")).unwrap(), 1);
+        assert_eq!(cache.count_music_kv(1_095).unwrap(), 0);
     }
 }

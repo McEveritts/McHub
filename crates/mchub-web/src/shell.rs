@@ -8,8 +8,8 @@ use std::rc::Rc;
 use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
-    ChannelsResponse, ConnectedDevice, DeviceFormFactor, NotificationKind, SessionResponse,
-    UserWorkspaceState, WsClientEvent, WsServerEvent,
+    ChannelsResponse, ConnectedDevice, DeviceFormFactor, NotificationItem, NotificationKind,
+    SessionResponse, UserWorkspaceState, WsClientEvent, WsServerEvent,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::JsCast;
@@ -22,6 +22,7 @@ use crate::api::{
 };
 use crate::components::{instance_host_info, Avatar, Chip, Dot};
 use crate::icons::{Icon, IconName};
+use crate::music::{MusicPlayerMode, MusicUiContext};
 use crate::tube::{TubePlayerMode, TubeUiContext};
 use crate::{modals, pages, read_storage, save_storage, AppContext, Route};
 
@@ -94,18 +95,111 @@ pub(crate) enum RemoteNavDecision {
         path: String,
         device_label: String,
     },
+    /// Another device is on a Music page: offer "Continue here" through the Music
+    /// player context instead of navigating (and never start playback on this device).
+    MusicHandoff {
+        path: String,
+        device_label: String,
+    },
 }
 
-/// `.af-shell` classes for the immersive flag and the persistent YouTube player's mode.
-pub(crate) fn shell_class(immersive: bool, tube_mode: TubePlayerMode) -> &'static str {
-    match (immersive, tube_mode) {
-        (false, TubePlayerMode::Off) => "af-shell",
-        (false, TubePlayerMode::Theater) => "af-shell af-shell--tube-theater",
-        (false, TubePlayerMode::Mini) => "af-shell af-shell--tube-mini",
-        (true, TubePlayerMode::Off) => "af-shell af-shell--immersive",
-        (true, TubePlayerMode::Theater) => "af-shell af-shell--immersive af-shell--tube-theater",
-        (true, TubePlayerMode::Mini) => "af-shell af-shell--immersive af-shell--tube-mini",
+/// Ordered tab slots in the 5-tab phone bottom dock (`.af-mobile-nav`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MobileNavTab {
+    Home,
+    Library,
+    Music,
+    Tube,
+    Requests,
+    Discuss,
+    Issues,
+}
+
+/// Pure layout rule for the 5-tab phone bottom dock:
+/// - Music + YouTube: `Home, Library, Music, YouTube, Requests` (Chat moves to Account menu).
+/// - YouTube without Music: `Home, Library, YouTube, Requests, Chat` (unchanged).
+/// - Neither: `Home, Library, Requests, Chat, Help & Fixes` (unchanged).
+pub(crate) fn mobile_nav_tabs(tube_allowed: bool, music_allowed: bool) -> [MobileNavTab; 5] {
+    match (tube_allowed, music_allowed) {
+        (true, true) => [
+            MobileNavTab::Home,
+            MobileNavTab::Library,
+            MobileNavTab::Music,
+            MobileNavTab::Tube,
+            MobileNavTab::Requests,
+        ],
+        (true, false) => [
+            MobileNavTab::Home,
+            MobileNavTab::Library,
+            MobileNavTab::Tube,
+            MobileNavTab::Requests,
+            MobileNavTab::Discuss,
+        ],
+        (false, true) => [
+            MobileNavTab::Home,
+            MobileNavTab::Library,
+            MobileNavTab::Music,
+            MobileNavTab::Requests,
+            MobileNavTab::Issues,
+        ],
+        (false, false) => [
+            MobileNavTab::Home,
+            MobileNavTab::Library,
+            MobileNavTab::Requests,
+            MobileNavTab::Discuss,
+            MobileNavTab::Issues,
+        ],
     }
+}
+
+/// Chat badge displayed on the phone account avatar and Account-menu Chat row when Music is enabled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChatBadge {
+    None,
+    /// Unread chat messages exist, with zero unread `@mention` notifications.
+    Dot,
+    /// Exact count of unread `NotificationKind::Mention` notifications.
+    Mentions(u32),
+}
+
+pub(crate) fn compute_chat_badge(
+    notifications: &[NotificationItem],
+    unread_chat_count: i64,
+) -> ChatBadge {
+    let mentions = notifications
+        .iter()
+        .filter(|n| !n.read && n.kind == NotificationKind::Mention)
+        .count() as u32;
+    if mentions > 0 {
+        ChatBadge::Mentions(mentions)
+    } else if unread_chat_count > 0 {
+        ChatBadge::Dot
+    } else {
+        ChatBadge::None
+    }
+}
+
+/// `.af-shell` classes for the immersive flag and the persistent YouTube & Music players' modes.
+pub(crate) fn shell_class(
+    immersive: bool,
+    tube_mode: TubePlayerMode,
+    music_mode: MusicPlayerMode,
+) -> String {
+    let mut cls = String::from("af-shell");
+    if immersive {
+        cls.push_str(" af-shell--immersive");
+    }
+    match tube_mode {
+        TubePlayerMode::Off => {}
+        TubePlayerMode::Theater => cls.push_str(" af-shell--tube-theater"),
+        TubePlayerMode::Mini => cls.push_str(" af-shell--tube-mini"),
+    }
+    match music_mode {
+        MusicPlayerMode::Off => {}
+        MusicPlayerMode::Mini => cls.push_str(" af-shell--music-mini"),
+        MusicPlayerMode::Full => cls.push_str(" af-shell--music-full"),
+    }
+    cls
 }
 
 /// The YouTube video id `path` plays, if it is a YouTube watch or Shorts path.
@@ -162,6 +256,7 @@ pub(crate) fn decide_remote_navigation(
     editing_form_or_modal: bool,
     route_activity_changed: bool,
     playing_tube_locally: bool,
+    playing_music_locally: bool,
 ) -> RemoteNavDecision {
     if !route_activity_changed
         || !is_safe_internal_sync_path(remote_path)
@@ -197,8 +292,20 @@ pub(crate) fn decide_remote_navigation(
         };
     }
 
+    if crate::music::is_music_path(remote_path) {
+        return RemoteNavDecision::MusicHandoff {
+            path: remote_path.to_string(),
+            device_label,
+        };
+    }
+
     let involves_watch = is_watch_path(current_path) || is_watch_path(remote_path);
-    if follow_live_devices && !editing_form_or_modal && !involves_watch && !playing_tube_locally {
+    if follow_live_devices
+        && !editing_form_or_modal
+        && !involves_watch
+        && !playing_tube_locally
+        && !playing_music_locally
+    {
         return RemoteNavDecision::AutoNavigate(remote_path.to_string());
     }
 
@@ -275,6 +382,7 @@ fn focus_page_search(route: Route) -> bool {
     let preferred_id = match route {
         Route::Home => Some("home-library-search"),
         Route::Requests => Some("requests-search-input"),
+        Route::Music => Some("music-search-input"),
         _ => None,
     };
     if let Some(el) = preferred_id.and_then(|id| doc.get_element_by_id(id)) {
@@ -443,10 +551,12 @@ struct WsManagerState {
     closures: Option<WsClosures>,
     /// The shell's YouTube player context: receives `Tube*` events and remote handoffs.
     tube_ui: Option<TubeUiContext>,
+    /// The shell's Music player context: receives `Music*` events and remote handoffs.
+    music_ui: Option<MusicUiContext>,
 }
 
 impl WsManagerState {
-    fn new(tube_ui: Option<TubeUiContext>) -> Self {
+    fn new(tube_ui: Option<TubeUiContext>, music_ui: Option<MusicUiContext>) -> Self {
         Self {
             generation: 0,
             socket_id: 0,
@@ -458,6 +568,7 @@ impl WsManagerState {
             socket: None,
             closures: None,
             tube_ui,
+            music_ui,
         }
     }
 }
@@ -547,7 +658,7 @@ fn probe_session_on_ws_close(state: Rc<RefCell<WsManagerState>>, ctx: AppContext
                 if state.borrow().generation == gen
                     && ctx.session.try_get_untracked().flatten().is_some()
                 {
-                    let _ = ctx.session.try_set(Some(sess));
+                    ctx.replace_session(sess);
                 }
             }
             Err(err) if err.status == 401 => {
@@ -788,14 +899,14 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
 
     let state_msg = Rc::clone(&state);
     let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
-        let (seq, tube_ui) = {
+        let (seq, tube_ui, music_ui) = {
             let mut guard = state_msg.borrow_mut();
             if guard.generation != gen || guard.socket_id != socket_id {
                 return;
             }
             guard.last_inbound_ms = monotonic_ms();
             guard.in_seq = guard.in_seq.wrapping_add(1);
-            (guard.in_seq, guard.tube_ui)
+            (guard.in_seq, guard.tube_ui, guard.music_ui)
         };
 
         let Some(text) = ev.data().as_string() else {
@@ -854,6 +965,8 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                     let editing = follow && route_activity_changed && is_editing_form_or_modal(ctx);
                     let playing_tube_locally =
                         tube_ui.is_some_and(|tube| tube.is_playing_locally());
+                    let playing_music_locally =
+                        music_ui.is_some_and(|music| music.is_playing_locally());
                     match decide_remote_navigation(
                         &current_path,
                         state.last_path.as_str(),
@@ -863,6 +976,7 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                         editing,
                         route_activity_changed,
                         playing_tube_locally,
+                        playing_music_locally,
                     ) {
                         RemoteNavDecision::Ignore => {}
                         RemoteNavDecision::AutoNavigate(target) => {
@@ -881,6 +995,11 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
                         RemoteNavDecision::TubeHandoff { path, device_label } => {
                             if let Some(tube) = tube_ui {
                                 tube.handle_remote_tube_path(&path, &device_label);
+                            }
+                        }
+                        RemoteNavDecision::MusicHandoff { path, device_label } => {
+                            if let Some(music) = music_ui {
+                                music.handle_remote_music_path(&path, &device_label);
                             }
                         }
                     }
@@ -1048,6 +1167,32 @@ fn connect_ws(state: Rc<RefCell<WsManagerState>>, ctx: AppContext, gen: u64, att
             | WsServerEvent::TubePartyUpdated { .. } => {
                 if let Some(tube_ui) = tube_ui {
                     tube_ui.handle_ws_event(&parsed);
+                }
+            }
+            WsServerEvent::MusicStatusUpdated { music } => {
+                let changed = ctx
+                    .session
+                    .with_untracked(|s| s.as_ref().is_some_and(|sess| sess.music != *music));
+                if changed {
+                    let updated = music.clone();
+                    ctx.session.update(|s| {
+                        if let Some(sess) = s.as_mut() {
+                            sess.music = updated;
+                        }
+                    });
+                }
+                if let Some(music_ui) = music_ui {
+                    music_ui.handle_ws_event(&parsed);
+                }
+            }
+            WsServerEvent::MusicLibraryChanged { .. }
+            | WsServerEvent::MusicPlaylistChanged { .. }
+            | WsServerEvent::MusicPrefsSynced { .. }
+            | WsServerEvent::MusicQueueChanged { .. }
+            | WsServerEvent::MusicPartyUpdated { .. }
+            | WsServerEvent::MusicActivityChanged => {
+                if let Some(music_ui) = music_ui {
+                    music_ui.handle_ws_event(&parsed);
                 }
             }
             _ => {}
@@ -1242,12 +1387,19 @@ pub fn navigate_back_from_watch(ctx: AppContext) {
 #[component]
 fn AuthenticatedShell() -> impl IntoView {
     let ctx = crate::app();
-    // One YouTube player context per signed-in shell, shared by `<TubePlayerHost />`,
-    // `<TubePage />`, the WebSocket hub and logout.
+    // Shared 3-player exclusivity & Media Session lease coordinator.
+    let _playback_arbiter = crate::playback_arbiter::provide_playback_arbiter();
+    // One YouTube and one Music player context per signed-in shell.
     let tube_ui = crate::tube::provide_tube_context();
+    let music_ui = crate::music::provide_music_context();
+    crate::music::library_side::provide_library_side();
+    ctx.set_music_ui(Some(music_ui));
+    on_cleanup(move || ctx.set_music_ui(None));
     let is_immersive = Memo::new(move |_| ctx.route.get().is_immersive());
-    let ws_state =
-        StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new(Some(tube_ui)))));
+    let ws_state = StoredValue::new_local(Rc::new(RefCell::new(WsManagerState::new(
+        Some(tube_ui),
+        Some(music_ui),
+    ))));
     let ops_drawer_open = RwSignal::new(false);
     let ops_initial_tab = RwSignal::new(None::<crate::admin_pulse::OpsTab>);
     let sessions_modal_open = RwSignal::new(false);
@@ -1255,6 +1407,21 @@ fn AuthenticatedShell() -> impl IntoView {
     let your_data_open = RwSignal::new(false);
     let command_palette_open = RwSignal::new(false);
     let devices_open = RwSignal::new(false);
+    let online = RwSignal::new(
+        web_sys::window()
+            .map(|w| w.navigator().on_line())
+            .unwrap_or(true),
+    );
+    let online_handle = window_event_listener(leptos::ev::online, move |_| {
+        let _ = online.try_set(true);
+    });
+    let offline_handle = window_event_listener(leptos::ev::offline, move |_| {
+        let _ = online.try_set(false);
+    });
+    on_cleanup(move || {
+        online_handle.remove();
+        offline_handle.remove();
+    });
     let account_open = RwSignal::new(false);
     let devices_popover_ref = NodeRef::<leptos::html::Div>::new();
     let account_popover_ref = NodeRef::<leptos::html::Div>::new();
@@ -1278,12 +1445,22 @@ fn AuthenticatedShell() -> impl IntoView {
     });
     let session_user_memo =
         Memo::new(move |_| ctx.session.with(|s| s.as_ref().map(|x| x.user.clone())));
-    // Server-wide YouTube switch and this user's access (`TubeStatus::allowed` folds in both).
+    // Server-wide YouTube and Music switches + user access.
     let tube_allowed = Memo::new(move |_| {
         ctx.session
             .with(|s| s.as_ref().is_some_and(|x| x.tube.allowed))
     });
+    let music_allowed = Memo::new(move |_| {
+        ctx.session
+            .with(|s| s.as_ref().is_some_and(|x| x.music.allowed))
+    });
     let tube_mode = Memo::new(move |_| tube_ui.mode.get());
+    let music_mode = Memo::new(move |_| music_ui.mode.get());
+    let chat_badge = Memo::new(move |_| {
+        let unread = ctx.unread_chat_count.get();
+        ctx.notifications
+            .with(|notifs| compute_chat_badge(notifs, unread))
+    });
 
     // Track dual-segment foldables (`data-fold="dual"`) and refresh device profile on resize.
     update_fold_dom_and_profile(ctx);
@@ -1638,7 +1815,7 @@ fn AuthenticatedShell() -> impl IntoView {
     };
 
     view! {
-        <div class=move || shell_class(is_immersive.get(), tube_mode.get()) data-ui="v2">
+        <div class=move || shell_class(is_immersive.get(), tube_mode.get(), music_mode.get()) data-ui="v2">
             <Show when=move || !is_immersive.get()>
             <a class="af-skip-link" href="#main-content">"Skip to content"</a>
             <aside
@@ -1684,6 +1861,11 @@ fn AuthenticatedShell() -> impl IntoView {
                 <nav class="af-sidebar-nav" aria-label="Primary">
                     {nav_row(Route::Home, "/", IconName::Home, "af-nav-home")}
                     {nav_row(Route::Library, "/library", IconName::Library, "af-nav-library")}
+                    {move || {
+                        music_allowed.get().then(|| {
+                            nav_row(Route::Music, "/music", IconName::Music, "af-nav-music")
+                        })
+                    }}
                     {move || {
                         tube_allowed.get().then(|| {
                             nav_row(Route::Tube, "/feed/subscriptions", IconName::Play, "af-nav-tube")
@@ -1853,7 +2035,9 @@ fn AuthenticatedShell() -> impl IntoView {
                                 aria-haspopup="dialog"
                                 aria-expanded=move || devices_open.get().to_string()
                                 aria-label=move || {
-                                    if ctx.ws_connected.get() {
+                                    if !online.get() {
+                                        "Connected devices: offline".to_string()
+                                    } else if ctx.ws_connected.get() {
                                         let online_count = ctx
                                             .connected_devices
                                             .with(|list| list.iter().filter(|d| d.online).count());
@@ -1867,7 +2051,9 @@ fn AuthenticatedShell() -> impl IntoView {
                                     }
                                 }
                                 title=move || {
-                                    if ctx.ws_connected.get() {
+                                    if !online.get() {
+                                        "This device is offline"
+                                    } else if ctx.ws_connected.get() {
                                         "Connected devices and live sync"
                                     } else {
                                         "Reconnecting to live sync"
@@ -1880,7 +2066,15 @@ fn AuthenticatedShell() -> impl IntoView {
                                 }
                             >
                                 {move || {
-                                    if ctx.ws_connected.get() {
+                                    if !online.get() {
+                                        // The connection may take a minute to notice.
+                                        view! {
+                                            <Dot tone="neutral" />
+                                            <Icon name=IconName::Smartphone class="af-icon--sm af-header-sync-icon" />
+                                            <span class="af-header-btn-label">"Offline"</span>
+                                        }
+                                        .into_any()
+                                    } else if ctx.ws_connected.get() {
                                         let online_count = ctx
                                             .connected_devices
                                             .with(|list| list.iter().filter(|d| d.online).count());
@@ -2349,14 +2543,50 @@ fn AuthenticatedShell() -> impl IntoView {
                                             class="af-header-account-btn"
                                             aria-haspopup="menu"
                                             aria-expanded=move || account_open.get().to_string()
-                                            aria-label="Account and display settings"
+                                            aria-label=move || {
+                                                if music_allowed.get() {
+                                                    match chat_badge.get() {
+                                                        ChatBadge::Mentions(n) => format!(
+                                                            "Account and display settings, {n} unread chat mentions"
+                                                        ),
+                                                        ChatBadge::Dot => {
+                                                            "Account and display settings, unread chat messages"
+                                                                .to_string()
+                                                        }
+                                                        ChatBadge::None => {
+                                                            "Account and display settings".to_string()
+                                                        }
+                                                    }
+                                                } else {
+                                                    "Account and display settings".to_string()
+                                                }
+                                            }
                                             on:click=move |_| {
                                                 devices_open.set(false);
                                                 ctx.notif_popover_open.set(false);
                                                 account_open.update(|v| *v = !*v);
                                             }
                                         >
-                                            <Avatar user=user size="sm" />
+                                            <span class="mu-avatar-badge-wrap">
+                                                <Avatar user=user size="sm" />
+                                                {move || {
+                                                    if !music_allowed.get() {
+                                                        return ().into_any();
+                                                    }
+                                                    match chat_badge.get() {
+                                                        // The Chat row in the menu has the number; on the small
+                                                        // picture it would hide the initials.
+                                                        ChatBadge::Mentions(_) | ChatBadge::Dot => view! {
+                                                            <span
+                                                                class="mu-avatar-badge mu-avatar-badge--dot"
+                                                                aria-hidden="true"
+                                                            ></span>
+                                                        }
+                                                        .into_any(),
+                                                        ChatBadge::None => ().into_any(),
+                                                    }
+                                                }}
+                                            </span>
                                             <span class="af-user-name">{display_name}</span>
                                             {is_admin.then(|| view! {
                                                 <Chip tone="accent" xs=true>"Admin"</Chip>
@@ -2583,6 +2813,49 @@ fn AuthenticatedShell() -> impl IntoView {
                                                     <span>"Connect TV"</span>
                                                 </button>
 
+                                                <Show when=move || music_allowed.get()>
+                                                    <button
+                                                        id="account-chat-btn"
+                                                        type="button"
+                                                        class="mh-menu-item"
+                                                        role="menuitem"
+                                                        aria-label=move || match chat_badge.get() {
+                                                            ChatBadge::Mentions(n) => {
+                                                                format!("Chat, {n} unread mentions")
+                                                            }
+                                                            ChatBadge::Dot => {
+                                                                "Chat, unread messages".to_string()
+                                                            }
+                                                            ChatBadge::None => "Chat".to_string(),
+                                                        }
+                                                        on:click=move |_| {
+                                                            account_open.set(false);
+                                                            ctx.navigate("/discuss");
+                                                        }
+                                                    >
+                                                        <Icon name=IconName::MessageSquare class="af-icon--sm" />
+                                                        <span>"Chat"</span>
+                                                        {move || match chat_badge.get() {
+                                                            ChatBadge::Mentions(n) => {
+                                                                let text = if n > 99 {
+                                                                    "99+".to_string()
+                                                                } else {
+                                                                    n.to_string()
+                                                                };
+                                                                view! {
+                                                                    <Chip tone="accent" xs=true class="mh-menu-value">{text}</Chip>
+                                                                }
+                                                                .into_any()
+                                                            }
+                                                            ChatBadge::Dot => view! {
+                                                                <span class="mu-menu-chat-dot mh-menu-value" aria-hidden="true"></span>
+                                                            }
+                                                            .into_any(),
+                                                            ChatBadge::None => ().into_any(),
+                                                        }}
+                                                    </button>
+                                                </Show>
+
                                                 <button
                                                     type="button"
                                                     class="mh-menu-item"
@@ -2791,9 +3064,10 @@ fn AuthenticatedShell() -> impl IntoView {
                     <modals::AnnouncementBanner pinned_only=true />
                 </Show>
 
-                // Persistent YouTube player: a sibling of <main>, so its <video> never leaves
-                // the DOM when routes change (theater on watch pages, mini player elsewhere).
+                // Persistent YouTube & Music players: siblings of <main>, so media elements
+                // never leave the DOM when routes change.
                 <crate::tube::player_host::TubePlayerHost />
+                <crate::music::player_host::MusicPlayerHost />
 
                 <main
                     id="main-content"
@@ -2810,8 +3084,13 @@ fn AuthenticatedShell() -> impl IntoView {
                             .ok()
                             .flatten()
                             .is_some_and(|h1| {
-                                h1.get_bounding_client_rect().bottom()
-                                    <= main.get_bounding_client_rect().top()
+                                let title = h1.get_bounding_client_rect();
+                                // A title only for screen readers is a single pixel at the top.
+                                if title.height() <= 1.0 {
+                                    main.scroll_top() > 48
+                                } else {
+                                    title.bottom() <= main.get_bounding_client_rect().top()
+                                }
                             });
                         if past_page_title.get_untracked() != past {
                             past_page_title.set(past);
@@ -2842,147 +3121,180 @@ fn AuthenticatedShell() -> impl IntoView {
                         Route::Login => view! { <pages::login::LoginPage /> }.into_any(),
                         Route::Watch => view! { <pages::watch::WatchPage /> }.into_any(),
                         Route::Tube => view! { <pages::tube::TubePage /> }.into_any(),
+                        Route::Music => view! { <pages::music::MusicPage /> }.into_any(),
                     }}
                 </main>
             </div>
 
             <Show when=move || !is_immersive.get()>
             <nav class="af-mobile-nav" aria-label="Mobile navigation">
-                <button
-                    type="button"
-                    class=move || {
-                        if ctx.route.get() == Route::Home {
-                            "af-mobile-nav-btn af-mobile-nav-active"
-                        } else {
-                            "af-mobile-nav-btn"
-                        }
-                    }
-                    aria-current=move || (ctx.route.get() == Route::Home).then_some("page")
-                    on:click=move |_| ctx.navigate("/")
-                >
-                    <Icon name=IconName::Home />
-                    <span>{Route::Home.short_title()}</span>
-                </button>
-
-                <button
-                    type="button"
-                    class=move || {
-                        if ctx.route.get() == Route::Library {
-                            "af-mobile-nav-btn af-mobile-nav-active"
-                        } else {
-                            "af-mobile-nav-btn"
-                        }
-                    }
-                    aria-current=move || (ctx.route.get() == Route::Library).then_some("page")
-                    on:click=move |_| ctx.navigate("/library")
-                >
-                    <Icon name=IconName::Library />
-                    <span>{Route::Library.short_title()}</span>
-                </button>
-
-                // With YouTube on, the dock stays at five tabs: YouTube takes Help's place
-                // (Help & Fixes stays one tap away in the account menu).
-                <Show when=move || tube_allowed.get()>
-                    <button
-                        type="button"
-                        class=move || {
-                            if ctx.route.get() == Route::Tube {
-                                "af-mobile-nav-btn af-nav-tube af-mobile-nav-active"
-                            } else {
-                                "af-mobile-nav-btn af-nav-tube"
-                            }
-                        }
-                        aria-current=move || (ctx.route.get() == Route::Tube).then_some("page")
-                        on:click=move |_| ctx.navigate("/feed/subscriptions")
-                    >
-                        <Icon name=IconName::Play />
-                        <span>{Route::Tube.short_title()}</span>
-                    </button>
-                </Show>
-
-                <button
-                    type="button"
-                    class=move || {
-                        if ctx.route.get() == Route::Requests {
-                            "af-mobile-nav-btn af-mobile-nav-active"
-                        } else {
-                            "af-mobile-nav-btn"
-                        }
-                    }
-                    aria-current=move || (ctx.route.get() == Route::Requests).then_some("page")
-                    on:click=move |_| ctx.navigate("/requests")
-                >
-                    <Icon name=IconName::Compass />
-                    <span>{Route::Requests.short_title()}</span>
-                </button>
-
-                <button
-                    type="button"
-                    class=move || {
-                        if ctx.route.get() == Route::Discuss {
-                            "af-mobile-nav-btn af-mobile-nav-active"
-                        } else {
-                            "af-mobile-nav-btn"
-                        }
-                    }
-                    aria-current=move || (ctx.route.get() == Route::Discuss).then_some("page")
-                    aria-label=move || {
-                        let c = ctx.unread_chat_count.get();
-                        if c > 0 {
-                            format!("Chat, {c} unread")
-                        } else {
-                            "Chat".to_string()
-                        }
-                    }
-                    on:click=move |_| ctx.navigate("/discuss")
-                >
-                    <span class="af-mobile-nav-icon">
-                        <Icon name=IconName::MessageSquare />
-                        {move || {
-                            (ctx.unread_chat_count.get() > 0).then(|| {
-                                view! { <span class="af-mobile-nav-dot" aria-hidden="true"></span> }
-                            })
-                        }}
-                    </span>
-                    <span>{Route::Discuss.short_title()}</span>
-                </button>
-
-                <Show when=move || !tube_allowed.get()>
-                    <button
-                        type="button"
-                        class=move || {
-                            if ctx.route.get() == Route::Issues {
-                                "af-mobile-nav-btn af-mobile-nav-active"
-                            } else {
-                                "af-mobile-nav-btn"
-                            }
-                        }
-                        aria-current=move || (ctx.route.get() == Route::Issues).then_some("page")
-                        aria-label=move || {
-                            let c = ctx.open_issues_count.get();
-                            if c > 0 {
-                                format!("Help & Fixes, {c} open")
-                            } else {
-                                "Help & Fixes".to_string()
-                            }
-                        }
-                        on:click=move |_| ctx.navigate("/issues")
-                    >
-                        <span class="af-mobile-nav-icon">
-                            <Icon name=IconName::CircleAlert />
-                            {move || {
-                                let c = ctx.open_issues_count.get();
-                                (c > 0).then(|| {
-                                    let text = if c > 99 { "99+".to_string() } else { c.to_string() };
-                                    view! {
-                                        <span class="af-mobile-nav-count" aria-hidden="true">{text}</span>
+                {move || {
+                    mobile_nav_tabs(tube_allowed.get(), music_allowed.get())
+                        .into_iter()
+                        .map(|tab| match tab {
+                            MobileNavTab::Home => view! {
+                                <button
+                                    type="button"
+                                    class=move || {
+                                        if ctx.route.get() == Route::Home {
+                                            "af-mobile-nav-btn af-mobile-nav-active"
+                                        } else {
+                                            "af-mobile-nav-btn"
+                                        }
                                     }
-                                })
-                            }}
-                        </span>
-                        <span>{Route::Issues.short_title()}</span>
-                    </button>
-                </Show>
+                                    aria-current=move || (ctx.route.get() == Route::Home).then_some("page")
+                                    on:click=move |_| ctx.navigate("/")
+                                >
+                                    <Icon name=IconName::Home />
+                                    <span>{Route::Home.short_title()}</span>
+                                </button>
+                            }
+                            .into_any(),
+                            MobileNavTab::Library => view! {
+                                <button
+                                    type="button"
+                                    class=move || {
+                                        if ctx.route.get() == Route::Library {
+                                            "af-mobile-nav-btn af-mobile-nav-active"
+                                        } else {
+                                            "af-mobile-nav-btn"
+                                        }
+                                    }
+                                    aria-current=move || (ctx.route.get() == Route::Library).then_some("page")
+                                    on:click=move |_| ctx.navigate("/library")
+                                >
+                                    <Icon name=IconName::Library />
+                                    <span>{Route::Library.short_title()}</span>
+                                </button>
+                            }
+                            .into_any(),
+                            MobileNavTab::Music => view! {
+                                <button
+                                    type="button"
+                                    class=move || {
+                                        if ctx.route.get() == Route::Music {
+                                            "af-mobile-nav-btn af-nav-music af-mobile-nav-active"
+                                        } else {
+                                            "af-mobile-nav-btn af-nav-music"
+                                        }
+                                    }
+                                    aria-current=move || (ctx.route.get() == Route::Music).then_some("page")
+                                    on:click=move |_| ctx.navigate("/music")
+                                >
+                                    <Icon name=IconName::Music />
+                                    <span>{Route::Music.short_title()}</span>
+                                </button>
+                            }
+                            .into_any(),
+                            MobileNavTab::Tube => view! {
+                                <button
+                                    type="button"
+                                    class=move || {
+                                        if ctx.route.get() == Route::Tube {
+                                            "af-mobile-nav-btn af-nav-tube af-mobile-nav-active"
+                                        } else {
+                                            "af-mobile-nav-btn af-nav-tube"
+                                        }
+                                    }
+                                    aria-current=move || (ctx.route.get() == Route::Tube).then_some("page")
+                                    on:click=move |_| ctx.navigate("/feed/subscriptions")
+                                >
+                                    <Icon name=IconName::Play />
+                                    <span>{Route::Tube.short_title()}</span>
+                                </button>
+                            }
+                            .into_any(),
+                            MobileNavTab::Requests => view! {
+                                <button
+                                    type="button"
+                                    class=move || {
+                                        if ctx.route.get() == Route::Requests {
+                                            "af-mobile-nav-btn af-mobile-nav-active"
+                                        } else {
+                                            "af-mobile-nav-btn"
+                                        }
+                                    }
+                                    aria-current=move || (ctx.route.get() == Route::Requests).then_some("page")
+                                    on:click=move |_| ctx.navigate("/requests")
+                                >
+                                    <Icon name=IconName::Compass />
+                                    <span>{Route::Requests.short_title()}</span>
+                                </button>
+                            }
+                            .into_any(),
+                            MobileNavTab::Discuss => view! {
+                                <button
+                                    type="button"
+                                    class=move || {
+                                        if ctx.route.get() == Route::Discuss {
+                                            "af-mobile-nav-btn af-mobile-nav-active"
+                                        } else {
+                                            "af-mobile-nav-btn"
+                                        }
+                                    }
+                                    aria-current=move || (ctx.route.get() == Route::Discuss).then_some("page")
+                                    aria-label=move || {
+                                        let c = ctx.unread_chat_count.get();
+                                        if c > 0 {
+                                            format!("Chat, {c} unread")
+                                        } else {
+                                            "Chat".to_string()
+                                        }
+                                    }
+                                    on:click=move |_| ctx.navigate("/discuss")
+                                >
+                                    <span class="af-mobile-nav-icon">
+                                        <Icon name=IconName::MessageSquare />
+                                        {move || {
+                                            (ctx.unread_chat_count.get() > 0).then(|| {
+                                                view! { <span class="af-mobile-nav-dot" aria-hidden="true"></span> }
+                                            })
+                                        }}
+                                    </span>
+                                    <span>{Route::Discuss.short_title()}</span>
+                                </button>
+                            }
+                            .into_any(),
+                            MobileNavTab::Issues => view! {
+                                <button
+                                    type="button"
+                                    class=move || {
+                                        if ctx.route.get() == Route::Issues {
+                                            "af-mobile-nav-btn af-mobile-nav-active"
+                                        } else {
+                                            "af-mobile-nav-btn"
+                                        }
+                                    }
+                                    aria-current=move || (ctx.route.get() == Route::Issues).then_some("page")
+                                    aria-label=move || {
+                                        let c = ctx.open_issues_count.get();
+                                        if c > 0 {
+                                            format!("Help & Fixes, {c} open")
+                                        } else {
+                                            "Help & Fixes".to_string()
+                                        }
+                                    }
+                                    on:click=move |_| ctx.navigate("/issues")
+                                >
+                                    <span class="af-mobile-nav-icon">
+                                        <Icon name=IconName::CircleAlert />
+                                        {move || {
+                                            let c = ctx.open_issues_count.get();
+                                            (c > 0).then(|| {
+                                                let text = if c > 99 { "99+".to_string() } else { c.to_string() };
+                                                view! {
+                                                    <span class="af-mobile-nav-count" aria-hidden="true">{text}</span>
+                                                }
+                                            })
+                                        }}
+                                    </span>
+                                    <span>{Route::Issues.short_title()}</span>
+                                </button>
+                            }
+                            .into_any(),
+                        })
+                        .collect_view()
+                }}
             </nav>
             </Show>
 
@@ -3006,11 +3318,12 @@ fn AuthenticatedShell() -> impl IntoView {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum AuthGate {
     Login,
     Loading,
-    Authenticated,
+    /// Carries the user id: another account gets a fresh shell with none of the old state.
+    Authenticated(String),
     Redirecting,
 }
 
@@ -3045,8 +3358,11 @@ fn AuthGuard() -> impl IntoView {
             AuthGate::Login
         } else if ctx.auth_loading.get() {
             AuthGate::Loading
-        } else if ctx.session.with(Option::is_some) {
-            AuthGate::Authenticated
+        } else if let Some(id) = ctx
+            .session
+            .with(|s| s.as_ref().map(|sess| sess.user.id.clone()))
+        {
+            AuthGate::Authenticated(id)
         } else {
             AuthGate::Redirecting
         }
@@ -3056,7 +3372,7 @@ fn AuthGuard() -> impl IntoView {
         {move || match gate.get() {
             AuthGate::Login => view! { <pages::login::LoginPage /> }.into_any(),
             AuthGate::Loading => view! { <crate::startup::StartupScreen /> }.into_any(),
-            AuthGate::Authenticated => view! { <AuthenticatedShell /> }.into_any(),
+            AuthGate::Authenticated(_) => view! { <AuthenticatedShell /> }.into_any(),
             AuthGate::Redirecting => view! {
                 <div class="af-login-page" data-ui="v2">
                     <div class="af-v2-empty">
@@ -3081,12 +3397,14 @@ pub fn AppShell() -> impl IntoView {
 #[cfg(test)]
 mod tests {
     use super::{
-        current_device_activity_summary, decide_remote_navigation, is_watch_path, ping_answered,
-        shell_class, RemoteNavDecision,
+        compute_chat_badge, current_device_activity_summary, decide_remote_navigation,
+        is_watch_path, mobile_nav_tabs, ping_answered, shell_class, ChatBadge, MobileNavTab,
+        RemoteNavDecision,
     };
+    use crate::music::MusicPlayerMode;
     use crate::tube::TubePlayerMode;
     use crate::Route;
-    use mchub_models::UserWorkspaceState;
+    use mchub_models::{NotificationItem, NotificationKind, UserWorkspaceState};
 
     #[test]
     fn ping_is_answered_by_any_frame_received_after_it() {
@@ -3136,6 +3454,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
             ),
             RemoteNavDecision::OfferContinuity {
                 path: "/discuss?channel=movies".to_string(),
@@ -3156,6 +3475,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
             ),
             RemoteNavDecision::OfferContinuity {
                 path: "/watch/movie-42".to_string(),
@@ -3175,6 +3495,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
             ),
             RemoteNavDecision::Ignore
         );
@@ -3189,6 +3510,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 false,
             ),
             RemoteNavDecision::OfferContinuity {
@@ -3209,6 +3531,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
             ),
             RemoteNavDecision::AutoNavigate("/issues?status=open".to_string())
         );
@@ -3223,6 +3546,7 @@ mod tests {
                 true,
                 true,
                 true,
+                false,
                 false,
             ),
             RemoteNavDecision::OfferContinuity {
@@ -3243,6 +3567,7 @@ mod tests {
                 false,
                 false,
                 false,
+                false,
             ),
             RemoteNavDecision::Ignore
         );
@@ -3258,7 +3583,9 @@ mod tests {
             "/issues\r\nInject",
         ] {
             assert_eq!(
-                decide_remote_navigation("/", bad, "Evil", "Other", true, false, true, false),
+                decide_remote_navigation(
+                    "/", bad, "Evil", "Other", true, false, true, false, false
+                ),
                 RemoteNavDecision::Ignore,
                 "path {bad:?} must be ignored"
             );
@@ -3278,6 +3605,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
             ),
             RemoteNavDecision::TubeHandoff {
                 path: "/watch?v=dQw4w9WgXcQ".to_string(),
@@ -3294,6 +3622,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 false,
             ),
             RemoteNavDecision::TubeHandoff {
@@ -3312,6 +3641,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
             ),
             RemoteNavDecision::Ignore
         );
@@ -3325,6 +3655,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 false,
             ),
             RemoteNavDecision::OfferContinuity {
@@ -3341,6 +3672,7 @@ mod tests {
                 "YouTube",
                 "Phone",
                 true,
+                false,
                 false,
                 false,
                 false,
@@ -3362,6 +3694,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
             ),
             RemoteNavDecision::OfferContinuity {
                 path: "/issues?status=open".to_string(),
@@ -3380,6 +3713,7 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
             ),
             RemoteNavDecision::OfferContinuity { .. }
         ));
@@ -3394,28 +3728,156 @@ mod tests {
                 false,
                 true,
                 false,
+                false,
             ),
             RemoteNavDecision::AutoNavigate("/issues?status=open".to_string())
         );
     }
 
     #[test]
-    fn shell_class_tracks_immersive_and_tube_player_mode() {
-        assert_eq!(shell_class(false, TubePlayerMode::Off), "af-shell");
+    fn remote_music_paths_offer_handoff_and_local_music_blocks_mirror_navigation() {
         assert_eq!(
-            shell_class(false, TubePlayerMode::Mini),
+            decide_remote_navigation(
+                "/",
+                "/music/album/alb_01",
+                "Music",
+                "Phone",
+                true,
+                false,
+                true,
+                false,
+                false,
+            ),
+            RemoteNavDecision::MusicHandoff {
+                path: "/music/album/alb_01".to_string(),
+                device_label: "Phone".to_string(),
+            }
+        );
+        assert_eq!(
+            decide_remote_navigation(
+                "/library",
+                "/issues?status=open",
+                "Help & Fixes",
+                "Laptop",
+                true,
+                false,
+                true,
+                false,
+                true,
+            ),
+            RemoteNavDecision::OfferContinuity {
+                path: "/issues?status=open".to_string(),
+                summary: "Help & Fixes".to_string(),
+                device_label: "Laptop".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn shell_class_tracks_immersive_tube_and_music_player_modes() {
+        assert_eq!(
+            shell_class(false, TubePlayerMode::Off, MusicPlayerMode::Off),
+            "af-shell"
+        );
+        assert_eq!(
+            shell_class(false, TubePlayerMode::Mini, MusicPlayerMode::Off),
             "af-shell af-shell--tube-mini"
         );
         assert_eq!(
-            shell_class(false, TubePlayerMode::Theater),
+            shell_class(false, TubePlayerMode::Theater, MusicPlayerMode::Off),
             "af-shell af-shell--tube-theater"
         );
         assert_eq!(
-            shell_class(true, TubePlayerMode::Off),
+            shell_class(true, TubePlayerMode::Off, MusicPlayerMode::Off),
             "af-shell af-shell--immersive"
         );
-        assert!(shell_class(true, TubePlayerMode::Mini).contains("af-shell--tube-mini"));
-        assert!(shell_class(true, TubePlayerMode::Theater).contains("af-shell--immersive"));
+        assert!(
+            shell_class(true, TubePlayerMode::Mini, MusicPlayerMode::Off)
+                .contains("af-shell--tube-mini")
+        );
+        assert!(
+            shell_class(true, TubePlayerMode::Theater, MusicPlayerMode::Off)
+                .contains("af-shell--immersive")
+        );
+        assert_eq!(
+            shell_class(false, TubePlayerMode::Off, MusicPlayerMode::Mini),
+            "af-shell af-shell--music-mini"
+        );
+        assert_eq!(
+            shell_class(false, TubePlayerMode::Off, MusicPlayerMode::Full),
+            "af-shell af-shell--music-full"
+        );
+    }
+
+    #[test]
+    fn mobile_nav_tabs_swaps_chat_for_music_only_when_music_allowed() {
+        assert_eq!(
+            mobile_nav_tabs(true, true),
+            [
+                MobileNavTab::Home,
+                MobileNavTab::Library,
+                MobileNavTab::Music,
+                MobileNavTab::Tube,
+                MobileNavTab::Requests,
+            ]
+        );
+        assert_eq!(
+            mobile_nav_tabs(true, false),
+            [
+                MobileNavTab::Home,
+                MobileNavTab::Library,
+                MobileNavTab::Tube,
+                MobileNavTab::Requests,
+                MobileNavTab::Discuss,
+            ]
+        );
+        assert_eq!(
+            mobile_nav_tabs(false, false),
+            [
+                MobileNavTab::Home,
+                MobileNavTab::Library,
+                MobileNavTab::Requests,
+                MobileNavTab::Discuss,
+                MobileNavTab::Issues,
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_badge_distinguishes_mentions_unread_dot_and_none() {
+        let make = |kind: NotificationKind, read: bool| NotificationItem {
+            id: "n1".into(),
+            kind,
+            title: "t".into(),
+            body: "b".into(),
+            link_path: "/discuss".into(),
+            actor: None,
+            read,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+
+        // Nothing unread.
+        assert_eq!(compute_chat_badge(&[], 0), ChatBadge::None);
+
+        // Read mention and unread non-mention do not trigger mention count.
+        let non_mentions = vec![
+            make(NotificationKind::Mention, true),
+            make(NotificationKind::IssueComment, false),
+        ];
+        assert_eq!(compute_chat_badge(&non_mentions, 0), ChatBadge::None);
+        assert_eq!(compute_chat_badge(&non_mentions, 3), ChatBadge::Dot);
+
+        // Unread Mention notifications take precedence with exact count.
+        let with_mentions = vec![
+            make(NotificationKind::Mention, false),
+            make(NotificationKind::Mention, false),
+            make(NotificationKind::Mention, true),
+            make(NotificationKind::ThreadReply, false),
+        ];
+        assert_eq!(
+            compute_chat_badge(&with_mentions, 5),
+            ChatBadge::Mentions(2)
+        );
     }
 
     #[test]

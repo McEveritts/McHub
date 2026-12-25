@@ -1663,17 +1663,23 @@ async fn static_compression_caching_ready_health_auth_logout_me_and_issue_delete
             .expect("write manifest");
         std::fs::write(dist_dir.join("pwa-register.js"), "// register")
             .expect("write pwa-register");
+        let bridges = dist_dir.join("snippets/mchub-web-0123456789abcdef/js");
+        std::fs::create_dir_all(&bridges).expect("create snippets");
+        std::fs::write(bridges.join("music-bridge.js"), "export const a = 1;")
+            .expect("write bridge");
     })
     .await;
 
     let raw = raw_http_client();
 
-    // 1. P-09: no-cache on entry/SW/manifest files; immutable on trunk-hashed assets.
+    // 1. P-09: no-cache on entry/SW/manifest files and on the JavaScript bridges, whose address
+    //    does not change with their content; immutable on trunk-hashed assets.
     for path in [
         "/index.html",
         "/sw.js",
         "/manifest.webmanifest",
         "/pwa-register.js",
+        "/snippets/mchub-web-0123456789abcdef/js/music-bridge.js",
     ] {
         let resp = raw.get(srv.url(path)).send().await.expect("fetch no-cache");
         assert_eq!(resp.status(), StatusCode::OK, "path {path}");

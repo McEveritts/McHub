@@ -21,8 +21,10 @@ pub mod syncplay;
 pub mod text;
 pub use epg::*;
 pub use player::*;
+pub mod music;
 pub mod requests;
 pub mod tube;
+pub use music::*;
 pub use push_devices::*;
 pub use requests::*;
 pub use s3_ops::*;
@@ -153,6 +155,15 @@ pub const DEFAULT_CHANNELS: [(&str, &str, &str, &str, i32); 3] = [
     ),
 ];
 
+/// Chat channel for songs. It is only added where Music is switched on.
+pub const MUSIC_CHANNEL: (&str, &str, &str, &str, i32) = (
+    "music",
+    "Music",
+    "New finds, playlists, and what everyone is listening to.",
+    "music",
+    4,
+);
+
 pub const SYMPTOM_PRESETS: [&str; 10] = [
     "Won't play",
     "Buffering or stuttering",
@@ -177,7 +188,7 @@ pub fn is_safe_media_id(id: &str) -> bool {
 
 /// Allowlisted channel icon keys `(key, accessible_label)` backed by Lucide
 /// stroke icons already present in `mchub-web/src/icons.rs`.
-pub const CHANNEL_ICON_CHOICES: [(&str, &str); 16] = [
+pub const CHANNEL_ICON_CHOICES: [(&str, &str); 17] = [
     ("tv", "TV"),
     ("film", "Film"),
     ("radio", "Live broadcast"),
@@ -194,6 +205,7 @@ pub const CHANNEL_ICON_CHOICES: [(&str, &str); 16] = [
     ("globe", "World"),
     ("book-open", "Guide"),
     ("compass", "Discover"),
+    ("music", "Music"),
 ];
 
 pub fn is_valid_channel_icon(icon: &str) -> bool {
@@ -288,6 +300,8 @@ pub struct PublicConfig {
     pub seerr_configured: bool,
     #[serde(default)]
     pub tube_enabled: bool,
+    #[serde(default)]
+    pub music_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,6 +350,8 @@ pub struct SessionResponse {
     pub seerr: SeerrStatus,
     #[serde(default)]
     pub tube: TubeStatus,
+    #[serde(default)]
+    pub music: MusicStatus,
     pub demo_mode: bool,
     pub jellyfin_public_url: Option<String>,
     pub expires_at: String,
@@ -414,16 +430,19 @@ pub enum MediaKind {
     General,
     #[serde(rename = "youtube")]
     YouTube,
+    #[serde(rename = "music")]
+    Music,
     #[serde(other)]
     Unknown,
 }
 
 impl MediaKind {
-    pub const ISSUE_CHOICES: [MediaKind; 5] = [
+    pub const ISSUE_CHOICES: [MediaKind; 6] = [
         MediaKind::Series,
         MediaKind::Movie,
         MediaKind::LiveTv,
         MediaKind::YouTube,
+        MediaKind::Music,
         MediaKind::General,
     ];
 
@@ -435,6 +454,7 @@ impl MediaKind {
             MediaKind::LiveTv => "live_tv",
             MediaKind::General => "general",
             MediaKind::YouTube => "youtube",
+            MediaKind::Music => "music",
             MediaKind::Unknown => "general",
         }
     }
@@ -446,6 +466,7 @@ impl MediaKind {
             "episode" => Some(MediaKind::Episode),
             "live_tv" | "live-tv" | "tvchannel" | "live" | "channel" => Some(MediaKind::LiveTv),
             "youtube" | "tube" | "yt" => Some(MediaKind::YouTube),
+            "music" | "song" | "album" | "audio" => Some(MediaKind::Music),
             "general" | "other" => Some(MediaKind::General),
             _ => None,
         }
@@ -465,6 +486,7 @@ impl MediaKind {
             MediaKind::Episode => "Episode",
             MediaKind::LiveTv => "Live TV",
             MediaKind::YouTube => "YouTube",
+            MediaKind::Music => "Music",
             MediaKind::General | MediaKind::Unknown => "General",
         }
     }
@@ -476,6 +498,7 @@ impl MediaKind {
             | MediaKind::Episode
             | MediaKind::General
             | MediaKind::YouTube
+            | MediaKind::Music
             | MediaKind::Unknown => "tv",
             MediaKind::LiveTv => "live-tv",
         }
@@ -1565,6 +1588,30 @@ pub enum WsServerEvent {
     TubeSubscriptionsChanged,
     /// The user's pending import review was replaced, imported, discarded, or gained lookups.
     TubeImportReviewChanged,
+    MusicStatusUpdated {
+        music: MusicStatus,
+    },
+    MusicLibraryChanged {
+        revision: i64,
+    },
+    MusicPlaylistChanged {
+        playlist_id: String,
+        revision: i64,
+    },
+    MusicPrefsSynced {
+        revision: i64,
+        prefs_json: String,
+    },
+    MusicQueueChanged {
+        revision: i64,
+        origin_device_id: String,
+    },
+    MusicPartyUpdated {
+        code: String,
+        revision: u64,
+        room_json: String,
+    },
+    MusicActivityChanged,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]

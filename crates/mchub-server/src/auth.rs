@@ -175,9 +175,7 @@ fn load_auth_user_by_hash(state: &AppState, token_hash: &str) -> ApiResult<AuthU
         state.tube.auth_cache.evict_user(&session.user.id);
         state.chat.disconnect_user_sessions(&session.user.id);
         state.syncplay.disconnect_user(&session.user.id);
-        state
-            .tube
-            .leave_all_parties_and_broadcast(&state.chat, &session.user.id);
+        state.leave_all_media_parties_and_broadcast(&session.user.id);
         let mut drained = state.player.drain_user(&session.user.id);
         drained.extend(state.player.drain_session(token_hash));
         crate::player::spawn_teardown(state, drained);
@@ -691,6 +689,7 @@ async fn login_handler(
         user,
         seerr,
         tube,
+        music: state.music.status_for_user(tube_allowed),
         demo_mode: state.config.demo_mode && state.config.jellyfin_url.is_none(),
         jellyfin_public_url: state
             .config
@@ -769,9 +768,7 @@ async fn logout_handler(
                 .chat
                 .has_other_session_connections(&session.user.id, &token_hash)
             {
-                state
-                    .tube
-                    .leave_all_parties_and_broadcast(&state.chat, &session.user.id);
+                state.leave_all_media_parties_and_broadcast(&session.user.id);
             }
             state.player.invalidate_user_caches(&session.user.id);
             let handles = state.player.drain_session(&token_hash);
@@ -831,6 +828,7 @@ async fn me_handler(State(state): State<Arc<AppState>>, mut auth: AuthUser) -> A
         user: auth.session.user,
         seerr,
         tube,
+        music: state.music.status_for_user(tube_allowed),
         demo_mode: state.config.demo_mode && state.config.jellyfin_url.is_none(),
         jellyfin_public_url: state
             .config
@@ -954,9 +952,7 @@ async fn revoke_session_handler(
         .chat
         .has_other_session_connections(&auth.session.user.id, &target.token_hash)
     {
-        state
-            .tube
-            .leave_all_parties_and_broadcast(&state.chat, &auth.session.user.id);
+        state.leave_all_media_parties_and_broadcast(&auth.session.user.id);
     }
     let handles = state.player.drain_session(&target.token_hash);
     let logouts = match state.crypto.decrypt_str(&target.jf_token_enc) {

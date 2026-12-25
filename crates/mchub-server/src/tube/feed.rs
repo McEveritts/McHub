@@ -176,6 +176,10 @@ async fn poll_channel_scaled(
                 return true;
             }
             Err(err) => {
+                // McHub held the request back itself: the channel is simply asked again later.
+                if err.is_local_refusal() {
+                    return false;
+                }
                 // Definitive per-channel answers (deleted channel, bad id) are not a sign of
                 // RSS being blocked, so they do not feed the breaker.
                 let counts = !matches!(

@@ -2,16 +2,18 @@
 
 mod extract;
 
-use crate::clients::{ClientProfile, ClientRegistry, ClientRole, DEFAULT_PLAYER_CHAIN};
+use crate::clients::{
+    ClientProfile, ClientRegistry, ClientRole, MusicClient, DEFAULT_PLAYER_CHAIN,
+};
 use crate::egress::{
     build_innertube_client, build_media_client, build_offline_client, build_playlist_client,
-    validate_caption_url, validate_hls_manifest_url, EgressFamily,
+    validate_caption_url, validate_googlevideo_url, validate_hls_manifest_url, EgressFamily,
 };
 use crate::error::{most_severe, YouTubeError};
 use crate::formats::{
-    classify_media_status, normalize_youtube_vtt, select_formats, synthesize_dash_mpd,
-    DirectRangeStreamSource, ExtractedPlayer, FormatSelection, MediaFormat, MediaStatus,
-    MpdTextTrack, RangeRequest, StreamSource,
+    classify_media_status, normalize_youtube_vtt, select_audio_format, select_formats,
+    synthesize_dash_mpd, DirectRangeStreamSource, ExtractedPlayer, FormatSelection, MediaFormat,
+    MediaStatus, MpdTextTrack, RangeRequest, StreamSource,
 };
 use crate::hedge::{AnswerTimes, AttemptClock};
 use crate::innertube::browse::{
@@ -55,6 +57,13 @@ use url::Url;
 
 /// Stable, long-lived public video used by the canary.
 pub const DEFAULT_CANARY_VIDEO_ID: &str = "jNQXAC9IVRw";
+/// Default search query used by [`YouTubeEngine::run_music_canary`].
+pub const DEFAULT_MUSIC_CANARY_QUERY: &str = "kendrick lamar";
+/// Stable public ATV music track used by [`YouTubeEngine::run_music_canary`].
+pub const DEFAULT_MUSIC_CANARY_VIDEO_ID: &str = "phLb_SoPBlA";
+/// Maximum distinct non-POT player clients allowed to hit bot-check / rate-limit
+/// errors in a single extraction or re-mint call before the chain stops early.
+pub const MAX_NON_POT_PRESSURE_HITS: usize = 2;
 const PLAYER_ID_TTL: Duration = Duration::from_secs(3600);
 const PLAYER_SCRIPT_CACHE: usize = 4;
 const OVERRIDE_CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -66,6 +75,8 @@ const MIN_URL_LIFETIME_SECS: i64 = 120;
 /// How long a video served by a `reextract_unstable` client keeps preferring
 /// stable clients on re-extraction (comfortably beyond URL lifetime).
 const UNSTABLE_SERVED_TTL: Duration = Duration::from_secs(24 * 3600);
+/// How long YouTube keeps a media URL valid.
+const MEDIA_URL_LIFETIME_SECS: u64 = 6 * 3_600;
 /// How long a client whose media URLs are refused goes last in the chain.
 const MEDIA_REFUSED_CLIENT_TTL: Duration = Duration::from_secs(30 * 60);
 /// Fresh URLs a caller should try for one media request that keeps being
@@ -95,6 +106,8 @@ pub struct YouTubeEngineConfig {
     pub player_cache_capacity: usize,
     pub watch_cache_capacity: usize,
     pub canary_video_id: String,
+    pub music_canary_query: String,
+    pub music_canary_video_id: String,
 }
 
 impl Default for YouTubeEngineConfig {
@@ -115,6 +128,8 @@ impl Default for YouTubeEngineConfig {
             player_cache_capacity: 512,
             watch_cache_capacity: 256,
             canary_video_id: DEFAULT_CANARY_VIDEO_ID.to_string(),
+            music_canary_query: DEFAULT_MUSIC_CANARY_QUERY.to_string(),
+            music_canary_video_id: DEFAULT_MUSIC_CANARY_VIDEO_ID.to_string(),
         }
     }
 }
@@ -211,6 +226,41 @@ impl ExtractedWatch {
     }
 }
 
+/// A single-stream audio-only extraction (`/player` only, no `/next`),
+/// preferring AAC itag 140 -> other AAC m4a -> Opus, non-DRC, original track.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedAudio {
+    pub video_id: String,
+    pub format: MediaFormat,
+    /// Player profile that minted the stream URL (its media headers must be used).
+    pub client_profile: ClientProfile,
+    pub title: String,
+    pub duration_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_db: Option<f64>,
+    pub expires_at: DateTime<Utc>,
+    /// True when served from an in-memory or persistent cache.
+    #[serde(default)]
+    pub from_cache: bool,
+}
+
+impl ExtractedAudio {
+    pub fn video_id(&self) -> &str {
+        &self.video_id
+    }
+
+    pub fn client_used(&self) -> &str {
+        &self.client_profile.key
+    }
+
+    /// True when the signed URL and expiry timestamp still have at least
+    /// `MIN_URL_LIFETIME_SECS` remaining.
+    pub fn is_fresh(&self) -> bool {
+        let cutoff = Utc::now().timestamp() + MIN_URL_LIFETIME_SECS;
+        url_still_fresh(&self.format) && self.expires_at.timestamp() > cutoff
+    }
+}
+
 /// Snapshot for `/api/hub/tube/admin/health`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EngineHealth {
@@ -230,6 +280,8 @@ pub struct EngineHealth {
     pub registry_revision: String,
     pub player_id: Option<String>,
     pub last_canary: Option<CanaryReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_music_canary: Option<MusicCanaryReport>,
 }
 
 /// Result of [`YouTubeEngine::run_canary`].
@@ -241,6 +293,25 @@ pub struct CanaryReport {
     pub client_used: Option<String>,
     pub formats: usize,
     pub media_ok: Option<bool>,
+    pub latency_ms: u64,
+    pub error: Option<String>,
+}
+
+/// Result of [`YouTubeEngine::run_music_canary`]: one YouTube Music search
+/// (`WEB_REMIX`) plus one fresh audio-only extraction (`/player`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MusicCanaryReport {
+    pub ok: bool,
+    pub checked_at: String,
+    pub query: String,
+    pub search_ok: bool,
+    pub video_id: String,
+    pub client_used: Option<String>,
+    pub itag: Option<u32>,
+    pub mime_type: Option<String>,
+    pub audio_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_db: Option<f64>,
     pub latency_ms: u64,
     pub error: Option<String>,
 }
@@ -265,7 +336,18 @@ struct OverrideWatch {
 }
 
 type WatchResult = Result<Arc<ExtractedWatch>, YouTubeError>;
+type AudioResult = Result<Arc<ExtractedAudio>, YouTubeError>;
 type PlayerResult = Result<Arc<ExtractedPlayer>, YouTubeError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChainMode {
+    /// Full watch extraction: demands DASH video+audio (or live HLS), keeping
+    /// progressive-only as a degraded last resort.
+    FullWatch,
+    /// Audio-only extraction: succeeds as soon as a usable single-file audio
+    /// format exists (no video requirement, no `/next`).
+    AudioOnly,
+}
 
 struct EngineInner {
     config: YouTubeEngineConfig,
@@ -284,6 +366,7 @@ struct EngineInner {
     pot_checked_at: Mutex<Option<Instant>>,
     players: TtlCache<(String, String), Arc<ExtractedPlayer>>,
     watches: TtlCache<String, Arc<ExtractedWatch>>,
+    audios: TtlCache<String, Arc<ExtractedAudio>>,
     nexts: TtlCache<String, Arc<NextInfo>>,
     /// Videos that could not be played a moment ago.
     refusals: TtlCache<String, YouTubeError>,
@@ -298,11 +381,17 @@ struct EngineInner {
     play_flight: SingleFlight<String, WatchResult>,
     audience: extract::Audience,
     next_flight: SingleFlight<String, Result<Arc<NextInfo>, YouTubeError>>,
+    audio_flight: SingleFlight<String, AudioResult>,
+    audio_audience: extract::Audience,
     /// Clients whose media URLs were refused in a brand-new session as well.
     media_refused_clients: TtlCache<String, ()>,
+    /// Videos that recently tripped `MAX_NON_POT_PRESSURE_HITS` clients so
+    /// immediate retries of one odd video cannot exhaust reserve clients.
+    pressure_failed_videos: TtlCache<String, String>,
     player_flight: SingleFlight<(String, String), PlayerResult>,
     player_js: tokio::sync::Mutex<PlayerJsCache>,
     last_canary: Mutex<Option<CanaryReport>>,
+    last_music_canary: Mutex<Option<MusicCanaryReport>>,
 }
 
 /// Self-contained YouTube engine. Cheap to clone (shared state behind `Arc`).
@@ -327,6 +416,52 @@ fn validate_video_id(video_id: &str) -> Result<(), YouTubeError> {
     } else {
         Err(YouTubeError::InvalidInput(format!(
             "invalid video id {video_id:?}"
+        )))
+    }
+}
+
+fn validate_music_browse_id(raw: &str) -> Result<&str, YouTubeError> {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= 256
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'=' | b'%'));
+    if ok {
+        Ok(trimmed)
+    } else {
+        Err(YouTubeError::InvalidInput(format!(
+            "invalid music browse id {raw:?}"
+        )))
+    }
+}
+
+fn validate_music_params(raw: &str) -> Result<&str, YouTubeError> {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= 2048
+        && trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'=' | b'%' | b'+' | b'/')
+        });
+    if ok {
+        Ok(trimmed)
+    } else {
+        Err(YouTubeError::InvalidInput("invalid music params".into()))
+    }
+}
+
+fn validate_music_playlist_id(raw: &str) -> Result<&str, YouTubeError> {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if ok {
+        Ok(trimmed)
+    } else {
+        Err(YouTubeError::InvalidInput(format!(
+            "invalid music playlist id {raw:?}"
         )))
     }
 }
@@ -390,11 +525,65 @@ fn player_ttl(player: &ExtractedPlayer) -> Duration {
     Duration::from_secs(secs)
 }
 
+fn audio_ttl(audio: &ExtractedAudio) -> Duration {
+    let now = Utc::now().timestamp();
+    let url_exp = audio
+        .format
+        .url_expiry()
+        .unwrap_or(audio.expires_at.timestamp());
+    let remaining = url_exp
+        .min(audio.expires_at.timestamp())
+        .saturating_sub(now);
+    if remaining <= MIN_URL_LIFETIME_SECS {
+        return Duration::from_secs(0);
+    }
+    let margin = (remaining / 4).clamp(MIN_URL_LIFETIME_SECS, 1800);
+    let secs = remaining.saturating_sub(margin).clamp(60, 6 * 3600) as u64;
+    Duration::from_secs(secs)
+}
+
+fn audio_from_player(
+    player: &ExtractedPlayer,
+    profile: &ClientProfile,
+    from_cache: bool,
+) -> Option<ExtractedAudio> {
+    let format = select_audio_format(&player.formats)?;
+    let duration_secs = player
+        .video
+        .duration_secs
+        .filter(|d| *d > 0)
+        .map(|d| d as f64)
+        .or_else(|| {
+            format
+                .approx_duration_ms
+                .filter(|ms| *ms > 0)
+                .map(|ms| ms as f64 / 1000.0)
+        })
+        .unwrap_or_else(|| player.duration_secs());
+    let loudness_db = format.loudness_db.or(player.loudness_db);
+    let expires_at = format
+        .url_expiry()
+        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+        .map(|u| u.min(player.expires_at))
+        .unwrap_or(player.expires_at);
+    Some(ExtractedAudio {
+        video_id: player.video.video_id.clone(),
+        format,
+        client_profile: profile.clone(),
+        title: player.video.title.clone(),
+        duration_secs,
+        loudness_db,
+        expires_at,
+        from_cache,
+    })
+}
+
 fn find_format(player: &ExtractedPlayer, itag: u32, xtags_hash: &str) -> Option<MediaFormat> {
     player
         .formats
         .iter()
-        .find(|f| f.itag == itag && f.xtags_hash() == xtags_hash)
+        .filter(|f| f.itag == itag && f.xtags_hash() == xtags_hash)
+        .min_by_key(|f| f.is_drc)
         .cloned()
 }
 
@@ -475,8 +664,10 @@ impl YouTubeEngine {
     /// Build the engine (no network I/O happens here).
     pub fn new(config: YouTubeEngineConfig) -> Result<Self, YouTubeError> {
         let family = config.egress_family;
+        let gate = PolitenessGate::new(config.innertube_rps, config.background_rps);
         Self::build(
             config,
+            gate,
             Arc::new(HttpTransport(build_innertube_client(family)?)),
             build_media_client(family)?,
             build_playlist_client(family)?,
@@ -490,24 +681,28 @@ impl YouTubeEngine {
         transport: Arc<dyn Transport>,
     ) -> Result<Self, YouTubeError> {
         let offline = build_offline_client()?;
-        Self::build(config, transport, offline.clone(), offline)
+        let gate = PolitenessGate::new(config.innertube_rps, config.background_rps);
+        Self::build(config, gate, transport, offline.clone(), offline)
     }
 
     fn build(
         config: YouTubeEngineConfig,
+        gate: PolitenessGate,
         transport: Arc<dyn Transport>,
         media_http: reqwest::Client,
         playlist_http: reqwest::Client,
     ) -> Result<Self, YouTubeError> {
         let registry = ClientRegistry::load(config.clients_override_file.as_deref())?;
-        let gate = Arc::new(PolitenessGate::new(
-            config.innertube_rps,
-            config.background_rps,
-        ));
+        let gate = Arc::new(gate);
         for profile in registry.player_chain(&config.clients, config.pot_provider_url.is_some()) {
             gate.register_client(&profile.key);
         }
         gate.register_client(&registry.metadata_profile()?.key);
+        for music in [MusicClient::WebRemix, MusicClient::AndroidMusic] {
+            if let Ok(profile) = registry.music_profile(music) {
+                gate.register_client(&profile.key);
+            }
+        }
         let visitor = Arc::new(VisitorSessionManager::new());
         let mut jsc = JscSolver::new(config.jsc_mode)?;
         if let Some(exe) = &config.jsc_worker_exe {
@@ -534,6 +729,7 @@ impl YouTubeEngine {
             inner: Arc::new(EngineInner {
                 players: TtlCache::new(config.player_cache_capacity),
                 watches: TtlCache::new(config.watch_cache_capacity),
+                audios: TtlCache::new(config.player_cache_capacity),
                 nexts: TtlCache::new(config.watch_cache_capacity),
                 refusals: TtlCache::new(256),
                 guesses: TtlCache::new(256),
@@ -542,6 +738,7 @@ impl YouTubeEngine {
                 handles: TtlCache::new(1024),
                 unstable_served: TtlCache::new(config.player_cache_capacity.max(64)),
                 media_refused_clients: TtlCache::new(64),
+                pressure_failed_videos: TtlCache::new(config.player_cache_capacity.max(64)),
                 registry: RwLock::new(Arc::new(registry)),
                 override_watch: Mutex::new(OverrideWatch {
                     last_check: Instant::now(),
@@ -560,9 +757,12 @@ impl YouTubeEngine {
                 play_flight: SingleFlight::new(),
                 audience: Default::default(),
                 next_flight: SingleFlight::new(),
+                audio_flight: SingleFlight::new(),
+                audio_audience: Default::default(),
                 player_flight: SingleFlight::new(),
                 player_js: tokio::sync::Mutex::new(PlayerJsCache::default()),
                 last_canary: Mutex::new(None),
+                last_music_canary: Mutex::new(None),
                 config,
             }),
         })
@@ -611,8 +811,80 @@ impl YouTubeEngine {
     ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
         validate_video_id(video_id)?;
         self.inner
-            .extract_chain(video_id, &extract::Awaited::new(awaited))
+            .extract_chain(
+                video_id,
+                &extract::Awaited::new(awaited),
+                ChainMode::FullWatch,
+            )
             .await
+    }
+
+    /// Fresh in-memory audio extraction (from either the audio cache or an
+    /// already-cached watch extraction for `video_id`).
+    pub fn lookup_cached_audio(&self, video_id: &str) -> Option<ExtractedAudio> {
+        let key = video_id.to_string();
+        if let Some(hit) = self.inner.audios.get(&key) {
+            if hit.is_fresh() {
+                let mut audio = (*hit).clone();
+                audio.from_cache = true;
+                return Some(audio);
+            }
+            self.inner.audios.remove(&key);
+        }
+        let watch = self.inner.watches.get(&key)?;
+        audio_from_player(&watch.player, &watch.client_profile, true).filter(|a| a.is_fresh())
+    }
+
+    /// Hydrate the in-memory audio and format caches from a persisted audio
+    /// extraction (e.g. `tube-cache.sqlite` after restart). Ignored if expired,
+    /// not a player profile, or carrying an invalid media URL.
+    pub fn seed_cached_audio(&self, mut audio: ExtractedAudio) {
+        if !is_valid_yt_video_id(&audio.video_id)
+            || audio.client_profile.role != ClientRole::Player
+            || validate_googlevideo_url(&audio.format.url).is_err()
+            || !audio.is_fresh()
+        {
+            return;
+        }
+        let ttl = audio_ttl(&audio);
+        if ttl.is_zero() {
+            return;
+        }
+        audio.from_cache = true;
+        let vid = audio.video_id.clone();
+        let client_key = audio.client_profile.key.clone();
+        let player_key = (vid.clone(), client_key.clone());
+        if self.inner.players.get(&player_key).is_none() {
+            let mut summary = mchub_models::TubeVideoSummary {
+                video_id: vid.clone(),
+                title: audio.title.clone(),
+                ..Default::default()
+            };
+            if audio.duration_secs.is_finite() && audio.duration_secs > 0.0 {
+                summary.duration_secs = Some(audio.duration_secs.round() as u64);
+            }
+            let player = ExtractedPlayer {
+                video: summary,
+                formats: vec![audio.format.clone()],
+                expires_at: audio.expires_at,
+                expires_in_secs: MEDIA_URL_LIFETIME_SECS,
+                // The session it was asked for with is no newer than the URL itself.
+                session_at: Some(
+                    audio.expires_at - chrono::Duration::seconds(MEDIA_URL_LIFETIME_SECS as i64),
+                ),
+                client_used: client_key,
+                loudness_db: audio.loudness_db,
+                ..Default::default()
+            };
+            self.inner.players.insert(player_key, Arc::new(player), ttl);
+        }
+        self.inner.audios.insert(vid, Arc::new(audio), ttl);
+    }
+
+    /// Forgets the remembered song of `video_id`, whose URL YouTube refused. The extraction it
+    /// came from stays: it is what a fresh URL is compared with.
+    pub fn evict_cached_audio(&self, video_id: &str) {
+        self.inner.audios.remove(&video_id.to_string());
     }
 
     /// YouTube's related list for a video, without resolving its streams. Runs in the paced
@@ -806,6 +1078,147 @@ impl YouTubeEngine {
         }
     }
 
+    /// Raw YouTube Music `/browse` call (`FEmusic_*`, artist, album, playlist,
+    /// lyrics, related, credits) using the chosen metadata-only [`MusicClient`].
+    pub async fn music_browse(
+        &self,
+        browse_id: Option<&str>,
+        params: Option<&str>,
+        continuation: Option<&str>,
+        client: MusicClient,
+        lane: Lane,
+    ) -> Result<serde_json::Value, YouTubeError> {
+        let body = if let Some(c) = continuation {
+            build_continuation_body(validate_cursor(c)?)
+        } else {
+            let id = browse_id.ok_or_else(|| {
+                YouTubeError::InvalidInput("music_browse requires browse_id or continuation".into())
+            })?;
+            let id = validate_music_browse_id(id)?;
+            let mut body = serde_json::json!({ "browseId": id });
+            if let Some(p) = params {
+                body["params"] = serde_json::json!(validate_music_params(p)?);
+            }
+            body
+        };
+        self.inner.music_call("browse", body, client, lane).await
+    }
+
+    /// Raw YouTube Music `/browse` call carrying `formData.selectedValues`
+    /// (used for `FEmusic_charts` country selection).
+    pub async fn music_browse_form(
+        &self,
+        browse_id: &str,
+        params: Option<&str>,
+        selected_values: &[String],
+        client: MusicClient,
+        lane: Lane,
+    ) -> Result<serde_json::Value, YouTubeError> {
+        const MAX_FORM_VALUES: usize = 8;
+        let id = validate_music_browse_id(browse_id)?;
+        if selected_values.is_empty() || selected_values.len() > MAX_FORM_VALUES {
+            return Err(YouTubeError::InvalidInput(
+                "music_browse_form requires 1..=8 selected_values".into(),
+            ));
+        }
+        let mut validated = Vec::with_capacity(selected_values.len());
+        for raw in selected_values {
+            let trimmed = raw.trim();
+            let valid_code = trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_uppercase());
+            if !valid_code {
+                return Err(YouTubeError::InvalidInput(format!(
+                    "invalid music form value {raw:?}"
+                )));
+            }
+            validated.push(trimmed);
+        }
+        let mut body = serde_json::json!({
+            "browseId": id,
+            "formData": { "selectedValues": validated },
+        });
+        if let Some(p) = params {
+            body["params"] = serde_json::json!(validate_music_params(p)?);
+        }
+        self.inner.music_call("browse", body, client, lane).await
+    }
+
+    /// Raw YouTube Music `/search` call via `WEB_REMIX`.
+    pub async fn music_search(
+        &self,
+        query: Option<&str>,
+        params: Option<&str>,
+        continuation: Option<&str>,
+        lane: Lane,
+    ) -> Result<serde_json::Value, YouTubeError> {
+        let body = if let Some(c) = continuation {
+            build_continuation_body(validate_cursor(c)?)
+        } else {
+            let q = query.ok_or_else(|| {
+                YouTubeError::InvalidInput("music_search requires query or continuation".into())
+            })?;
+            let q = validate_query(q)?;
+            let p = params.map(validate_music_params).transpose()?;
+            build_search_body(&q, p)
+        };
+        self.inner
+            .music_call("search", body, MusicClient::WebRemix, lane)
+            .await
+    }
+
+    /// Raw YouTube Music `/next` call (queue, radio, lyrics/related tabs).
+    pub async fn music_next(
+        &self,
+        video_id: Option<&str>,
+        playlist_id: Option<&str>,
+        params: Option<&str>,
+        continuation: Option<&str>,
+        client: MusicClient,
+        lane: Lane,
+    ) -> Result<serde_json::Value, YouTubeError> {
+        if video_id.is_none() && playlist_id.is_none() && continuation.is_none() {
+            return Err(YouTubeError::InvalidInput(
+                "music_next requires video_id, playlist_id, or continuation".into(),
+            ));
+        }
+        let mut body = serde_json::json!({
+            "isAudioOnly": true,
+            "enablePersistentPlaylistPanel": true,
+            "tunerSettingValue": "AUTOMIX_SETTING_NORMAL",
+        });
+        if let Some(vid) = video_id {
+            validate_video_id(vid)?;
+            body["videoId"] = serde_json::json!(vid);
+        }
+        if let Some(pid) = playlist_id {
+            let pid = validate_music_playlist_id(pid)?;
+            body["playlistId"] = serde_json::json!(pid);
+        }
+        if let Some(p) = params {
+            body["params"] = serde_json::json!(validate_music_params(p)?);
+        }
+        if let Some(c) = continuation {
+            body["continuation"] = serde_json::json!(validate_cursor(c)?);
+        }
+        self.inner.music_call("next", body, client, lane).await
+    }
+
+    /// Raw YouTube Music `/music/get_search_suggestions` call via `WEB_REMIX`.
+    pub async fn music_suggestions(
+        &self,
+        query: &str,
+        lane: Lane,
+    ) -> Result<serde_json::Value, YouTubeError> {
+        let q = validate_query(query)?;
+        self.inner
+            .music_call(
+                "music/get_search_suggestions",
+                serde_json::json!({ "input": q }),
+                MusicClient::WebRemix,
+                lane,
+            )
+            .await
+    }
+
     /// Fetch + parse a channel's Atom feed (background lane).
     pub async fn fetch_rss(&self, channel_id: &str) -> Result<Vec<RssFeedEntry>, YouTubeError> {
         self.fetch_rss_with_lane(channel_id, Lane::Background).await
@@ -818,6 +1231,7 @@ impl YouTubeEngine {
         lane: Lane,
     ) -> Result<Vec<RssFeedEntry>, YouTubeError> {
         let url = channel_feed_url(channel_id)?;
+        self.inner.check_background_pressure(lane)?;
         let web = self.inner.registry().metadata_profile()?.clone();
         let xml = self
             .inner
@@ -980,8 +1394,7 @@ impl YouTubeEngine {
         }
     }
 
-    /// Re-extract to mint a fresh URL for a format: with the same client unless
-    /// its media URLs are being refused, then with the rest of the chain.
+    /// [`Self::remint_format_with_lane`] for someone who is waiting for it.
     pub async fn remint_format(
         &self,
         video_id: &str,
@@ -989,6 +1402,21 @@ impl YouTubeEngine {
         itag: u32,
         xtags_hash: &str,
     ) -> Result<(MediaFormat, ClientProfile), YouTubeError> {
+        self.remint_format_with_lane(video_id, client, itag, xtags_hash, Lane::Playback)
+            .await
+    }
+
+    /// Re-extract to mint a fresh URL for a format: with the same client unless
+    /// its media URLs are being refused, then with the rest of the chain.
+    pub async fn remint_format_with_lane(
+        &self,
+        video_id: &str,
+        client: &str,
+        itag: u32,
+        xtags_hash: &str,
+        lane: Lane,
+    ) -> Result<(MediaFormat, ClientProfile), YouTubeError> {
+        self.inner.check_background_pressure(lane)?;
         validate_video_id(video_id)?;
         let registry = self.inner.registry();
         let original = registry
@@ -1007,14 +1435,23 @@ impl YouTubeEngine {
             .get(&(video_id.to_string(), original.key.clone()))
             .and_then(|p| find_format(&p, itag, xtags_hash))
             .and_then(|f| f.effective_content_length());
-        let chain = registry.player_chain(&self.inner.config.clients, self.inner.pot.is_some());
+        let chain = self.inner.runnable_player_chain();
         let mut candidates = remint_candidates(&original, &chain);
         self.inner.put_refused_clients_last(&mut candidates);
 
         let mut errors = Vec::new();
         let mut attempted = false;
+        let mut non_pot_pressure_hits = 0usize;
         for profile in candidates {
             if !self.inner.gate.is_available(&profile.key) {
+                continue;
+            }
+            if !profile.needs_pot && non_pot_pressure_hits >= MAX_NON_POT_PRESSURE_HITS {
+                tracing::debug!(
+                    client = %profile.key,
+                    video_id,
+                    "skipping remaining non-POT remint client after consecutive bot/rate-limit errors"
+                );
                 continue;
             }
             attempted = true;
@@ -1025,9 +1462,7 @@ impl YouTubeEngine {
                 .inner
                 .player_flight
                 .run((vid.clone(), profile.key.clone()), move || async move {
-                    inner
-                        .extract_single_client(&vid, &prof, Lane::Playback)
-                        .await
+                    inner.extract_single_client(&vid, &prof, lane).await
                 })
                 .await;
             match player {
@@ -1037,6 +1472,7 @@ impl YouTubeEngine {
                             || format.effective_content_length().is_none()
                             || format.effective_content_length() == expected_len =>
                     {
+                        self.inner.audios.remove(&video_id.to_string());
                         return Ok((format, profile));
                     }
                     Some(_) => errors.push(YouTubeError::NotFound(format!(
@@ -1049,7 +1485,12 @@ impl YouTubeEngine {
                     ))),
                 },
                 Err(err) if err.is_definitive() => return Err(err),
-                Err(err) => errors.push(err),
+                Err(err) => {
+                    if err.is_bot_or_rate_limit() && !profile.needs_pot {
+                        non_pot_pressure_hits += 1;
+                    }
+                    errors.push(err);
+                }
             }
         }
         if !attempted {
@@ -1105,15 +1546,13 @@ impl YouTubeEngine {
     /// True when the configured player chain is under upstream bot-check /
     /// rate-limit pressure (or every player client is cooling down).
     pub fn player_under_pressure(&self) -> bool {
-        let registry = self.inner.registry();
-        let chain = registry.player_chain(&self.inner.config.clients, self.inner.pot.is_some());
-        let keys: Vec<&str> = chain.iter().map(|p| p.key.as_str()).collect();
-        self.inner.gate.has_active_pressure(&keys)
+        self.inner.player_under_pressure()
     }
 
     /// Clear every client's circuit breaker cooldown and failure counters.
     /// Returns how many clients had active cooldown/error state cleared.
     pub fn reset_client_breakers(&self) -> usize {
+        self.inner.pressure_failed_videos.clear();
         self.inner.gate.reset_breakers()
     }
 
@@ -1161,6 +1600,11 @@ impl YouTubeEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            last_music_canary: inner
+                .last_music_canary
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
         }
     }
 
@@ -1182,7 +1626,7 @@ impl YouTubeEngine {
         };
         let probed = match self.inner.available_player_chain(&video_id) {
             Ok(_) => self
-                .extract_watch(&video_id, true)
+                .extract_watch_as(&video_id, true, Lane::Foreground, true)
                 .await
                 .map(|watch| (watch.player.clone(), watch.client_profile.clone())),
             Err(YouTubeError::RateLimited(_)) => match self.inner.canary_cooldown_probe_client() {
@@ -1246,6 +1690,99 @@ impl YouTubeEngine {
         *self
             .inner
             .last_canary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
+        Ok(report)
+    }
+
+    /// Music self-test using configured `music_canary_query` and
+    /// `music_canary_video_id`: one YouTube Music search (`WEB_REMIX`) and one
+    /// fresh audio-only extraction.
+    pub async fn run_music_canary(&self) -> Result<MusicCanaryReport, YouTubeError> {
+        let query = self.inner.config.music_canary_query.clone();
+        let video_id = self.inner.config.music_canary_video_id.clone();
+        self.run_music_canary_for(&query, &video_id).await
+    }
+
+    /// Music self-test for an explicit `(query, video_id)` pair: runs one
+    /// `music_search` and one fresh audio-only extraction (probing a single
+    /// candidate player client if all player clients are cooling down), stores
+    /// the report in `health().last_music_canary`, and returns it.
+    pub async fn run_music_canary_for(
+        &self,
+        query: &str,
+        video_id: &str,
+    ) -> Result<MusicCanaryReport, YouTubeError> {
+        let started = Instant::now();
+        let query = validate_query(query)?.to_string();
+        validate_video_id(video_id)?;
+        if self.inner.pot.is_some() {
+            let _ = self.pot_health().await;
+        }
+        let mut report = MusicCanaryReport {
+            checked_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+            query: query.clone(),
+            video_id: video_id.to_string(),
+            ..Default::default()
+        };
+        let mut errors: Vec<String> = Vec::new();
+
+        match self
+            .music_search(Some(&query), None, None, Lane::Foreground)
+            .await
+        {
+            Ok(json) if json.get("contents").is_some() => {
+                report.search_ok = true;
+            }
+            Ok(_) => {
+                errors.push("music search response missing contents".into());
+            }
+            Err(err) => {
+                errors.push(format!("music search: {err}"));
+            }
+        }
+
+        let audio_res = match self.inner.available_player_chain(video_id) {
+            Ok(_) => {
+                let awaited = extract::Awaited::new(true);
+                self.inner.build_audio(video_id, &awaited).await
+            }
+            Err(YouTubeError::RateLimited(_)) => match self.inner.canary_cooldown_probe_client() {
+                Some(profile) => self
+                    .inner
+                    .extract_single_client(video_id, &profile, Lane::Foreground)
+                    .await
+                    .and_then(|player| {
+                        audio_from_player(&player, &profile, false)
+                            .ok_or(YouTubeError::NoPlayableFormats)
+                    }),
+                None => Err(YouTubeError::RateLimited(
+                    "all player clients are cooling down after upstream errors".into(),
+                )),
+            },
+            Err(err) => Err(err),
+        };
+        match audio_res {
+            Ok(audio) => {
+                report.client_used = Some(audio.client_profile.key);
+                report.itag = Some(audio.format.itag);
+                report.mime_type = Some(audio.format.mime_type);
+                report.loudness_db = audio.loudness_db;
+                report.audio_ok = true;
+            }
+            Err(err) => {
+                errors.push(format!("audio extraction: {err}"));
+            }
+        }
+
+        report.ok = report.search_ok && report.audio_ok;
+        if !errors.is_empty() {
+            report.error = Some(errors.join("; "));
+        }
+        report.latency_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        *self
+            .inner
+            .last_music_canary
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(report.clone());
         Ok(report)
@@ -1327,6 +1864,14 @@ impl EngineInner {
         for profile in fresh.player_chain(&self.config.clients, self.pot.is_some()) {
             self.gate.register_client(&profile.key);
         }
+        if let Ok(web) = fresh.metadata_profile() {
+            self.gate.register_client(&web.key);
+        }
+        for music in [MusicClient::WebRemix, MusicClient::AndroidMusic] {
+            if let Ok(profile) = fresh.music_profile(music) {
+                self.gate.register_client(&profile.key);
+            }
+        }
         *self.registry.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
         Ok(revision)
     }
@@ -1376,13 +1921,65 @@ impl EngineInner {
             .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     }
 
+    /// Configured player chain filtered to clients that can actually run with
+    /// the current JSC and PO-token setup. When `JscMode::Off`, `needs_js`
+    /// clients are omitted unless every configured player client requires JS.
+    fn runnable_player_chain(&self) -> Vec<ClientProfile> {
+        let registry = self.registry();
+        let chain = registry.player_chain(&self.config.clients, self.pot.is_some());
+        if self.jsc.is_enabled() {
+            return chain;
+        }
+        let no_js: Vec<ClientProfile> = chain.iter().filter(|p| !p.needs_js).cloned().collect();
+        if no_js.is_empty() {
+            chain
+        } else {
+            no_js
+        }
+    }
+
+    fn player_under_pressure(&self) -> bool {
+        let chain = self.runnable_player_chain();
+        let keys: Vec<&str> = chain.iter().map(|p| p.key.as_str()).collect();
+        self.gate.has_active_pressure(&keys)
+    }
+
+    fn any_player_client_open(&self) -> bool {
+        let chain = self.runnable_player_chain();
+        let keys: Vec<&str> = chain.iter().map(|p| p.key.as_str()).collect();
+        self.gate.any_open(&keys)
+    }
+
+    fn check_background_pressure(&self, lane: Lane) -> Result<(), YouTubeError> {
+        if lane == Lane::Background && self.player_under_pressure() {
+            return Err(YouTubeError::RateLimited(
+                "background polling paused while player clients cool down".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An error while a video that several clients refused is not to be asked for again.
+    fn check_video_pressure(&self, video_id: &str) -> Result<(), YouTubeError> {
+        let key = video_id.to_string();
+        let Some(cached) = self.pressure_failed_videos.get(&key) else {
+            return Ok(());
+        };
+        if self.any_player_client_open() {
+            return Err(YouTubeError::RateLimited(cached));
+        }
+        self.pressure_failed_videos.remove(&key);
+        Ok(())
+    }
+
     fn note_client_error(&self, client: &str, err: &YouTubeError) {
         match err {
             YouTubeError::BotCheck(_) => {
                 self.visitor.mark_bot_check();
                 self.gate.record_failure(client, &err.to_string(), true);
             }
-            YouTubeError::RateLimited(msg) if !msg.contains("politeness gate") => {
+            YouTubeError::RateLimited(_) if !err.is_local_refusal() => {
+                self.visitor.mark_bot_check();
                 self.gate.record_failure(client, &err.to_string(), true);
             }
             YouTubeError::Network(_)
@@ -1406,6 +2003,7 @@ impl EngineInner {
         lane: Lane,
         read: impl FnOnce(serde_json::Value) -> T + Send + 'static,
     ) -> Result<T, YouTubeError> {
+        self.check_background_pressure(lane)?;
         let registry = self.registry();
         let web = registry.metadata_profile()?.clone();
         if !self.gate.is_available(&web.key) {
@@ -1428,6 +2026,43 @@ impl EngineInner {
             }
             Err(err) => {
                 self.note_client_error(&web.key, &err);
+                Err(err)
+            }
+        }
+    }
+
+    async fn music_call(
+        &self,
+        endpoint: &str,
+        body: serde_json::Value,
+        client: MusicClient,
+        lane: Lane,
+    ) -> Result<serde_json::Value, YouTubeError> {
+        self.check_background_pressure(lane)?;
+        let registry = self.registry();
+        let profile = registry.music_profile(client)?.clone();
+        let web = registry.metadata_profile()?.clone();
+        if !self.gate.is_available(&profile.key) {
+            return Err(YouTubeError::RateLimited(format!(
+                "music client {} is cooling down after upstream errors",
+                profile.key
+            )));
+        }
+        let call = ApiCall {
+            endpoint,
+            profile: &profile,
+            metadata_profile: &web,
+            body,
+            lane,
+            clock: None,
+        };
+        match self.api.call(call, |json| json).await {
+            Ok(answer) => {
+                self.gate.record_success(&profile.key);
+                Ok(answer.value)
+            }
+            Err(err) => {
+                self.note_client_error(&profile.key, &err);
                 Err(err)
             }
         }
@@ -1656,6 +2291,7 @@ impl EngineInner {
             comments_cursor: None,
             comments_count_text: None,
             subscriber_count_text: None,
+            loudness_db: parsed.loudness_db,
         })
     }
 
@@ -1697,14 +2333,13 @@ impl EngineInner {
         chain.sort_by_key(|p| self.media_refused_clients.get(&p.key).is_some());
     }
 
-    /// Available player clients for `video_id` in fallback order, or an
-    /// immediate `InvalidInput` / `RateLimited` error when none can be tried.
+    /// Available runnable player clients for `video_id` in fallback order, or
+    /// an immediate `InvalidInput` / `RateLimited` error when none can be tried.
     fn available_player_chain(
         &self,
         video_id: &str,
     ) -> Result<(Vec<ClientProfile>, usize), YouTubeError> {
-        let registry = self.registry();
-        let chain = registry.player_chain(&self.config.clients, self.pot.is_some());
+        let chain = self.runnable_player_chain();
         if chain.is_empty() {
             return Err(YouTubeError::InvalidInput(
                 "no usable player clients configured".into(),
@@ -1728,12 +2363,12 @@ impl EngineInner {
         Ok((available, chain.len()))
     }
 
-    /// Pick a single candidate client for an explicit admin canary probe while
-    /// all player clients are cooling down: prefer a healthy PO-token client
-    /// first, otherwise the client whose cooldown expires soonest.
+    /// Pick a single runnable candidate client for an explicit admin canary
+    /// probe while all player clients are cooling down: prefer a healthy
+    /// PO-token client first, otherwise the runnable client whose cooldown
+    /// expires soonest.
     fn canary_cooldown_probe_client(&self) -> Option<ClientProfile> {
-        let registry = self.registry();
-        let chain = registry.player_chain(&self.config.clients, self.pot.is_some());
+        let chain = self.runnable_player_chain();
         if self.pot.is_some() && self.pot_health.load(Ordering::Relaxed) == 1 {
             if let Some(pot_client) = chain.iter().find(|p| p.needs_pot) {
                 return Some(pot_client.clone());
@@ -1741,20 +2376,18 @@ impl EngineInner {
         }
         let keys: Vec<&str> = chain.iter().map(|p| p.key.as_str()).collect();
         if let Some(key) = self.gate.earliest_open_client(&keys) {
-            if let Some(profile) = chain.into_iter().find(|p| p.key == key) {
-                return Some(profile);
+            if let Some(profile) = chain.iter().find(|p| p.key == key) {
+                return Some(profile.clone());
             }
         }
-        registry
-            .player_chain(&self.config.clients, self.pot.is_some())
-            .into_iter()
-            .next()
+        chain.into_iter().next()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::innertube::transport::{HttpReply, HttpRequest};
     use crate::live::LiveFacts;
 
     fn offline_engine() -> YouTubeEngine {
@@ -1779,6 +2412,8 @@ mod tests {
             "tv_samsung",
             "tv_downgraded",
             "web",
+            "web_remix",
+            "android_music",
         ] {
             assert!(clients.contains(&key), "{key} registered");
         }
@@ -2041,6 +2676,1163 @@ mod tests {
         assert_eq!(engine.reset_client_breakers(), 4);
         assert!(!engine.player_under_pressure());
         assert!(engine.gate().is_available("visionos"));
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockRequest {
+        path: String,
+        headers: std::collections::HashMap<String, String>,
+        body: serde_json::Value,
+    }
+
+    type Seen = Arc<Mutex<Vec<MockRequest>>>;
+    type Script = dyn Fn(&MockRequest) -> (u16, serde_json::Value) + Send + Sync;
+
+    /// A scripted InnerTube host that keeps a list of what it was asked.
+    #[derive(Clone)]
+    struct MockHost {
+        answer: Arc<Script>,
+        seen: Seen,
+    }
+
+    fn mock_host(
+        answer: impl Fn(&MockRequest) -> (u16, serde_json::Value) + Send + Sync + 'static,
+    ) -> (MockHost, Seen) {
+        let seen = Seen::default();
+        let host = MockHost {
+            answer: Arc::new(answer),
+            seen: seen.clone(),
+        };
+        (host, seen)
+    }
+
+    struct MockYouTube {
+        www: MockHost,
+        music: MockHost,
+    }
+
+    impl Transport for MockYouTube {
+        fn send(
+            &self,
+            request: HttpRequest,
+        ) -> futures::future::BoxFuture<'static, Result<HttpReply, YouTubeError>> {
+            let url = Url::parse(&request.url).expect("request url");
+            let host = match url.host_str() {
+                Some("music.youtube.com") => &self.music,
+                Some("www.youtube.com") => &self.www,
+                other => panic!("unexpected host {other:?}"),
+            };
+            let headers = request.headers.iter();
+            let request = MockRequest {
+                path: url[url::Position::BeforePath..].to_string(),
+                headers: headers
+                    .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+                    .collect(),
+                body: request.body.unwrap_or_default(),
+            };
+            host.seen.lock().unwrap().push(request.clone());
+            let (status, body) = (host.answer)(&request);
+            let reply = HttpReply {
+                status,
+                body: body.to_string().into(),
+            };
+            Box::pin(async move {
+                // Like a network, never answers before everybody else had a turn.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Ok(reply)
+            })
+        }
+    }
+
+    fn mock_engine(
+        config: YouTubeEngineConfig,
+        www: MockHost,
+        music: MockHost,
+        breaker_base: Duration,
+    ) -> YouTubeEngine {
+        let gate = PolitenessGate::with_breaker_base(
+            config.innertube_rps,
+            config.background_rps,
+            breaker_base,
+        );
+        let offline = build_offline_client().unwrap();
+        let transport = Arc::new(MockYouTube { www, music });
+        YouTubeEngine::build(config, gate, transport, offline.clone(), offline).expect("engine")
+    }
+
+    fn write_four_nojs_clients_override(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mchub-yt-rl-{}-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clients.json");
+        let override_json = serde_json::json!({
+            "schema": 1,
+            "revision": "test-nojs",
+            "clients": [
+                {
+                    "key": "reserve_a",
+                    "role": "player",
+                    "client_name": "RESERVE_A",
+                    "client_version": "1.0",
+                    "innertube_client_id": 102,
+                    "user_agent": "ReserveA/1.0",
+                    "needs_js": false,
+                    "needs_pot": false
+                },
+                {
+                    "key": "reserve_b",
+                    "role": "player",
+                    "client_name": "RESERVE_B",
+                    "client_version": "1.0",
+                    "innertube_client_id": 103,
+                    "user_agent": "ReserveB/1.0",
+                    "needs_js": false,
+                    "needs_pot": false
+                }
+            ]
+        });
+        std::fs::write(&path, override_json.to_string()).unwrap();
+        path
+    }
+
+    fn dash_player_ok(video_id: &str) -> serde_json::Value {
+        let expire = Utc::now().timestamp() + 21_540;
+        serde_json::json!({
+            "playabilityStatus": { "status": "OK" },
+            "videoDetails": {
+                "videoId": video_id,
+                "title": format!("Track {video_id}"),
+                "author": "Test Artist",
+                "channelId": "UC_x5XG1OV2P6uZZ5FSM9Ttw",
+                "lengthSeconds": "200"
+            },
+            "streamingData": {
+                "expiresInSeconds": "21540",
+                "adaptiveFormats": [
+                    {
+                        "itag": 137,
+                        "url": format!("https://rr1---sn-test.googlevideo.com/videoplayback?itag=137&clen=5000000&expire={expire}"),
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "bitrate": 2000000,
+                        "width": 1920,
+                        "height": 1080,
+                        "fps": 30,
+                        "contentLength": "5000000",
+                        "approxDurationMs": "200000",
+                        "initRange": { "start": "0", "end": "700" },
+                        "indexRange": { "start": "701", "end": "1400" }
+                    },
+                    {
+                        "itag": 140,
+                        "url": format!("https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=3200000&expire={expire}"),
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "bitrate": 128000,
+                        "contentLength": "3200000",
+                        "approxDurationMs": "200000",
+                        "loudnessDb": -6.2,
+                        "initRange": { "start": "0", "end": "600" },
+                        "indexRange": { "start": "601", "end": "1200" }
+                    }
+                ]
+            }
+        })
+    }
+
+    fn test_engine_four_clients(
+        base: MockHost,
+        override_path: PathBuf,
+        breaker_base: Duration,
+    ) -> YouTubeEngine {
+        let engine = mock_engine(
+            YouTubeEngineConfig {
+                clients: vec![
+                    "visionos".into(),
+                    "ios_producer".into(),
+                    "reserve_a".into(),
+                    "reserve_b".into(),
+                ],
+                clients_override_file: Some(override_path),
+                jsc_mode: JscMode::Off,
+                innertube_rps: 100.0,
+                background_rps: 100.0,
+                ..Default::default()
+            },
+            base.clone(),
+            base,
+            breaker_base,
+        );
+        engine
+            .visitor_session()
+            .seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now());
+        engine
+    }
+
+    #[tokio::test]
+    async fn rate_limit_playability_trips_breakers_stops_chain_and_pauses_background() {
+        let (base, seen) = mock_host(|req| {
+            if req.path.starts_with("/youtubei/v1/player") {
+                (
+                    200,
+                    serde_json::json!({
+                        "playabilityStatus": {
+                            "status": "UNPLAYABLE",
+                            "reason": "This content isn't available, try again later."
+                        }
+                    }),
+                )
+            } else {
+                (200, serde_json::json!({}))
+            }
+        });
+        let override_path = write_four_nojs_clients_override("stop-early");
+        let engine = test_engine_four_clients(base, override_path.clone(), Duration::from_secs(60));
+
+        let err = engine
+            .extract_watch("dQw4w9WgXcQ", false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, YouTubeError::RateLimited(_)), "{err:?}");
+
+        let player_clients: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.path.starts_with("/youtubei/v1/player"))
+            .filter_map(|r| {
+                r.body
+                    .pointer("/context/client/clientName")
+                    .and_then(|v| v.as_str())
+            })
+            .map(String::from)
+            .collect();
+        assert_eq!(
+            player_clients,
+            vec!["VISIONOS".to_string(), "IOS_PRODUCER".to_string()],
+            "chain must stop after 2 non-POT pressure hits"
+        );
+        assert!(!engine.gate().is_available("visionos"));
+        assert!(!engine.gate().is_available("ios_producer"));
+        assert!(engine.gate().is_available("reserve_a"));
+        assert!(engine.gate().is_available("reserve_b"));
+        assert!(engine.player_under_pressure());
+
+        // Background polling must pause without hitting upstream.
+        let before = seen.lock().unwrap().len();
+        let bg_err = engine
+            .channel_with_lane("UC_x5XG1OV2P6uZZ5FSM9Ttw", "videos", None, Lane::Background)
+            .await
+            .unwrap_err();
+        assert!(matches!(bg_err, YouTubeError::RateLimited(_)), "{bg_err:?}");
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            before,
+            "no upstream call while paused"
+        );
+
+        let _ = std::fs::remove_dir_all(override_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn single_odd_video_does_not_lock_out_youtube_page() {
+        let (base, seen) = mock_host(|req| {
+            if req.path.starts_with("/youtubei/v1/player") {
+                let vid = req
+                    .body
+                    .get("videoId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                if vid == "OddVideo001" {
+                    (
+                        200,
+                        serde_json::json!({
+                            "playabilityStatus": {
+                                "status": "UNPLAYABLE",
+                                "reason": "This content isn\u{2019}t available, try again later."
+                            }
+                        }),
+                    )
+                } else {
+                    (200, dash_player_ok(vid))
+                }
+            } else {
+                (200, serde_json::json!({}))
+            }
+        });
+        let override_path = write_four_nojs_clients_override("odd-video");
+        let engine = test_engine_four_clients(base, override_path.clone(), Duration::from_secs(60));
+
+        // 1. Odd video trips first two clients and stops early.
+        assert!(matches!(
+            engine.extract_watch("OddVideo001", false).await,
+            Err(YouTubeError::RateLimited(_))
+        ));
+        assert!(engine.player_under_pressure());
+        let calls_after_first = seen.lock().unwrap().len();
+
+        // 2. Retrying the same odd video must NOT burn reserve clients.
+        assert!(matches!(
+            engine.extract_watch("OddVideo001", false).await,
+            Err(YouTubeError::RateLimited(_))
+        ));
+        assert!(matches!(
+            engine.extract_watch("OddVideo001", true).await,
+            Err(YouTubeError::RateLimited(_))
+        ));
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            calls_after_first,
+            "retrying the odd video during cooldown must not touch upstream or reserve clients"
+        );
+        assert!(engine.gate().is_available("reserve_a"));
+        assert!(engine.gate().is_available("reserve_b"));
+
+        // 3. Another normal video succeeds via reserve_a and clears global pressure.
+        let ok = engine
+            .extract_watch("GoodVid0001", false)
+            .await
+            .expect("normal video must still play");
+        assert_eq!(ok.client_used(), "reserve_a");
+        assert!(
+            !engine.player_under_pressure(),
+            "successful playback on reserve client clears global pressure"
+        );
+
+        let _ = std::fs::remove_dir_all(override_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn breaker_recovers_after_window_and_restores_primary_client() {
+        use std::sync::atomic::AtomicBool;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let rec_flag = recovered.clone();
+        let (base, _seen) = mock_host(move |req| {
+            if req.path.starts_with("/youtubei/v1/player") {
+                let vid = req
+                    .body
+                    .get("videoId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("dQw4w9WgXcQ");
+                if rec_flag.load(Ordering::SeqCst) {
+                    (200, dash_player_ok(vid))
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "playabilityStatus": {
+                                "status": "UNPLAYABLE",
+                                "reason": "This content isn't available, try again later."
+                            }
+                        }),
+                    )
+                }
+            } else {
+                (200, serde_json::json!({}))
+            }
+        });
+        let override_path = write_four_nojs_clients_override("recovery");
+        // Long enough that a busy machine is still inside the window at the checks below.
+        let window = Duration::from_millis(1500);
+        let engine = test_engine_four_clients(base, override_path.clone(), window);
+
+        assert!(matches!(
+            engine.extract_watch("dQw4w9WgXcQ", false).await,
+            Err(YouTubeError::RateLimited(_))
+        ));
+        assert!(!engine.gate().is_available("visionos"));
+        assert!(engine.player_under_pressure());
+
+        recovered.store(true, Ordering::SeqCst);
+        tokio::time::sleep(window + Duration::from_millis(100)).await;
+
+        assert!(engine.gate().is_available("visionos"));
+        assert!(!engine.player_under_pressure());
+
+        let watch = engine
+            .extract_watch("dQw4w9WgXcQ", false)
+            .await
+            .expect("recovers after breaker window");
+        assert_eq!(watch.client_used(), "visionos");
+        let health = engine.health();
+        let vision = health
+            .clients
+            .iter()
+            .find(|c| c.client == "visionos")
+            .unwrap();
+        assert!(vision.healthy);
+        assert_eq!(vision.trips, 0);
+        assert_eq!(vision.consecutive_failures, 0);
+
+        let _ = std::fs::remove_dir_all(override_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn music_transport_routes_headers_bodies_and_breakers() {
+        let (yt_base, yt_seen) = mock_host(|_| (200, serde_json::json!({})));
+        let (music_base, music_seen) = mock_host(|req| {
+            if req
+                .path
+                .starts_with("/youtubei/v1/music/get_search_suggestions")
+            {
+                (
+                    200,
+                    serde_json::json!({
+                        "contents": [{"searchSuggestionsSectionRenderer": {"contents": []}}]
+                    }),
+                )
+            } else if req.path.starts_with("/youtubei/v1/browse")
+                && req.body.get("browseId").and_then(|v| v.as_str()) == Some("TRIGGER_429")
+            {
+                (
+                    429,
+                    serde_json::json!({"error": {"code": 429, "message": "rate limited"}}),
+                )
+            } else {
+                (
+                    200,
+                    serde_json::json!({
+                        "responseContext": {"visitorData": "CgtNdXNpY1Zpc2l0b3I"},
+                        "contents": {"ok": true}
+                    }),
+                )
+            }
+        });
+
+        let engine = mock_engine(
+            YouTubeEngineConfig {
+                jsc_mode: JscMode::Off,
+                innertube_rps: 100.0,
+                background_rps: 100.0,
+                ..Default::default()
+            },
+            yt_base,
+            music_base,
+            Duration::from_secs(60),
+        );
+        engine
+            .visitor_session()
+            .seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now());
+
+        // Input validation rejects bad arguments before network.
+        assert!(matches!(
+            engine
+                .music_browse(None, None, None, MusicClient::WebRemix, Lane::Foreground)
+                .await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine
+                .music_browse(
+                    Some("bad id!"),
+                    None,
+                    None,
+                    MusicClient::WebRemix,
+                    Lane::Foreground
+                )
+                .await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine
+                .music_search(None, None, None, Lane::Foreground)
+                .await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine
+                .music_next(
+                    None,
+                    None,
+                    None,
+                    None,
+                    MusicClient::WebRemix,
+                    Lane::Foreground
+                )
+                .await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine.music_suggestions("  ", Lane::Foreground).await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        assert!(music_seen.lock().unwrap().is_empty());
+
+        // 1. music_browse with WEB_REMIX
+        let home = engine
+            .music_browse(
+                Some("FEmusic_home"),
+                Some("ggMPOg1uX1JOQWZFeDByc2Jm"),
+                None,
+                MusicClient::WebRemix,
+                Lane::Foreground,
+            )
+            .await
+            .unwrap();
+        assert_eq!(home["contents"]["ok"], true);
+
+        // 2. music_browse with ANDROID_MUSIC (synced lyrics path)
+        let _lyrics = engine
+            .music_browse(
+                Some("MPLYt_test123"),
+                None,
+                None,
+                MusicClient::AndroidMusic,
+                Lane::Foreground,
+            )
+            .await
+            .unwrap();
+
+        // 3. music_search with filter params and continuation
+        let _search = engine
+            .music_search(
+                Some("kendrick lamar"),
+                Some("EgWKAQIIAWoSEAkQBRADEAQQChAQEBUQDhAR"),
+                None,
+                Lane::Foreground,
+            )
+            .await
+            .unwrap();
+        let _search_cont = engine
+            .music_search(
+                None,
+                None,
+                Some("Eq8DEg5rZW5kcmljayBsYW1hcg%3D%3D"),
+                Lane::Foreground,
+            )
+            .await
+            .unwrap();
+
+        // 4. music_next (radio)
+        let _next = engine
+            .music_next(
+                Some("phLb_SoPBlA"),
+                Some("RDAMVMphLb_SoPBlA"),
+                Some("wAEB"),
+                None,
+                MusicClient::WebRemix,
+                Lane::Foreground,
+            )
+            .await
+            .unwrap();
+
+        // 5. music_suggestions
+        let sugg = engine
+            .music_suggestions("kendrick la", Lane::Foreground)
+            .await
+            .unwrap();
+        assert!(sugg["contents"].is_array());
+
+        // Zero calls went to the www.youtube.com base.
+        assert!(yt_seen.lock().unwrap().is_empty());
+
+        let reqs = music_seen.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 6);
+
+        // Check WEB_REMIX browse headers & context.
+        assert_eq!(reqs[0].path, "/youtubei/v1/browse?prettyPrint=false");
+        assert_eq!(reqs[0].body["browseId"], "FEmusic_home");
+        assert_eq!(reqs[0].body["params"], "ggMPOg1uX1JOQWZFeDByc2Jm");
+        assert_eq!(reqs[0].body["context"]["client"]["clientName"], "WEB_REMIX");
+        assert_eq!(
+            reqs[0]
+                .headers
+                .get("x-youtube-client-name")
+                .map(String::as_str),
+            Some("67")
+        );
+        assert_eq!(
+            reqs[0].headers.get("origin").map(String::as_str),
+            Some("https://music.youtube.com")
+        );
+        assert_eq!(
+            reqs[0].headers.get("x-goog-visitor-id").map(String::as_str),
+            Some("CgtUZXN0VmlzaXRvcjEyMw")
+        );
+
+        // Check ANDROID_MUSIC browse headers & context.
+        assert_eq!(reqs[1].body["browseId"], "MPLYt_test123");
+        assert_eq!(
+            reqs[1].body["context"]["client"]["clientName"],
+            "ANDROID_MUSIC"
+        );
+        assert_eq!(
+            reqs[1].body["context"]["client"]["clientVersion"],
+            "7.21.50"
+        );
+        assert_eq!(
+            reqs[1]
+                .headers
+                .get("x-youtube-client-name")
+                .map(String::as_str),
+            Some("21")
+        );
+
+        // Check search + continuation bodies.
+        assert_eq!(reqs[2].path, "/youtubei/v1/search?prettyPrint=false");
+        assert_eq!(reqs[2].body["query"], "kendrick lamar");
+        assert_eq!(
+            reqs[2].body["params"],
+            "EgWKAQIIAWoSEAkQBRADEAQQChAQEBUQDhAR"
+        );
+        assert_eq!(
+            reqs[3].body["continuation"],
+            "Eq8DEg5rZW5kcmljayBsYW1hcg%3D%3D"
+        );
+        assert!(reqs[3].body.get("query").is_none());
+
+        // Check next body.
+        assert_eq!(reqs[4].path, "/youtubei/v1/next?prettyPrint=false");
+        assert_eq!(reqs[4].body["videoId"], "phLb_SoPBlA");
+        assert_eq!(reqs[4].body["playlistId"], "RDAMVMphLb_SoPBlA");
+        assert_eq!(reqs[4].body["params"], "wAEB");
+        assert_eq!(reqs[4].body["isAudioOnly"], true);
+        assert_eq!(reqs[4].body["enablePersistentPlaylistPanel"], true);
+        assert_eq!(reqs[4].body["tunerSettingValue"], "AUTOMIX_SETTING_NORMAL");
+
+        // Check suggestions body & endpoint.
+        assert_eq!(
+            reqs[5].path,
+            "/youtubei/v1/music/get_search_suggestions?prettyPrint=false"
+        );
+        assert_eq!(reqs[5].body["input"], "kendrick la");
+
+        // 429 on web_remix opens web_remix breaker without blocking android_music.
+        let err = engine
+            .music_browse(
+                Some("TRIGGER_429"),
+                None,
+                None,
+                MusicClient::WebRemix,
+                Lane::Foreground,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, YouTubeError::RateLimited(_)), "{err:?}");
+        assert!(!engine.gate().is_available("web_remix"));
+        assert!(engine.gate().is_available("android_music"));
+        assert!(!engine.player_under_pressure());
+        let before = music_seen.lock().unwrap().len();
+        assert!(matches!(
+            engine
+                .music_search(Some("still cooling"), None, None, Lane::Foreground)
+                .await,
+            Err(YouTubeError::RateLimited(_))
+        ));
+        assert_eq!(music_seen.lock().unwrap().len(), before);
+        // android_music still works.
+        assert!(engine
+            .music_browse(
+                Some("MPLYt_still_ok"),
+                None,
+                None,
+                MusicClient::AndroidMusic,
+                Lane::Foreground,
+            )
+            .await
+            .is_ok());
+
+        // Background music calls pause when player chain is under pressure.
+        engine.gate().record_failure("visionos", "rate limit", true);
+        assert!(engine.player_under_pressure());
+        let before_bg = music_seen.lock().unwrap().len();
+        assert!(matches!(
+            engine
+                .music_browse(
+                    Some("MPLYt_bg"),
+                    None,
+                    None,
+                    MusicClient::AndroidMusic,
+                    Lane::Background
+                )
+                .await,
+            Err(YouTubeError::RateLimited(_))
+        ));
+        assert_eq!(music_seen.lock().unwrap().len(), before_bg);
+    }
+
+    #[tokio::test]
+    async fn extract_audio_player_only_caches_single_flight_and_remints() {
+        use std::sync::atomic::AtomicUsize;
+        let remint_version = Arc::new(AtomicUsize::new(0));
+        let ver_flag = remint_version.clone();
+        let (base, seen) = mock_host(move |req| {
+            if req.path.starts_with("/youtubei/v1/player") {
+                let vid = req
+                    .body
+                    .get("videoId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("phLb_SoPBlA");
+                let expire = Utc::now().timestamp() + 21_540;
+                let ver = ver_flag.fetch_add(1, Ordering::SeqCst);
+                if vid == "AudioOnly01" {
+                    // Audio-only response (NO video formats at all!): would fail is_full_quality.
+                    (
+                        200,
+                        serde_json::json!({
+                            "playabilityStatus": { "status": "OK" },
+                            "videoDetails": {
+                                "videoId": vid,
+                                "title": "Midnight Pulse",
+                                "author": "Synth Artist",
+                                "channelId": "UC_x5XG1OV2P6uZZ5FSM9Ttw",
+                                "lengthSeconds": "214"
+                            },
+                            "playerConfig": {
+                                "audioConfig": { "loudnessDb": 5.25 }
+                            },
+                            "streamingData": {
+                                "expiresInSeconds": "21540",
+                                "adaptiveFormats": [
+                                    {
+                                        "itag": 140,
+                                        "url": format!("https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=3400000&expire={expire}&v={ver}&drc=1"),
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 130000,
+                                        "contentLength": "3400000",
+                                        "approxDurationMs": "214000",
+                                        "isDrc": true
+                                    },
+                                    {
+                                        "itag": 251,
+                                        "url": format!("https://rr1---sn-test.googlevideo.com/videoplayback?itag=251&clen=3700000&expire={expire}&v={ver}"),
+                                        "mimeType": "audio/webm; codecs=\"opus\"",
+                                        "bitrate": 160000,
+                                        "contentLength": "3700000",
+                                        "approxDurationMs": "214000"
+                                    },
+                                    {
+                                        "itag": 140,
+                                        "url": format!("https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=3400000&expire={expire}&v={ver}"),
+                                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                                        "bitrate": 128000,
+                                        "contentLength": "3400000",
+                                        "approxDurationMs": "214000"
+                                    }
+                                ]
+                            }
+                        }),
+                    )
+                } else {
+                    (200, dash_player_ok(vid))
+                }
+            } else {
+                (200, serde_json::json!({}))
+            }
+        });
+        let override_path = write_four_nojs_clients_override("audio-only");
+        let engine = test_engine_four_clients(base, override_path.clone(), Duration::from_secs(60));
+
+        // 1. Audio-only track: succeeds on first client with NO video formats and ZERO /next calls.
+        let audio = engine
+            .extract_audio("AudioOnly01", false, Lane::Foreground)
+            .await
+            .expect("audio-only succeeds");
+        assert_eq!(audio.video_id, "AudioOnly01");
+        assert_eq!(audio.format.itag, 140);
+        assert!(!audio.format.is_drc, "non-DRC 140 must beat DRC 140");
+        assert_eq!(audio.client_used(), "visionos");
+        assert_eq!(audio.client_profile.role, ClientRole::Player);
+        assert_eq!(audio.title, "Midnight Pulse");
+        assert_eq!(audio.duration_secs, 214.0);
+        assert_eq!(audio.loudness_db, Some(5.25));
+        assert!(!audio.from_cache);
+        assert!(audio.is_fresh());
+
+        let paths: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(paths, vec!["/youtubei/v1/player?prettyPrint=false"]);
+
+        // 2. Repeat call reuses fresh cached audio (zero upstream calls).
+        let cached = engine
+            .extract_audio("AudioOnly01", false, Lane::Foreground)
+            .await
+            .unwrap();
+        assert!(cached.from_cache);
+        assert_eq!(cached.format.url, audio.format.url);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        // 3. lookup_cached_format & remint_format work for audio-only extractions.
+        let (found_fmt, found_prof) = engine
+            .lookup_cached_format("AudioOnly01", "visionos", 140, &audio.format.xtags_hash())
+            .expect("cached format available for /s/{sealed}");
+        assert_eq!(found_fmt.url, audio.format.url);
+        assert_eq!(found_prof.key, "visionos");
+
+        let (reminted_fmt, reminted_prof) = engine
+            .remint_format("AudioOnly01", "visionos", 140, &audio.format.xtags_hash())
+            .await
+            .expect("remint works for audio-only format");
+        assert_eq!(reminted_prof.key, "visionos");
+        assert_ne!(reminted_fmt.url, audio.format.url);
+        assert_eq!(reminted_fmt.effective_content_length(), Some(3_400_000));
+
+        // 4. Fresh cached watch extraction is reused by extract_audio with zero upstream calls.
+        let watch = engine.extract_watch("WatchHit001", false).await.unwrap();
+        assert_eq!(watch.client_used(), "visionos");
+        let calls_after_watch = seen.lock().unwrap().len();
+        let from_watch = engine
+            .extract_audio("WatchHit001", false, Lane::Foreground)
+            .await
+            .unwrap();
+        assert!(from_watch.from_cache);
+        assert_eq!(from_watch.format.itag, 140);
+        assert_eq!(from_watch.loudness_db, Some(-6.2));
+        assert_eq!(seen.lock().unwrap().len(), calls_after_watch);
+
+        // 5. Single-flight deduplicates concurrent extract_audio calls.
+        let before_sf = seen.lock().unwrap().len();
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            let eng = engine.clone();
+            handles.push(tokio::spawn(async move {
+                eng.extract_audio("SingleFlt01", false, Lane::Foreground)
+                    .await
+            }));
+        }
+        let mut results = Vec::new();
+        for h in handles {
+            results.push(h.await.unwrap().unwrap());
+        }
+        assert!(results
+            .iter()
+            .all(|r| r.format.url == results[0].format.url));
+        assert_eq!(
+            seen.lock().unwrap().len() - before_sf,
+            1,
+            "6 concurrent extract_audio calls must share 1 /player call"
+        );
+
+        // 6. seed_cached_audio + evict_cached_audio roundtrip.
+        let fresh_engine = offline_engine();
+        fresh_engine.seed_cached_audio(audio.clone());
+        let seeded = fresh_engine
+            .lookup_cached_audio("AudioOnly01")
+            .expect("seeded audio hit");
+        assert!(seeded.from_cache);
+        assert!(fresh_engine
+            .lookup_cached_format("AudioOnly01", "visionos", 140, &audio.format.xtags_hash())
+            .is_some());
+        fresh_engine.evict_cached_audio("AudioOnly01");
+        assert!(fresh_engine.lookup_cached_audio("AudioOnly01").is_none());
+
+        let _ = std::fs::remove_dir_all(override_path.parent().unwrap());
+    }
+
+    /// YouTube limits some anonymous sessions to the first part of every file.
+    #[tokio::test]
+    async fn a_refused_song_gets_a_new_session_and_then_another_client() {
+        let (base, _seen) = mock_host(move |req| {
+            let vid = req
+                .body
+                .get("videoId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Refused0001");
+            (200, dash_player_ok(vid))
+        });
+        let override_path = write_four_nojs_clients_override("media-refused");
+        let engine = test_engine_four_clients(base, override_path.clone(), Duration::from_secs(60));
+        let visitor = engine.visitor_session();
+        assert!(visitor.seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now()));
+        let vid = "Refused0001";
+
+        let audio = engine
+            .extract_audio(vid, false, Lane::Foreground)
+            .await
+            .unwrap();
+        let first = audio.client_used().to_string();
+        let (itag, xtags) = (audio.format.itag, audio.format.xtags_hash());
+
+        // An expired URL, or one that was replaced already, only needs a fresh URL.
+        let mut expired = audio.format.clone();
+        expired.url = expired.url.replace("expire=", "expire=1&was=");
+        engine.note_media_refused(vid, &first, &expired);
+        let mut replaced = audio.format.clone();
+        replaced.url.push_str("&replaced=1");
+        engine.note_media_refused(vid, &first, &replaced);
+        engine.note_media_refused("Unknown0001", &first, &audio.format);
+        assert!(!visitor.needs_rotation(Utc::now()));
+
+        // Refused while still valid: a new session, the same client.
+        engine.note_media_refused(vid, &first, &audio.format);
+        assert!(visitor.needs_rotation(Utc::now()));
+        assert!(visitor.seed_visitor_data("CgtOZXdWaXNpdG9yMTIzNA", Utc::now()));
+        let (format, profile) = engine
+            .remint_format(vid, &first, itag, &xtags)
+            .await
+            .unwrap();
+        assert_eq!(profile.key, first);
+
+        // Refused in the new session too: another client, also for the next song.
+        engine.note_media_refused(vid, &first, &format);
+        assert!(!visitor.needs_rotation(Utc::now()));
+        let (_, profile) = engine
+            .remint_format(vid, &first, itag, &xtags)
+            .await
+            .unwrap();
+        assert_ne!(profile.key, first);
+        let next = engine
+            .extract_audio("Refused0002", false, Lane::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(next.client_used(), profile.key);
+
+        let _ = std::fs::remove_dir_all(override_path.parent().unwrap());
+    }
+
+    #[tokio::test]
+    async fn music_canary_runs_search_and_audio_and_records_health() {
+        use std::sync::atomic::AtomicBool;
+        let fail_search = Arc::new(AtomicBool::new(false));
+        let fail_audio = Arc::new(AtomicBool::new(false));
+        let fs = fail_search.clone();
+        let fa = fail_audio.clone();
+
+        let (yt_base, yt_seen) = mock_host(move |req| {
+            if req.path.starts_with("/youtubei/v1/player") {
+                if fa.load(Ordering::SeqCst) {
+                    (
+                        200,
+                        serde_json::json!({
+                            "playabilityStatus": {
+                                "status": "ERROR",
+                                "reason": "Video unavailable"
+                            }
+                        }),
+                    )
+                } else {
+                    let vid = req
+                        .body
+                        .get("videoId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(DEFAULT_MUSIC_CANARY_VIDEO_ID);
+                    (200, dash_player_ok(vid))
+                }
+            } else {
+                (500, serde_json::json!({"error": "unexpected endpoint"}))
+            }
+        });
+        let (music_base, music_seen) = mock_host(move |req| {
+            if req.path.starts_with("/youtubei/v1/search") {
+                if fs.load(Ordering::SeqCst) {
+                    (
+                        429,
+                        serde_json::json!({"error": {"code": 429, "message": "rate limited"}}),
+                    )
+                } else {
+                    (
+                        200,
+                        serde_json::json!({
+                            "contents": {"tabbedSearchResultsRenderer": {"tabs": []}}
+                        }),
+                    )
+                }
+            } else {
+                (500, serde_json::json!({"error": "unexpected endpoint"}))
+            }
+        });
+
+        let engine = mock_engine(
+            YouTubeEngineConfig {
+                clients: vec![
+                    "visionos".into(),
+                    "ios_producer".into(),
+                    "tv_samsung".into(),
+                    "tv_downgraded".into(),
+                ],
+                jsc_mode: JscMode::Off,
+                innertube_rps: 100.0,
+                background_rps: 100.0,
+                ..Default::default()
+            },
+            yt_base,
+            music_base,
+            Duration::from_secs(60),
+        );
+        engine
+            .visitor_session()
+            .seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now());
+
+        // 1. Happy path: 1 YTM search + 1 YT /player (zero /next calls).
+        let report = engine.run_music_canary().await.expect("canary completes");
+        assert!(report.ok, "{report:?}");
+        assert!(report.search_ok);
+        assert!(report.audio_ok);
+        assert_eq!(report.query, DEFAULT_MUSIC_CANARY_QUERY);
+        assert_eq!(report.video_id, DEFAULT_MUSIC_CANARY_VIDEO_ID);
+        assert_eq!(report.client_used.as_deref(), Some("visionos"));
+        assert_eq!(report.itag, Some(140));
+        assert_eq!(report.mime_type.as_deref(), Some("audio/mp4"));
+        assert_eq!(report.loudness_db, Some(-6.2));
+        assert!(report.error.is_none());
+        assert_eq!(engine.health().last_music_canary.as_ref(), Some(&report));
+        assert_eq!(music_seen.lock().unwrap().len(), 1);
+        assert_eq!(yt_seen.lock().unwrap().len(), 1);
+        assert!(yt_seen.lock().unwrap()[0]
+            .path
+            .starts_with("/youtubei/v1/player"));
+
+        // 2. Search failure still runs audio extraction and reports partial state.
+        fail_search.store(true, Ordering::SeqCst);
+        let search_fail = engine.run_music_canary().await.expect("canary completes");
+        assert!(!search_fail.ok);
+        assert!(!search_fail.search_ok);
+        assert!(search_fail.audio_ok);
+        assert!(search_fail
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("music search"));
+        assert_eq!(
+            engine.health().last_music_canary.as_ref(),
+            Some(&search_fail)
+        );
+
+        // 3. Reset breakers; audio failure reports search_ok=true, audio_ok=false.
+        engine.reset_client_breakers();
+        fail_search.store(false, Ordering::SeqCst);
+        fail_audio.store(true, Ordering::SeqCst);
+        let audio_fail = engine.run_music_canary().await.expect("canary completes");
+        assert!(!audio_fail.ok);
+        assert!(audio_fail.search_ok);
+        assert!(!audio_fail.audio_ok);
+        assert!(audio_fail
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("audio extraction"));
+
+        // 4. Cooldown single-client probe recovers when all player clients are
+        // open, and never picks a `needs_js` client when JSC is disabled.
+        fail_audio.store(false, Ordering::SeqCst);
+        for key in ["visionos", "ios_producer", "tv_samsung", "tv_downgraded"] {
+            engine.gate().record_failure(key, "rate limit", true);
+        }
+        assert!(engine.player_under_pressure());
+        let recovered = engine.run_music_canary().await.expect("canary recovers");
+        assert!(recovered.ok, "{recovered:?}");
+        assert!(recovered.search_ok && recovered.audio_ok);
+        assert!(
+            matches!(
+                recovered.client_used.as_deref(),
+                Some("visionos" | "ios_producer")
+            ),
+            "must probe a runnable no-JS client when JscMode::Off: {recovered:?}"
+        );
+
+        // 5. Even when only runnable (no-JS) clients are cooling down while
+        // `needs_js` clients are untouched, pressure + cooldown probe still
+        // select a runnable client instead of failing with JscFailed.
+        engine.reset_client_breakers();
+        for key in ["visionos", "ios_producer"] {
+            engine.gate().record_failure(key, "rate limit", true);
+        }
+        assert!(engine.player_under_pressure());
+        let recovered2 = engine.run_music_canary().await.expect("canary recovers");
+        assert!(recovered2.ok, "{recovered2:?}");
+        assert!(matches!(
+            recovered2.client_used.as_deref(),
+            Some("visionos" | "ios_producer")
+        ));
+    }
+
+    #[tokio::test]
+    async fn music_browse_form_validates_and_sends_form_data() {
+        let (yt_base, yt_seen) = mock_host(|_| (200, serde_json::json!({})));
+        let (music_base, music_seen) = mock_host(|req| {
+            assert_eq!(req.path, "/youtubei/v1/browse?prettyPrint=false");
+            (200, serde_json::json!({ "contents": { "ok": true } }))
+        });
+        let engine = mock_engine(
+            YouTubeEngineConfig {
+                jsc_mode: JscMode::Off,
+                innertube_rps: 100.0,
+                background_rps: 100.0,
+                ..YouTubeEngineConfig::default()
+            },
+            yt_base,
+            music_base,
+            Duration::from_millis(50),
+        );
+
+        engine
+            .visitor_session()
+            .seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now());
+
+        // Rejects empty list, over-cap list, and non-2-letter-uppercase values before hitting network.
+        assert!(matches!(
+            engine
+                .music_browse_form(
+                    "FEmusic_charts",
+                    None,
+                    &[],
+                    MusicClient::WebRemix,
+                    Lane::Foreground,
+                )
+                .await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        let too_many: Vec<String> = (0..9).map(|_| "US".to_string()).collect();
+        assert!(matches!(
+            engine
+                .music_browse_form(
+                    "FEmusic_charts",
+                    None,
+                    &too_many,
+                    MusicClient::WebRemix,
+                    Lane::Foreground,
+                )
+                .await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine
+                .music_browse_form(
+                    "FEmusic_charts",
+                    None,
+                    &["us".to_string()],
+                    MusicClient::WebRemix,
+                    Lane::Foreground,
+                )
+                .await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine
+                .music_browse_form(
+                    "FEmusic_charts",
+                    None,
+                    &["USA".to_string()],
+                    MusicClient::WebRemix,
+                    Lane::Foreground,
+                )
+                .await,
+            Err(YouTubeError::InvalidInput(_))
+        ));
+        assert!(music_seen.lock().unwrap().is_empty());
+
+        let resp = engine
+            .music_browse_form(
+                "FEmusic_charts",
+                None,
+                &["ZZ".to_string()],
+                MusicClient::WebRemix,
+                Lane::Foreground,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp["contents"]["ok"], true);
+        assert!(yt_seen.lock().unwrap().is_empty());
+
+        let reqs = music_seen.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].body["browseId"], "FEmusic_charts");
+        assert_eq!(
+            reqs[0].body["formData"]["selectedValues"],
+            serde_json::json!(["ZZ"])
+        );
+        assert_eq!(reqs[0].body["context"]["client"]["clientName"], "WEB_REMIX");
     }
 
     /// Puts an extraction by `client` in the cache, as if it had just been made.

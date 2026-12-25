@@ -150,6 +150,7 @@ fn media_kind_icon(kind: MediaKind) -> IconName {
         MediaKind::Series | MediaKind::Episode => IconName::Tv,
         MediaKind::LiveTv => IconName::Radio,
         MediaKind::YouTube => IconName::Play,
+        MediaKind::Music => IconName::Music,
         MediaKind::General | MediaKind::Unknown => IconName::Tag,
     }
 }

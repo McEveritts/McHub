@@ -4,9 +4,17 @@ All notable changes to **McHub** are documented in this file.
 
 ## [Unreleased]
 
-SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-v15-to-v17-*` backup; the migration only adds tables and indexes, so `0.2.3` can still open the database if you roll back. `0.2.3` does not know the new “Learn from what I watch” setting: if someone who turned it off saves their YouTube settings while you are rolled back, they have to turn it off again after you upgrade.
+SQLite upgrades automatically from schema v15 to v18 (`MIN_READER_SCHEMA_VERSION = 10`) after writing a `pre-migration-*` backup; the migrations only add tables and indexes, so `0.2.3` can still open the database if you roll back. `0.2.3` does not know the new “Learn from what I watch” setting: if someone who turned it off saves their YouTube settings while you are rolled back, they have to turn it off again after you upgrade.
 
 ### Added
+- **Music (`/music/*`)**: A music app inside McHub, organized like Apple Music, with YouTube Music as its source. Songs stream through your server the same way YouTube videos do. It is off by default: set `MUSIC_ENABLED=true` (the YouTube engine must be on too). Everyone who has YouTube access then has Music.
+  - **Browse**: Home, New, Radio, Charts, moods and genres, Search with suggestions, and artist, album, playlist and song pages. Paste a `music.youtube.com` or `youtube.com` link into Search to open it in McHub.
+  - **Library**: Songs, albums, artists, genres, composers, compilations and recently added, sorted the Apple Music way (leading "The" ignored, disc and track order kept). Playlists, folders, pins, smart playlists, favorites, star ratings, *Get Info* edits, public playlist import and library export.
+  - **Player**: Gapless playback, crossfade, Sound Check, a 10-band equalizer, sleep timer, playback speed, a queue you can reorder, Autoplay, synced lyrics where YouTube Music has them, credits, lock-screen controls, and a mini player that stays while you use the rest of McHub. The queue follows you between devices.
+  - **For You**: Personal mixes, stations, listening history and a monthly and yearly Replay, all worked out on your server.
+  - **Together**: Shared playlists with editor and viewer roles, Listen Together rooms, and friends' activity for people who choose to share it.
+- **Optional song cache**: `MUSIC_SONG_CACHE=true` keeps played songs on the server's disk so repeats start faster and need fewer YouTube requests. Off by default, 5 GB limit unless you change it.
+- **Music health for admins**: Admin Operations → Pulse shows Music status with a live test and a cache purge.
 - **For you**: YouTube has a new page of suggestions picked for each person, from the channels they follow and videos related to what they watch. It combines what McHub knows about you (what you finish, leave early, like and pass over) with what YouTube knows about the videos (which videos and channels belong together, tags, views and dates). Everyone starts with the same ranking, and yours takes over only once it has predicted your choices better. Each suggestion says why it is there, and no channel can fill the page. Feed still lists your subscriptions newest first.
 - **Not interested**: Hide a suggestion on For you or next to a video, with Undo. McHub then shows less like it.
 - **Autoplay that follows your taste**: When the queue is empty, autoplay plays the related video that suits you best, once McHub has shown it can beat YouTube's own order for you. Until then it keeps YouTube's order.
@@ -22,7 +30,10 @@ SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION
 - **YouTube live streams that stopped or never started**: Broadcasts are now played from YouTube's own segments instead of its very large playlists. Streams that used to stop after some seconds with an error keep playing, and the end of a broadcast is recognised instead of ending in an error.
 - **YouTube playback after a fault**: Network drops, sleep, expired addresses and formats a device cannot decode are now repaired in steps, keeping your position, before McHub shows an error.
 - **Joining a running YouTube watch party**: Guests who joined while the video was playing did not start, and paused the host.
+- **Videos that stop after a short time**: YouTube limits some anonymous sessions to the first part of every video, about a megabyte, and McHub kept using such a session for up to a day. It now starts a new session as soon as YouTube refuses a stream that should still work, and asks as another YouTube app if that is refused too.
 - **Subscription changes from another device**: Open YouTube pages now refresh when your subscriptions change elsewhere. The server already sent the event, but the web app never passed it on.
+- **Signing in again without reloading**: Signing out and back in on the same page no longer crashes the web app.
+- **Loading McHub after an update**: Browsers no longer mix old and new files, which could show "McHub couldn't load" right after an update.
 - **Outages, slow downloads and crashes in the web app**: McHub keeps you signed in and retries when the server can't be reached, shows a loading screen while it downloads, and explains a crash with a Reload button.
 - **Crashes from some text, and server crashes**: Accented and non-Latin text no longer crashes McHub, and a crash in one request or background job no longer stops the server.
 - **Failed requests are no longer hidden**: The notification badge comes back if "Mark all read" fails, Discuss shows an error with Retry instead of made-up channels, and "Signed out" only appears when you really are. The Moderation tab, the bell, @mentions, "Save to playlist", the alert details in Admin → Backups and "Left room" also say when something didn't load or reach the server.
@@ -33,6 +44,7 @@ SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION
 - **`release apply` and update channels**: It follows `MCHUB_UPDATE_CHANNEL` when neither `--channel` nor `--tag` is given, and reports an invalid value instead of using Stable.
 
 ### Changed
+- **Phone tab bar**: With Music on, the five tabs are Home, Library, Music, YouTube and Requests. Chat moves into the account menu, with an unread badge. Without Music the tabs stay as they were. The desktop sidebar gains Music and keeps Chat.
 - **YouTube videos start sooner**: The player no longer waits for the details, comments and suggestions of the page. McHub asks YouTube for the video alone first, loads its beginning on the server while the player is still opening, and fills in the page when it arrives. Resting the pointer on a video, or pressing it, prepares it ahead of the click, and the next video in line is loaded before the current one ends.
 - **YouTube streams go through a shared cache**: Two people watching the same video or broadcast, or one person jumping back, no longer download it from YouTube again. McHub reads a little ahead, continues a broken download where it stopped, and renews expired addresses without the player noticing.
 - **Lists no longer wait for DeArrow**: With community titles on, feeds, search and channel pages appear at once and the titles follow a moment later. Reopening a search, channel, playlist or comment page within a few minutes does not ask YouTube again.

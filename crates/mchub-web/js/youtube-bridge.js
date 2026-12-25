@@ -34,7 +34,8 @@ const SETTLED_ABR = { bandwidthDowngradeTarget: 0.95, bandwidthUpgradeTarget: 0.
 const SETTLED_REBUFFER_SECS = 2;
 // Kept when switching quality by hand, so the picture doesn't stop while the new one loads.
 const QUALITY_SWITCH_MARGIN_SECS = 3;
-const MEDIA_ACTIONS = ["play", "pause", "seekbackward", "seekforward", "seekto", "previoustrack", "nexttrack"];
+// "stop" is never offered here; it is listed so Music's handler is cleared when YouTube takes over.
+const MEDIA_ACTIONS = ["play", "pause", "seekbackward", "seekforward", "seekto", "previoustrack", "nexttrack", "stop"];
 
 let shakaPromise = null;
 let polyfillsInstalled = false;
@@ -893,6 +894,13 @@ export function setTubeMediaSession(title, artist, artworkUrl, onPlay, onPause, 
   } catch {
     /* ignore */
   }
+  try {
+    // Music and Jellyfin declare a state; YouTube lets the browser infer it from the element.
+    // Without this reset a state they left behind would outlive YouTube's own pause.
+    ms.playbackState = "none";
+  } catch {
+    /* ignore */
+  }
   const optional = (fn, wrap) => (typeof fn === "function" ? wrap : null);
   const handlers = {
     play: optional(onPlay, () => safeCall(onPlay)),
@@ -909,7 +917,7 @@ export function setTubeMediaSession(title, artist, artworkUrl, onPlay, onPause, 
   };
   for (const action of MEDIA_ACTIONS) {
     try {
-      ms.setActionHandler(action, handlers[action]);
+      ms.setActionHandler(action, handlers[action] ?? null);
     } catch {
       /* unsupported action on this browser */
     }

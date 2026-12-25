@@ -281,11 +281,12 @@ pub fn validate_hls_manifest_url(raw: &str) -> Result<Url, YouTubeError> {
     Ok(url)
 }
 
-/// Hosts allowed for thumbnails, avatars, banners, and storyboard sheets.
-pub const YT_IMAGE_HOSTS: [&str; 4] = [
+/// Hosts allowed for thumbnails, avatars, banners, album art, and storyboard sheets.
+pub const YT_IMAGE_HOSTS: [&str; 5] = [
     "i.ytimg.com",
     "yt3.ggpht.com",
     "yt3.googleusercontent.com",
+    "lh3.googleusercontent.com",
     "i9.ytimg.com",
 ];
 
@@ -563,9 +564,18 @@ mod tests {
         assert!(validate_yt_image_url("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg").is_ok());
         assert!(validate_yt_image_url("https://yt3.ggpht.com/abc=s88").is_ok());
         assert!(validate_yt_image_url("https://yt3.googleusercontent.com/abc").is_ok());
+        assert!(
+            validate_yt_image_url("https://lh3.googleusercontent.com/abc=w544-h544-l90-rj").is_ok()
+        );
         assert!(validate_yt_image_url("https://i9.ytimg.com/sb/x/storyboard3_L1/M0.jpg").is_ok());
         assert!(validate_yt_image_url("https://img.youtube.com/vi/x/0.jpg").is_err());
         assert!(validate_yt_image_url("http://i.ytimg.com/vi/x/0.jpg").is_err());
+        assert!(validate_yt_image_url("http://lh3.googleusercontent.com/abc").is_err());
+        assert!(validate_yt_image_url("https://lh3.googleusercontent.com:443/abc").is_err());
+        assert!(
+            validate_yt_image_url("https://lh3.googleusercontent.com.evil.example/abc").is_err()
+        );
+        assert!(validate_yt_image_url("https://lh4.googleusercontent.com/abc").is_err());
 
         assert!(validate_caption_url("https://www.youtube.com/api/timedtext?v=x&lang=en").is_ok());
         assert!(validate_caption_url("https://www.youtube.com/watch?v=x").is_err());
@@ -573,6 +583,14 @@ mod tests {
         assert_eq!(
             normalize_image_url("//i.ytimg.com/vi/x/hq.jpg").as_deref(),
             Some("https://i.ytimg.com/vi/x/hq.jpg")
+        );
+        assert_eq!(
+            normalize_image_url("//lh3.googleusercontent.com/art=w120-h120-l90-rj").as_deref(),
+            Some("https://lh3.googleusercontent.com/art=w120-h120-l90-rj")
+        );
+        assert_eq!(
+            normalize_image_url("http://lh3.googleusercontent.com/art=w544-h544-l90-rj").as_deref(),
+            Some("https://lh3.googleusercontent.com/art=w544-h544-l90-rj")
         );
         assert_eq!(
             normalize_image_url("https://i3.ytimg.com/vi/x/hqdefault.jpg").as_deref(),

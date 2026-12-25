@@ -17,7 +17,7 @@ use mchub_models::{
     DEFAULT_CHANNELS, DEFAULT_CHAT_PAGE_LIMIT, DEFAULT_ISSUE_PAGE_LIMIT, MAX_ACTIVE_CHANNELS,
     MAX_ACTIVITY_SUMMARY_CHARS, MAX_CHANNEL_SLUG_CHARS, MAX_CHAT_PAGE_LIMIT,
     MAX_DEVICE_LABEL_CHARS, MAX_DRAFT_JSON_CHARS, MAX_ISSUE_PAGE_LIMIT, MAX_SEARCH_QUERY_CHARS,
-    MAX_SYNCED_PLAYER_PREFS_BYTES, MAX_SYNC_PATH_CHARS, REACTION_CHOICES,
+    MAX_SYNCED_PLAYER_PREFS_BYTES, MAX_SYNC_PATH_CHARS, MUSIC_CHANNEL, REACTION_CHOICES,
 };
 use r2d2::{CustomizeConnection, Pool, PooledConnection};
 use r2d2_sqlite::SqliteConnectionManager;
@@ -190,7 +190,7 @@ pub struct DeletedUserData {
     pub former_member: UserSummary,
 }
 
-pub const LATEST_SCHEMA_VERSION: i64 = 17;
+pub const LATEST_SCHEMA_VERSION: i64 = 18;
 /// Minimum binary schema version permitted to read a database written by this version.
 /// Shipped `<= v0.1.7` (schema v9) binaries do not inspect `schema_meta` and refuse any
 /// `user_version > 9`. Schema v11 is additive: bundled SQLite 3.54.1 compiles FTS5, so
@@ -203,7 +203,7 @@ pub const LATEST_SCHEMA_VERSION: i64 = 17;
 /// using explicit column lists continue operating transparently. Schema v15 (Tube) and v16
 /// (Tube subscription import review) are additive too: new tables plus one defaulted column.
 /// v17 only adds the `tube_signals`, `tube_offers` and `tube_taste_resets` tables and an index on
-/// `tube_watch`.
+/// `tube_watch`. v18 (Music) only adds tables and indexes.
 pub const MIN_READER_SCHEMA_VERSION: i64 = 10;
 pub const MAX_WEB_PUSH_SUBSCRIPTIONS_PER_USER: usize = 10;
 pub const PRE_MIGRATION_RETAIN_COUNT: usize = 5;
@@ -836,6 +836,11 @@ impl Db {
                 tx.execute_batch("PRAGMA user_version = 17;")
                     .context("Failed to set PRAGMA user_version = 17")?;
             }
+            if current_version < 18 {
+                apply_migration_music(&tx)?;
+                tx.execute_batch("PRAGMA user_version = 18;")
+                    .context("Failed to set PRAGMA user_version = 18")?;
+            }
 
             upsert_schema_meta(&tx)?;
             tx.commit()
@@ -875,6 +880,22 @@ impl Db {
             .context("Failed to seed default channel")?;
         }
 
+        Ok(())
+    }
+
+    /// Adds the Music chat channel once. A channel an admin renamed or archived stays as it is.
+    pub fn ensure_music_channel(&self) -> anyhow::Result<()> {
+        let conn = self
+            .pool
+            .get()
+            .context("Failed to acquire connection for the Music channel")?;
+        let (slug, name, description, icon, sort_order) = MUSIC_CHANNEL;
+        conn.execute(
+            "INSERT OR IGNORE INTO channels (slug, name, description, icon, sort_order, archived_at, created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL, NULL)",
+            params![slug, name, description, icon, sort_order],
+        )
+        .context("Failed to add the Music channel")?;
         Ok(())
     }
 
@@ -5661,6 +5682,10 @@ impl Db {
             "DELETE FROM user_mutes WHERE user_id = ?1",
             params![user_id],
         )?;
+        tx.execute(
+            "DELETE FROM music_skips WHERE user_id = ?1",
+            params![user_id],
+        )?;
 
         // Remove the McHub profile row itself so signing in again starts fresh.
         tx.execute("DELETE FROM users WHERE id = ?1", params![user_id])?;
@@ -8810,6 +8835,286 @@ fn apply_migration_tube_signals(conn: &Connection) -> anyhow::Result<()> {
              ON tube_watch(watched_at) WHERE completed = 1;",
     )
     .context("Failed to create tube signal tables in migration v17")?;
+    Ok(())
+}
+
+fn apply_migration_music(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS music_artists (
+             id TEXT PRIMARY KEY,
+             name TEXT NOT NULL,
+             sort_name TEXT NOT NULL DEFAULT '',
+             art_url TEXT,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_artists_sort
+             ON music_artists(sort_name);
+
+         CREATE TABLE IF NOT EXISTS music_albums (
+             id TEXT PRIMARY KEY,
+             title TEXT NOT NULL,
+             sort_title TEXT NOT NULL DEFAULT '',
+             kind TEXT NOT NULL DEFAULT 'album'
+                 CHECK (kind IN ('album', 'single', 'ep', 'compilation')),
+             year INTEGER,
+             art_url TEXT,
+             audio_playlist_id TEXT,
+             track_count INTEGER,
+             is_compilation INTEGER NOT NULL DEFAULT 0,
+             primary_artist TEXT NOT NULL DEFAULT '',
+             sort_artist TEXT NOT NULL DEFAULT '',
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_albums_sort
+             ON music_albums(sort_title);
+         CREATE INDEX IF NOT EXISTS idx_music_albums_artist
+             ON music_albums(sort_artist);
+
+         CREATE TABLE IF NOT EXISTS music_tracks (
+             id TEXT PRIMARY KEY,
+             title TEXT NOT NULL,
+             sort_title TEXT NOT NULL DEFAULT '',
+             sort_artist TEXT NOT NULL DEFAULT '',
+             album_id TEXT REFERENCES music_albums(id) ON DELETE SET NULL,
+             disc_no INTEGER,
+             track_no INTEGER,
+             duration_ms INTEGER,
+             explicit INTEGER NOT NULL DEFAULT 0,
+             year INTEGER,
+             genre TEXT,
+             composer TEXT,
+             art_url TEXT,
+             unavailable_at TEXT,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_tracks_album
+             ON music_tracks(album_id, disc_no, track_no);
+         CREATE INDEX IF NOT EXISTS idx_music_tracks_sort
+             ON music_tracks(sort_title);
+
+         CREATE TABLE IF NOT EXISTS music_track_sources (
+             video_id TEXT PRIMARY KEY,
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL DEFAULT 'atv'
+                 CHECK (kind IN ('atv', 'omv', 'ugc')),
+             duration_ms INTEGER,
+             is_primary INTEGER NOT NULL DEFAULT 0,
+             checked_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_track_sources_track
+             ON music_track_sources(track_id, is_primary DESC);
+
+         CREATE TABLE IF NOT EXISTS music_track_artists (
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             position INTEGER NOT NULL,
+             artist_id TEXT REFERENCES music_artists(id) ON DELETE SET NULL,
+             name TEXT NOT NULL,
+             role TEXT NOT NULL DEFAULT 'primary',
+             PRIMARY KEY (track_id, position)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_track_artists_artist
+             ON music_track_artists(artist_id);
+
+         CREATE TABLE IF NOT EXISTS music_library_tracks (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             added_at TEXT NOT NULL,
+             PRIMARY KEY (user_id, track_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_lib_tracks_recent
+             ON music_library_tracks(user_id, added_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_music_lib_tracks_track
+             ON music_library_tracks(track_id);
+
+         CREATE TABLE IF NOT EXISTS music_library_albums (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             album_id TEXT NOT NULL REFERENCES music_albums(id) ON DELETE CASCADE,
+             added_at TEXT NOT NULL,
+             PRIMARY KEY (user_id, album_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_lib_albums_recent
+             ON music_library_albums(user_id, added_at DESC);
+
+         CREATE TABLE IF NOT EXISTS music_library_artists (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             artist_id TEXT NOT NULL REFERENCES music_artists(id) ON DELETE CASCADE,
+             added_at TEXT NOT NULL,
+             PRIMARY KEY (user_id, artist_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_lib_artists_recent
+             ON music_library_artists(user_id, added_at DESC);
+
+         CREATE TABLE IF NOT EXISTS music_track_user (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             favorite INTEGER NOT NULL DEFAULT 0,
+             favorited_at TEXT,
+             rating INTEGER CHECK (rating IS NULL OR (rating >= 1 AND rating <= 5)),
+             hidden INTEGER NOT NULL DEFAULT 0,
+             play_count INTEGER NOT NULL DEFAULT 0,
+             skip_count INTEGER NOT NULL DEFAULT 0,
+             last_played_at TEXT,
+             title_override TEXT,
+             artist_override TEXT,
+             album_override TEXT,
+             genre_override TEXT,
+             composer_override TEXT,
+             year_override INTEGER,
+             disc_no_override INTEGER,
+             track_no_override INTEGER,
+             PRIMARY KEY (user_id, track_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_track_user_fav
+             ON music_track_user(user_id, favorite, favorited_at DESC);
+
+         CREATE TABLE IF NOT EXISTS music_entity_user (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL CHECK (kind IN ('album', 'artist')),
+             id TEXT NOT NULL,
+             favorite INTEGER NOT NULL DEFAULT 0,
+             favorited_at TEXT,
+             PRIMARY KEY (user_id, kind, id)
+         );
+
+         CREATE TABLE IF NOT EXISTS music_playlist_folders (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             parent_id TEXT REFERENCES music_playlist_folders(id) ON DELETE SET NULL,
+             title TEXT NOT NULL,
+             sort_key INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_folders_user
+             ON music_playlist_folders(user_id, parent_id, sort_key ASC);
+
+         CREATE TABLE IF NOT EXISTS music_playlists (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL DEFAULT 'user'
+                 CHECK (kind IN ('user', 'smart', 'favorites', 'mix')),
+             title TEXT NOT NULL,
+             description TEXT NOT NULL DEFAULT '',
+             art_url TEXT,
+             folder_id TEXT REFERENCES music_playlist_folders(id) ON DELETE SET NULL,
+             rules_json TEXT,
+             source_playlist_id TEXT,
+             collaborative INTEGER NOT NULL DEFAULT 0,
+             invite_code TEXT UNIQUE,
+             invite_expires_at TEXT,
+             -- Songs an import expects (0: not known yet). NULL once it is done.
+             import_total INTEGER,
+             revision INTEGER NOT NULL DEFAULT 1,
+             created_at TEXT NOT NULL,
+             updated_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_playlists_user
+             ON music_playlists(user_id, updated_at DESC);
+
+         CREATE TABLE IF NOT EXISTS music_playlist_items (
+             id TEXT PRIMARY KEY,
+             playlist_id TEXT NOT NULL REFERENCES music_playlists(id) ON DELETE CASCADE,
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             sort_key INTEGER NOT NULL,
+             added_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+             added_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_playlist_items_order
+             ON music_playlist_items(playlist_id, sort_key ASC, id ASC);
+         CREATE INDEX IF NOT EXISTS idx_music_playlist_items_track
+             ON music_playlist_items(track_id);
+
+         CREATE TABLE IF NOT EXISTS music_playlist_members (
+             playlist_id TEXT NOT NULL REFERENCES music_playlists(id) ON DELETE CASCADE,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             role TEXT NOT NULL DEFAULT 'editor'
+                 CHECK (role IN ('owner', 'editor', 'viewer')),
+             joined_at TEXT NOT NULL,
+             PRIMARY KEY (playlist_id, user_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_playlist_members_user
+             ON music_playlist_members(user_id);
+
+         CREATE TABLE IF NOT EXISTS music_pins (
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             kind TEXT NOT NULL CHECK (kind IN ('playlist', 'album', 'artist', 'track')),
+             target_id TEXT NOT NULL,
+             sort_key INTEGER NOT NULL DEFAULT 0,
+             PRIMARY KEY (user_id, kind, target_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_pins_user_order
+             ON music_pins(user_id, sort_key ASC);
+
+         CREATE TABLE IF NOT EXISTS music_plays (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             played_at TEXT NOT NULL,
+             ms_played INTEGER NOT NULL DEFAULT 0,
+             completed INTEGER NOT NULL DEFAULT 0,
+             source_kind TEXT,
+             source_id TEXT,
+             client_play_id TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_plays_user_played
+             ON music_plays(user_id, played_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_music_plays_track
+             ON music_plays(track_id);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_music_plays_client
+             ON music_plays(user_id, client_play_id) WHERE client_play_id IS NOT NULL;
+
+         CREATE TABLE IF NOT EXISTS music_skips (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             skipped_at TEXT NOT NULL,
+             ms_played INTEGER NOT NULL DEFAULT 0,
+             source_kind TEXT,
+             source_id TEXT,
+             client_play_id TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_skips_user_skipped
+             ON music_skips(user_id, skipped_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_music_skips_user_track
+             ON music_skips(user_id, track_id, skipped_at DESC);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_music_skips_client
+             ON music_skips(user_id, client_play_id) WHERE client_play_id IS NOT NULL;
+
+         CREATE TABLE IF NOT EXISTS music_stations (
+             id TEXT PRIMARY KEY,
+             user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+             seed_kind TEXT NOT NULL,
+             seed_id TEXT NOT NULL,
+             title TEXT NOT NULL,
+             art_url TEXT,
+             created_at TEXT NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_stations_user
+             ON music_stations(user_id, created_at DESC);
+
+         CREATE TABLE IF NOT EXISTS music_prefs (
+             user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+             prefs_json TEXT NOT NULL,
+             revision INTEGER NOT NULL DEFAULT 1,
+             updated_at TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS music_queue_state (
+             user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+             queue_json TEXT NOT NULL,
+             revision INTEGER NOT NULL DEFAULT 1,
+             updated_by_device_id TEXT NOT NULL DEFAULT '',
+             updated_at TEXT NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS music_library_revision (
+             user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+             revision INTEGER NOT NULL DEFAULT 1,
+             updated_at TEXT NOT NULL
+         );",
+    )
+    .context("Failed to create music tables in migration v18")?;
     Ok(())
 }
 

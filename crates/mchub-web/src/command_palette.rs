@@ -6,7 +6,8 @@ use gloo_timers::future::TimeoutFuture;
 use leptos::prelude::*;
 use mchub_models::{
     is_safe_media_id, is_valid_channel_slug, ChatMessage, IssueListResponse, IssueStatus,
-    IssueSummary, MediaItem, MediaKind, MediaSearchResponse, MAX_SEARCH_QUERY_CHARS,
+    IssueSummary, MediaItem, MediaKind, MediaSearchResponse, MusicItem, MusicTrack,
+    MAX_SEARCH_QUERY_CHARS,
 };
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
@@ -169,6 +170,14 @@ pub enum PaletteAction {
     RunRecentSearch {
         query: String,
         category: PaletteCategory,
+    },
+    /// Triggers on-demand YouTube Music search inside the Command Palette.
+    SearchMusic {
+        query: String,
+    },
+    /// Plays a chosen song immediately via `MusicUiContext` (single track + autoplay).
+    PlayMusicTrack {
+        track: Box<MusicTrack>,
     },
 }
 
@@ -401,6 +410,7 @@ fn media_kind_icon(kind: MediaKind) -> IconName {
         MediaKind::Series | MediaKind::Episode => IconName::Tv,
         MediaKind::LiveTv => IconName::Radio,
         MediaKind::YouTube => IconName::Play,
+        MediaKind::Music => IconName::Music,
         MediaKind::General | MediaKind::Unknown => IconName::Tag,
     }
 }
@@ -746,6 +756,7 @@ fn recent_icon(entry: &RecentPaletteEntry) -> IconName {
                 "/discuss" => IconName::MessageSquare,
                 "/issues" => IconName::CircleAlert,
                 "/guide" => IconName::BookOpen,
+                p if crate::music::is_music_path(p) => IconName::Music,
                 p if p.starts_with("/watch/") => IconName::Play,
                 _ => IconName::Clock,
             },
@@ -768,8 +779,8 @@ fn recent_matches_category(entry: &RecentPaletteEntry, cat: PaletteCategory) -> 
     }
 }
 
-fn quick_actions_list() -> Vec<(String, String, IconName, PaletteAction)> {
-    vec![
+fn quick_actions_list(music_allowed: bool) -> Vec<(String, String, IconName, PaletteAction)> {
+    let mut actions = vec![
         (
             "Home".to_string(),
             "Continue watching and library".to_string(),
@@ -842,7 +853,52 @@ fn quick_actions_list() -> Vec<(String, String, IconName, PaletteAction)> {
             IconName::Tv,
             PaletteAction::OpenQuickConnect,
         ),
-    ]
+    ];
+    if music_allowed {
+        actions.insert(
+            1,
+            (
+                "Music".to_string(),
+                "Listen, browse, and your library".to_string(),
+                IconName::Music,
+                PaletteAction::Navigate {
+                    path: "/music".to_string(),
+                    label: "Music".to_string(),
+                    subtitle: Some("Listen, browse, and your library".to_string()),
+                    category: "action".to_string(),
+                },
+            ),
+        );
+        actions.insert(
+            2,
+            (
+                "Music Library".to_string(),
+                "Saved songs, albums, artists, and playlists".to_string(),
+                IconName::ListMusic,
+                PaletteAction::Navigate {
+                    path: "/music/library".to_string(),
+                    label: "Music Library".to_string(),
+                    subtitle: Some("Saved songs, albums, artists, and playlists".to_string()),
+                    category: "action".to_string(),
+                },
+            ),
+        );
+        actions.insert(
+            3,
+            (
+                "Search Music".to_string(),
+                "Find songs, albums, and artists".to_string(),
+                IconName::Search,
+                PaletteAction::Navigate {
+                    path: "/music/search".to_string(),
+                    label: "Search Music".to_string(),
+                    subtitle: Some("Find songs, albums, and artists".to_string()),
+                    category: "action".to_string(),
+                },
+            ),
+        );
+    }
+    actions
 }
 
 fn push_recent_option(entry: &RecentPaletteEntry, next_idx: &mut usize) -> PaletteOption {
@@ -955,6 +1011,125 @@ pub fn build_palette_groups(
     issues_state: &GroupLoadState<IssueSummary>,
     live_state: &GroupLoadState<MediaItem>,
 ) -> Vec<PaletteGroupView> {
+    build_palette_groups_with_access(
+        normalized_query,
+        active_category,
+        recents,
+        media_state,
+        chat_state,
+        issues_state,
+        live_state,
+        false,
+    )
+}
+
+fn push_music_palette_section(
+    groups: &mut Vec<PaletteGroupView>,
+    normalized_query: &str,
+    music_state: &GroupLoadState<MusicItem>,
+    next_idx: &mut usize,
+) {
+    let mut group = crate::pages::music::search::build_music_palette_group(music_state, next_idx)
+        .unwrap_or(PaletteGroupView {
+            id: "music",
+            label: "Music",
+            retry_category: None,
+            is_recent: false,
+            loading: false,
+            error: None,
+            options: Vec::new(),
+        });
+
+    let flat_index = *next_idx;
+    *next_idx += 1;
+    let search_row = match music_state {
+        GroupLoadState::Idle => PaletteOption {
+            flat_index,
+            title: format!("Search Music for {normalized_query}"),
+            subtitle: "Ask YouTube Music for songs, albums, and artists".to_string(),
+            badge: None,
+            trailing: None,
+            icon: IconName::Music,
+            thumb_url: None,
+            action: PaletteAction::SearchMusic {
+                query: normalized_query.to_string(),
+            },
+        },
+        GroupLoadState::Ready(items) if items.is_empty() => PaletteOption {
+            flat_index,
+            title: format!("Search Music for {normalized_query}"),
+            subtitle: "No quick matches — open Music Search".to_string(),
+            badge: None,
+            trailing: None,
+            icon: IconName::Search,
+            thumb_url: None,
+            action: PaletteAction::Navigate {
+                path: format!("/music/search?q={}", encode_uri_component(normalized_query)),
+                label: format!("Search Music for {normalized_query}"),
+                subtitle: Some("Music Search".to_string()),
+                category: "music".to_string(),
+            },
+        },
+        GroupLoadState::Loading | GroupLoadState::Ready(_) | GroupLoadState::Error(_) => {
+            PaletteOption {
+                flat_index,
+                title: format!("Search Music for {normalized_query}"),
+                subtitle: "Open full Music Search".to_string(),
+                badge: None,
+                trailing: None,
+                icon: IconName::Search,
+                thumb_url: None,
+                action: PaletteAction::Navigate {
+                    path: format!("/music/search?q={}", encode_uri_component(normalized_query)),
+                    label: format!("Search Music for {normalized_query}"),
+                    subtitle: Some("Music Search".to_string()),
+                    category: "music".to_string(),
+                },
+            }
+        }
+    };
+    group.options.push(search_row);
+    groups.push(group);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_palette_groups_with_access(
+    normalized_query: &str,
+    active_category: PaletteCategory,
+    recents: &[RecentPaletteEntry],
+    media_state: &GroupLoadState<MediaItem>,
+    chat_state: &GroupLoadState<ChatMessage>,
+    issues_state: &GroupLoadState<IssueSummary>,
+    live_state: &GroupLoadState<MediaItem>,
+    music_allowed: bool,
+) -> Vec<PaletteGroupView> {
+    build_palette_groups_with_music(
+        normalized_query,
+        active_category,
+        recents,
+        media_state,
+        chat_state,
+        issues_state,
+        live_state,
+        &GroupLoadState::Idle,
+        music_allowed,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_palette_groups_with_music(
+    normalized_query: &str,
+    active_category: PaletteCategory,
+    recents: &[RecentPaletteEntry],
+    media_state: &GroupLoadState<MediaItem>,
+    chat_state: &GroupLoadState<ChatMessage>,
+    issues_state: &GroupLoadState<IssueSummary>,
+    live_state: &GroupLoadState<MediaItem>,
+    music_state: &GroupLoadState<MusicItem>,
+    music_allowed: bool,
+    on_music_page: bool,
+) -> Vec<PaletteGroupView> {
     let mut groups: Vec<PaletteGroupView> = Vec::new();
     let mut next_idx: usize = 0;
 
@@ -982,7 +1157,7 @@ pub fn build_palette_groups(
 
         match active_category {
             PaletteCategory::All => {
-                let options = quick_actions_list()
+                let options = quick_actions_list(music_allowed)
                     .into_iter()
                     .map(|(title, subtitle, icon, action)| {
                         let flat_index = next_idx;
@@ -1151,6 +1326,11 @@ pub fn build_palette_groups(
         _ => Vec::new(),
     };
     let live_ids: HashSet<&str> = filtered_live.iter().map(|i| i.id.as_str()).collect();
+
+    let show_music_group = music_allowed && active_category == PaletteCategory::All;
+    if show_music_group && on_music_page {
+        push_music_palette_section(&mut groups, normalized_query, music_state, &mut next_idx);
+    }
 
     // 1. Media
     if active_category.includes(PaletteCategory::Media) {
@@ -1355,6 +1535,10 @@ pub fn build_palette_groups(
         }
     }
 
+    if show_music_group && !on_music_page {
+        push_music_palette_section(&mut groups, normalized_query, music_state, &mut next_idx);
+    }
+
     groups
 }
 
@@ -1397,6 +1581,7 @@ fn count_media_results(
     Some(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn category_result_count(
     tab: PaletteCategory,
     active_category: PaletteCategory,
@@ -1405,6 +1590,8 @@ fn category_result_count(
     chat_state: &GroupLoadState<ChatMessage>,
     issues_state: &GroupLoadState<IssueSummary>,
     live_state: &GroupLoadState<MediaItem>,
+    music_state: &GroupLoadState<MusicItem>,
+    music_allowed: bool,
 ) -> Option<usize> {
     if norm_q.is_empty() {
         return None;
@@ -1444,10 +1631,24 @@ fn category_result_count(
                 }
                 _ => None,
             };
-            if m.is_none() && c.is_none() && i.is_none() && l.is_none() {
+            let mu = if music_allowed {
+                match music_state {
+                    GroupLoadState::Ready(v) => Some(v.len().min(SEARCH_RESULT_LIMIT)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if m.is_none() && c.is_none() && i.is_none() && l.is_none() && mu.is_none() {
                 None
             } else {
-                Some(m.unwrap_or(0) + c.unwrap_or(0) + i.unwrap_or(0) + l.unwrap_or(0))
+                Some(
+                    m.unwrap_or(0)
+                        + c.unwrap_or(0)
+                        + i.unwrap_or(0)
+                        + l.unwrap_or(0)
+                        + mu.unwrap_or(0),
+                )
             }
         }
     }
@@ -1541,23 +1742,33 @@ pub fn CommandPaletteTrigger(open: RwSignal<bool>) -> impl IntoView {
 #[component]
 pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     let ctx = crate::app();
+    let music = crate::music::music_ctx();
 
     let query = RwSignal::new(String::new());
     let category = RwSignal::new(PaletteCategory::All);
     let active_index = RwSignal::new(Some(0usize));
     let recents = RwSignal::new(load_recents());
 
+    let music_allowed = Memo::new(move |_| {
+        ctx.session
+            .with(|s| s.as_ref().is_some_and(|sess| sess.music.allowed))
+    });
+    let on_music_page = Memo::new(move |_| ctx.path.with(|p| crate::music::is_music_path(p)));
+
     let media_state = RwSignal::new(GroupLoadState::<MediaItem>::Idle);
     let chat_state = RwSignal::new(GroupLoadState::<ChatMessage>::Idle);
     let issues_state = RwSignal::new(GroupLoadState::<IssueSummary>::Idle);
     let live_state = RwSignal::new(GroupLoadState::<MediaItem>::Idle);
+    let music_state = RwSignal::new(GroupLoadState::<MusicItem>::Idle);
 
     let media_fetched_q = RwSignal::new(None::<String>);
     let chat_fetched_q = RwSignal::new(None::<String>);
     let issues_fetched_q = RwSignal::new(None::<String>);
+    let music_fetched_q = RwSignal::new(None::<String>);
     let media_inflight_q = RwSignal::new(None::<String>);
     let chat_inflight_q = RwSignal::new(None::<String>);
     let issues_inflight_q = RwSignal::new(None::<String>);
+    let music_inflight_q = RwSignal::new(None::<String>);
     let debouncing = RwSignal::new(false);
 
     let open_seq = RwSignal::new(0u64);
@@ -1566,11 +1777,13 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
     let chat_seq = RwSignal::new(0u64);
     let issues_seq = RwSignal::new(0u64);
     let live_seq = RwSignal::new(0u64);
+    let music_seq = RwSignal::new(0u64);
 
     let media_canceler = StoredValue::new_local(RequestCanceler::new());
     let chat_canceler = StoredValue::new_local(RequestCanceler::new());
     let issues_canceler = StoredValue::new_local(RequestCanceler::new());
     let live_canceler = StoredValue::new_local(RequestCanceler::new());
+    let music_canceler = StoredValue::new_local(RequestCanceler::new());
 
     let dialog_ref = NodeRef::<leptos::html::Div>::new();
     let input_ref = NodeRef::<leptos::html::Input>::new();
@@ -1583,9 +1796,11 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         media_canceler.with_value(RequestCanceler::abort);
         chat_canceler.with_value(RequestCanceler::abort);
         issues_canceler.with_value(RequestCanceler::abort);
+        music_canceler.with_value(RequestCanceler::abort);
         let _ = media_inflight_q.try_set(None);
         let _ = chat_inflight_q.try_set(None);
         let _ = issues_inflight_q.try_set(None);
+        let _ = music_inflight_q.try_set(None);
         if media_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
             let _ = media_state.try_set(GroupLoadState::Idle);
         }
@@ -1594,6 +1809,9 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         }
         if issues_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
             let _ = issues_state.try_set(GroupLoadState::Idle);
+        }
+        if music_state.with_untracked(|s| matches!(s, GroupLoadState::Loading)) {
+            let _ = music_state.try_set(GroupLoadState::Idle);
         }
     };
 
@@ -1719,6 +1937,41 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         });
     };
 
+    let fetch_music = move |q: String| {
+        if !music_allowed.try_get_untracked().unwrap_or(false) {
+            return;
+        }
+        let seq = music_seq.try_get_untracked().unwrap_or(0).wrapping_add(1);
+        let _ = music_seq.try_set(seq);
+        let _ = music_fetched_q.try_set(None);
+        let _ = music_inflight_q.try_set(Some(q.clone()));
+        let _ = music_state.try_set(GroupLoadState::Loading);
+        let canceler = music_canceler.get_value();
+        spawn_local(async move {
+            let Some(outcome) =
+                crate::pages::music::search::fetch_music_palette_results(&q, &canceler).await
+            else {
+                return;
+            };
+            if !open.try_get_untracked().unwrap_or(false)
+                || music_seq.try_get_untracked() != Some(seq)
+            {
+                return;
+            }
+            let _ = music_inflight_q.try_set(None);
+            match outcome {
+                Ok(items) => {
+                    let _ = music_state.try_set(GroupLoadState::Ready(items));
+                    let _ = music_fetched_q.try_set(Some(q));
+                }
+                Err(err) => {
+                    let _ = music_state.try_set(GroupLoadState::Error(classify_api_error(&err)));
+                    let _ = music_fetched_q.try_set(None);
+                }
+            }
+        });
+    };
+
     let ensure_live_loaded = move |force_retry: bool| {
         if !force_retry {
             let already_loaded_or_loading = live_state.with_untracked(|s| {
@@ -1823,6 +2076,27 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         if cat.includes(PaletteCategory::LiveTv) {
             ensure_live_loaded(false);
         }
+
+        // Ask YouTube Music automatically only when the user is on a Music page.
+        // Outside Music, keep the "Search Music for …" row ready without querying YTM until chosen.
+        let allow_music = music_allowed.try_get_untracked().unwrap_or(false);
+        let in_music = on_music_page.try_get_untracked().unwrap_or(false);
+        let music_ready_for_q = music_state
+            .with_untracked(|s| matches!(s, GroupLoadState::Ready(_)))
+            && music_fetched_q.try_get_untracked().flatten().as_deref() == Some(norm_q.as_str());
+        let music_inflight_for_q = music_state
+            .with_untracked(|s| matches!(s, GroupLoadState::Loading))
+            && music_inflight_q.try_get_untracked().flatten().as_deref() == Some(norm_q.as_str());
+        if allow_music && in_music && cat == PaletteCategory::All {
+            if !music_ready_for_q && !music_inflight_for_q {
+                fetch_music(norm_q.clone());
+            }
+        } else if !music_ready_for_q {
+            music_canceler.with_value(RequestCanceler::abort);
+            let _ = music_inflight_q.try_set(None);
+            let _ = music_fetched_q.try_set(None);
+            let _ = music_state.try_set(GroupLoadState::Idle);
+        }
     };
 
     let clear_search_states = move || {
@@ -1831,12 +2105,15 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         let _ = media_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = chat_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = issues_seq.try_update(|s| *s = s.wrapping_add(1));
+        let _ = music_seq.try_update(|s| *s = s.wrapping_add(1));
         let _ = media_state.try_set(GroupLoadState::Idle);
         let _ = chat_state.try_set(GroupLoadState::Idle);
         let _ = issues_state.try_set(GroupLoadState::Idle);
+        let _ = music_state.try_set(GroupLoadState::Idle);
         let _ = media_fetched_q.try_set(None);
         let _ = chat_fetched_q.try_set(None);
         let _ = issues_fetched_q.try_set(None);
+        let _ = music_fetched_q.try_set(None);
     };
 
     let schedule_search = move |raw: String| {
@@ -1935,7 +2212,10 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             let _ = chat_seq.try_update(|s| *s = s.wrapping_add(1));
             let _ = issues_seq.try_update(|s| *s = s.wrapping_add(1));
             let _ = live_seq.try_update(|s| *s = s.wrapping_add(1));
+            let _ = music_seq.try_update(|s| *s = s.wrapping_add(1));
             let _ = live_state.try_set(GroupLoadState::Idle);
+            let _ = music_state.try_set(GroupLoadState::Idle);
+            let _ = music_fetched_q.try_set(None);
             if !suppress_focus_restore.get_value() {
                 restore_previous_focus(previous_focus);
             } else {
@@ -1965,10 +2245,28 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
         let q = normalized_query.get();
         let cat = category.get();
         let rec = recents.get();
+        let allow_music = music_allowed.get();
+        let in_music = on_music_page.get();
         media_state.with(|m| {
             chat_state.with(|c| {
-                issues_state
-                    .with(|i| live_state.with(|l| build_palette_groups(&q, cat, &rec, m, c, i, l)))
+                issues_state.with(|i| {
+                    live_state.with(|l| {
+                        music_state.with(|mu| {
+                            build_palette_groups_with_music(
+                                &q,
+                                cat,
+                                &rec,
+                                m,
+                                c,
+                                i,
+                                l,
+                                mu,
+                                allow_music,
+                                in_music,
+                            )
+                        })
+                    })
+                })
             })
         })
     });
@@ -2062,6 +2360,38 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
             run_search_now(recent_q, recent_cat);
             if let Some(input) = input_ref.get_untracked() {
                 let _ = input.focus();
+            }
+        }
+        PaletteAction::SearchMusic { query: mq } => {
+            let norm = normalize_query(&mq);
+            if !norm.is_empty() {
+                fetch_music(norm);
+            }
+            if let Some(input) = input_ref.get_untracked() {
+                let _ = input.focus();
+            }
+        }
+        PaletteAction::PlayMusicTrack { track } => {
+            let current_q = normalized_query.get_untracked();
+            if current_q.chars().count() >= 2 && !current_q.eq_ignore_ascii_case(&track.title) {
+                let active_cat = category.get_untracked();
+                persist_recent(RecentPaletteEntry::Search {
+                    query: current_q,
+                    category: (active_cat != PaletteCategory::All)
+                        .then(|| active_cat.as_str().to_string()),
+                });
+            }
+            if track.state.unavailable {
+                let path = format!("/music/track/{}", encode_uri_component(&track.track_ref));
+                suppress_focus_restore.set_value(true);
+                open.set(false);
+                ctx.navigate(&path);
+            } else {
+                if let Some(m) = music {
+                    m.play_now(vec![*track], 0, "palette");
+                }
+                suppress_focus_restore.set_value(true);
+                open.set(false);
             }
         }
     };
@@ -2260,13 +2590,24 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                 let count_memo = Memo::new(move |_| {
                                     let q = normalized_query.get();
                                     let active_cat = category.get();
+                                    let allow_music = music_allowed.get();
                                     media_state.with(|m| {
                                         chat_state.with(|c| {
                                             issues_state.with(|i| {
                                                 live_state.with(|l| {
-                                                    category_result_count(
-                                                        tab, active_cat, &q, m, c, i, l,
-                                                    )
+                                                    music_state.with(|mu| {
+                                                        category_result_count(
+                                                            tab,
+                                                            active_cat,
+                                                            &q,
+                                                            m,
+                                                            c,
+                                                            i,
+                                                            l,
+                                                            mu,
+                                                            allow_music,
+                                                        )
+                                                    })
                                                 })
                                             })
                                         })
@@ -2312,12 +2653,12 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
 
                     {move || {
                         let groups = groups_memo.get();
-                        let errors: Vec<(&'static str, GroupError, Option<PaletteCategory>)> = groups
+                        let errors: Vec<(&'static str, &'static str, GroupError, Option<PaletteCategory>)> = groups
                             .iter()
                             .filter_map(|g| {
                                 g.error
                                     .as_ref()
-                                    .map(|e| (g.label, e.clone(), g.retry_category))
+                                    .map(|e| (g.id, g.label, e.clone(), g.retry_category))
                             })
                             .collect();
                         let has_recent = groups.iter().any(|g| g.is_recent && !g.options.is_empty());
@@ -2328,10 +2669,11 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                             <div class="mh-palette-aux">
                                 {errors
                                     .into_iter()
-                                    .map(|(label, err, retry_cat)| {
+                                    .map(|(gid, label, err, retry_cat)| {
                                         let tone = err.badge_tone();
                                         let badge = err.badge_label();
                                         let msg = err.message().to_string();
+                                        let can_retry = retry_cat.is_some() || gid == "music";
                                         view! {
                                             <div class="mh-palette-err-row">
                                                 <div class="mh-palette-err-copy">
@@ -2339,11 +2681,20 @@ pub fn CommandPalette(open: RwSignal<bool>) -> impl IntoView {
                                                     <Chip tone=tone xs=true>{badge}</Chip>
                                                     <span class="mh-palette-err-msg">{msg}</span>
                                                 </div>
-                                                {retry_cat.map(|rc| view! {
+                                                {can_retry.then(|| view! {
                                                     <button
                                                         type="button"
                                                         class="mh-palette-group-action"
-                                                        on:click=move |_| retry_group(rc)
+                                                        on:click=move |_| {
+                                                            if let Some(rc) = retry_cat {
+                                                                retry_group(rc);
+                                                            } else if gid == "music" {
+                                                                let norm = normalize_query(&query.try_get_untracked().unwrap_or_default());
+                                                                if !norm.is_empty() {
+                                                                    fetch_music(norm);
+                                                                }
+                                                            }
+                                                        }
                                                     >
                                                         <Icon name=IconName::RefreshCw class="af-icon--sm" />
                                                         <span>"Retry"</span>
@@ -2947,5 +3298,111 @@ mod tests {
         assert_eq!(groups[0].options.len(), 1);
         assert_eq!(groups[1].id, "chat");
         assert!(matches!(groups[1].error, Some(GroupError::RateLimited(_))));
+    }
+
+    #[test]
+    fn music_quick_actions_appear_only_when_music_allowed() {
+        let without_music = build_palette_groups_with_access(
+            "",
+            PaletteCategory::All,
+            &[],
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            false,
+        );
+        assert!(without_music[0]
+            .options
+            .iter()
+            .all(|o| !o.title.contains("Music")));
+
+        let with_music = build_palette_groups_with_access(
+            "",
+            PaletteCategory::All,
+            &[],
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            true,
+        );
+        let titles: Vec<&str> = with_music[0]
+            .options
+            .iter()
+            .map(|o| o.title.as_str())
+            .collect();
+        assert!(titles.contains(&"Music"));
+        assert!(titles.contains(&"Music Library"));
+        assert!(titles.contains(&"Search Music"));
+    }
+
+    #[test]
+    fn music_search_row_appears_off_music_pages_and_plays_songs_when_loaded() {
+        let idle_off_music = build_palette_groups_with_music(
+            "midnight",
+            PaletteCategory::All,
+            &[],
+            &GroupLoadState::Ready(vec![sample_media("mov-1", "Midnight", MediaKind::Movie)]),
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            true,
+            false,
+        );
+        assert_eq!(
+            idle_off_music.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec!["media", "music"]
+        );
+        assert_eq!(idle_off_music[1].options.len(), 1);
+        assert_eq!(
+            idle_off_music[1].options[0].title,
+            "Search Music for midnight"
+        );
+        assert_eq!(idle_off_music[1].options[0].flat_index, 1);
+        assert_eq!(
+            idle_off_music[1].options[0].action,
+            PaletteAction::SearchMusic {
+                query: "midnight".to_string()
+            }
+        );
+
+        let track = MusicTrack {
+            track_ref: "trk_demo_001".to_string(),
+            title: "Beacon Over West Pier".to_string(),
+            duration_ms: Some(185_000),
+            ..Default::default()
+        };
+        let on_music = build_palette_groups_with_music(
+            "midnight",
+            PaletteCategory::All,
+            &[],
+            &GroupLoadState::Ready(vec![sample_media("mov-1", "Midnight", MediaKind::Movie)]),
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            &GroupLoadState::Idle,
+            &GroupLoadState::Ready(vec![MusicItem::Track(track.clone())]),
+            true,
+            true,
+        );
+        assert_eq!(
+            on_music.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec!["music", "media"]
+        );
+        assert_eq!(on_music[0].options.len(), 2);
+        assert!(matches!(
+            &on_music[0].options[0].action,
+            PaletteAction::PlayMusicTrack { track: t } if t.track_ref == track.track_ref
+        ));
+        assert!(matches!(
+            &on_music[0].options[1].action,
+            PaletteAction::Navigate { path, .. } if path == "/music/search?q=midnight"
+        ));
+        let flat: Vec<usize> = on_music
+            .iter()
+            .flat_map(|g| g.options.iter().map(|o| o.flat_index))
+            .collect();
+        assert_eq!(flat, vec![0, 1, 2]);
     }
 }

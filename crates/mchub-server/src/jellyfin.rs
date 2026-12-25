@@ -588,9 +588,7 @@ pub async fn revalidate_session(
         state.tube.auth_cache.evict_user(&auth.session.user.id);
         state.chat.disconnect_user_sessions(&auth.session.user.id);
         state.syncplay.disconnect_user(&auth.session.user.id);
-        state
-            .tube
-            .leave_all_parties_and_broadcast(&state.chat, &auth.session.user.id);
+        state.leave_all_media_parties_and_broadcast(&auth.session.user.id);
         let mut drained = state.player.drain_user(&auth.session.user.id);
         for row in &removed_sessions {
             drained.extend(state.player.drain_session(&row.token_hash));

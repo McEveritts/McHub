@@ -349,6 +349,7 @@ fn search_media_icon(kind: MediaKind) -> IconName {
         MediaKind::Series | MediaKind::Episode => IconName::Tv,
         MediaKind::LiveTv => IconName::Radio,
         MediaKind::YouTube => IconName::Play,
+        MediaKind::Music => IconName::Music,
         MediaKind::General | MediaKind::Unknown => IconName::Tag,
     }
 }
@@ -663,6 +664,20 @@ impl ChatComposerDraft {
             && self.thread_title.trim().is_empty()
             && self.media_ref.is_none()
     }
+
+    /// Attaches something shared from another page. Text that was typed but not sent stays, with
+    /// the shared text below it.
+    fn with_shared(mut self, media_ref: MediaRef, prefill: Option<String>) -> Self {
+        self.media_ref = Some(media_ref);
+        if let Some(text) = prefill {
+            if self.body.trim().is_empty() {
+                self.body = text;
+            } else if !self.body.contains(&text) {
+                self.body = format!("{}\n{text}", self.body.trim_end());
+            }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -671,12 +686,12 @@ struct ThreadReplyDraft {
     body: String,
 }
 
-fn channel_icon(icon: &str) -> IconName {
+pub(crate) fn channel_icon(icon: &str) -> IconName {
     IconName::from_channel_icon_key(icon)
 }
 
 /// Human-readable channel name (never the raw `#slug`), respecting admin renames.
-fn channel_label(slug: &str, name: &str) -> String {
+pub(crate) fn channel_label(slug: &str, name: &str) -> String {
     let trimmed = name.trim();
     if !trimmed.is_empty() {
         if slug == "tv" && trimmed == "TV Shows" {
@@ -1237,7 +1252,6 @@ pub fn DiscussPage() -> impl IntoView {
     let last_reply_edit_ms = RwSignal::new(0.0_f64);
     let main_draft_seq = RwSignal::new(0u64);
     let reply_draft_seq = RwSignal::new(0u64);
-    let keep_media_once = RwSignal::new(false);
     let drafted_channel = RwSignal::new(None::<String>);
     let main_draft_notice = RwSignal::new(None::<(String, Option<ChatComposerDraft>)>);
     let reply_draft_notice = RwSignal::new(None::<(String, Option<String>)>);
@@ -1632,33 +1646,26 @@ pub fn DiscussPage() -> impl IntoView {
         ctx.push_workspace_patch(patch);
     };
 
-    let apply_main_draft = move |draft: &ChatComposerDraft, preserve_media: bool| {
+    let apply_main_draft = move |draft: &ChatComposerDraft| {
         composer_body.set(draft.body.clone());
         composer_thread_title.set(draft.thread_title.clone());
         show_thread_title.set(!draft.thread_title.trim().is_empty());
-        if !preserve_media {
-            composer_media.set(draft.media_ref.clone());
-        }
+        composer_media.set(draft.media_ref.clone());
     };
 
     let hydrate_main_draft = move |slug: &str| {
         drafted_channel.set(Some(slug.to_string()));
         if let Some(preserved) = preserved_draft_once.get_untracked() {
             preserved_draft_once.set(None);
-            keep_media_once.set(false);
             main_draft_notice.set(None);
-            apply_main_draft(&preserved, false);
+            apply_main_draft(&preserved);
             return;
-        }
-        let preserve_media = keep_media_once.get_untracked();
-        if preserve_media {
-            keep_media_once.set(false);
         }
         main_draft_notice.set(None);
         let scope = format!("chat:{slug}");
         if let Some(synced) = ctx.get_synced_draft(&scope) {
             if let Ok(parsed) = serde_json::from_str::<ChatComposerDraft>(&synced.payload_json) {
-                apply_main_draft(&parsed, preserve_media);
+                apply_main_draft(&parsed);
                 if synced.updated_by_device_id != ctx.local_device_id() && !parsed.is_empty() {
                     let dev = if synced.updated_by_device_label.trim().is_empty() {
                         "another device".to_string()
@@ -1673,9 +1680,7 @@ pub fn DiscussPage() -> impl IntoView {
         composer_body.set(String::new());
         composer_thread_title.set(String::new());
         show_thread_title.set(false);
-        if !preserve_media {
-            composer_media.set(None);
-        }
+        composer_media.set(None);
     };
 
     let hydrate_reply_draft = move |root_id: &str| {
@@ -2337,14 +2342,30 @@ pub fn DiscussPage() -> impl IntoView {
             let target = channels.with_untracked(|list| {
                 draft_channel(&draft.channel, list, channels_loaded.get_untracked())
             });
+            let prefill = draft.prefill_body.filter(|b| !b.trim().is_empty());
             let active = active_channel.get_untracked();
-            // The link may have put the page on this channel already, with its draft still to load.
-            keep_media_once.set(drafted_channel.with_untracked(|drafted| {
+            // Loading the channel's own draft replaces the composer after this effect, also when the
+            // link has put the page on this channel already. Hand the shared draft over so it
+            // survives that.
+            let draft_pending = drafted_channel.with_untracked(|drafted| {
                 channel_draft_pending(&target, &active, drafted.as_deref())
-            }));
-            composer_media.set(Some(draft.media_ref));
-            if active != target {
-                active_channel.set(target);
+            });
+            if draft_pending {
+                let unsent = ctx
+                    .get_synced_draft(&format!("chat:{target}"))
+                    .and_then(|d| serde_json::from_str::<ChatComposerDraft>(&d.payload_json).ok())
+                    .unwrap_or_default();
+                preserved_draft_once.set(Some(unsent.with_shared(draft.media_ref, prefill)));
+                if active != target {
+                    active_channel.set(target);
+                }
+            } else {
+                let unsent = ChatComposerDraft {
+                    body: composer_body.get_untracked(),
+                    ..Default::default()
+                };
+                composer_media.set(Some(draft.media_ref.clone()));
+                composer_body.set(unsent.with_shared(draft.media_ref, prefill).body);
             }
             ctx.discuss_draft.set(None);
             schedule_main_draft_push();
@@ -3021,7 +3042,7 @@ pub fn DiscussPage() -> impl IntoView {
                     {
                         let elapsed = js_sys::Date::now() - last_main_edit_ms.get_untracked();
                         if elapsed >= ACTIVE_TYPING_GUARD_MS {
-                            apply_main_draft(&parsed, false);
+                            apply_main_draft(&parsed);
                             if parsed.is_empty() {
                                 main_draft_notice.set(None);
                             } else {
@@ -5464,7 +5485,7 @@ pub fn DiscussPage() -> impl IntoView {
                                                 class="af-v2-btn af-v2-btn--xs"
                                                 data-tone="accent"
                                                 on:click=move |_| {
-                                                    apply_main_draft(&draft, false);
+                                                    apply_main_draft(&draft);
                                                     main_draft_notice.set(Some((dev_label.clone(), None)));
                                                 }
                                             >
@@ -6755,11 +6776,40 @@ mod tests {
         mask_spoilers_for_snippet, next_thread_limit, primary_jump_target,
         resolve_search_channel_meta, search_result_step, should_clear_stale_thread,
         split_highlight_spans, stream_state_for, strip_thread_query, thread_jump_target,
-        ChannelListState, ChatSearchError, SearchHitKind, SearchJumpTarget, SearchScope,
-        StreamState, INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
+        ChannelListState, ChatComposerDraft, ChatSearchError, SearchHitKind, SearchJumpTarget,
+        SearchScope, StreamState, INITIAL_THREAD_REPLY_LIMIT, MAX_THREAD_REPLY_LIMIT,
     };
     use crate::api::{build_chat_search_url, ApiErr, ChatSearchResponse, CHAT_SEARCH_MAX_OFFSET};
     use crate::icons::IconName;
+
+    #[test]
+    fn sharing_to_chat_keeps_text_that_was_not_sent() {
+        let song = || mchub_models::MediaRef {
+            item_id: None,
+            title: "Night Ferry".to_string(),
+            kind: mchub_models::MediaKind::Music,
+            subtitle: None,
+            year: None,
+            tmdb_id: None,
+        };
+        let empty = ChatComposerDraft::default().with_shared(song(), Some("A lyric".to_string()));
+        assert_eq!(empty.body, "A lyric");
+        assert!(empty.media_ref.is_some());
+
+        let typed = ChatComposerDraft {
+            body: "Dinner at eight?\n".to_string(),
+            thread_title: "Tonight".to_string(),
+            media_ref: None,
+        };
+        let shared = typed.clone().with_shared(song(), None);
+        assert_eq!(shared.body, typed.body);
+        let shared = typed.with_shared(song(), Some("A lyric".to_string()));
+        assert_eq!(shared.body, "Dinner at eight?\nA lyric");
+        assert_eq!(shared.thread_title, "Tonight");
+        // Sharing the same line twice does not repeat it.
+        let again = shared.with_shared(song(), Some("A lyric".to_string()));
+        assert_eq!(again.body, "Dinner at eight?\nA lyric");
+    }
 
     fn sample_user() -> UserSummary {
         UserSummary {
