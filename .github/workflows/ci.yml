@@ -87,9 +87,6 @@ jobs:
         with:
           key: wasm
 
-      - name: Check mchub-web for wasm32-unknown-unknown
-        run: cargo check --locked -p mchub-web --target wasm32-unknown-unknown
-
       - name: Run Clippy on mchub-web for wasm32-unknown-unknown
         run: cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
 

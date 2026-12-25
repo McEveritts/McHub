@@ -73,16 +73,14 @@ cargo fmt --all -- --check
 # 2. Lints (warnings are denied)
 cargo clippy --all-targets -- -D warnings
 
-# 3. Shared models + server unit & integration tests
+# 3. Shared models + server unit & integration tests, and the AetherFlow UI v2 design contract
 cargo test
 
-# 4. AetherFlow UI v2 static design-contract tests
-cargo test -p mchub-design
+# 4. Web app: unit tests, and lints for WebAssembly (`cargo test` and Clippy above leave it out)
+cargo test -p mchub-web --lib
+cargo clippy -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
 
-# 5. WebAssembly compilation check
-cargo check -p mchub-web --target wasm32-unknown-unknown
-
-# 6. Release bundle and its size limit (needs `brotli` installed)
+# 5. Release bundle and its size limit (needs `brotli` installed)
 trunk build --release
 python3 scripts/check_wasm_size.py
 ```

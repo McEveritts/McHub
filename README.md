@@ -197,8 +197,8 @@ Run the workspace test, lint, and design-contract suite before opening a pull re
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo test -p mchub-design
-cargo check -p mchub-web --target wasm32-unknown-unknown
+cargo test -p mchub-web --lib
+cargo clippy -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
 ```
 
 See [Contributing Guide](CONTRIBUTING.md) for toolchain setup and the mechanically enforced AetherFlow UI v2 design contract.
