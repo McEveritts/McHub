@@ -97,7 +97,7 @@ HANDS_FILES_TO = {"wasm-and-dist": ("browser-smoke",)}
 RUST_TOOLS = ("cargo", "cc", "ld", "python3")
 TOOLS = {
     "lint-and-test": (*RUST_TOOLS, "git", "node", "npm"),
-    "wasm-and-dist": (*RUST_TOOLS, "trunk", "brotli"),
+    "wasm-and-dist": (*RUST_TOOLS, "git", "trunk", "brotli"),
     # It opens the app that Trunk built, so a new Trunk needs a new browser test.
     "browser-smoke": (*RUST_TOOLS, "trunk", "brotli", "node", "npm"),
 }
