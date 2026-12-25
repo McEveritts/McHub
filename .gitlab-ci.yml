@@ -43,12 +43,13 @@ lint-and-test:
   script:
     - *skip_if_already_passed
     - python3 scripts/ci_reuse.py --self-test
+    - python3 scripts/lean.py --self-test
     - cargo fmt --all -- --check
     - cargo clippy --locked --all-targets -- -D warnings
     - scripts/build_pot_helper.sh target/pot-provider
     - MCHUB_TEST_POT_HELPER_DIR="${CI_PROJECT_DIR}/target/pot-provider" cargo test --locked
-    # One command, so the app is compiled for both at the same time instead of one after the other.
-    - cargo test --locked -p mchub-web --lib --test design_contract
+    # `cargo test` above also ran the design contract (crate mchub-design).
+    - cargo test --locked -p mchub-web --lib
 
 wasm-and-dist:
   stage: verify

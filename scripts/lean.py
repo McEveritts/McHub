@@ -323,8 +323,8 @@ NATIVE = ["mchub-models", "mchub-youtube", "mchub-server", "mchub-design"]
 USED_BY = {
     "mchub-models": {"mchub-youtube", "mchub-server", "mchub-web"},
     "mchub-youtube": {"mchub-server"},
-    "mchub-server": set(),
-    # The design contract reads the sources of the web app.
+    # The design contract reads source files of the server and of the web app.
+    "mchub-server": {"mchub-design"},
     "mchub-web": {"mchub-design"},
     "mchub-design": set(),
 }
@@ -399,7 +399,7 @@ def check_commands(crates: set[str], files: list[str] | None) -> list[list[str]]
         commands.append(["cargo", "clippy", *web, *WASM, "--all-targets", "--", "-D", "warnings"])
     if crates & {"mchub-web", STYLES}:
         commands.append(["cargo", "test", *web, "--lib"])
-    for script in ("scripts/lean.py", "scripts/check_wasm_size.py"):
+    for script in ("scripts/lean.py", "scripts/ci_reuse.py", "scripts/check_wasm_size.py"):
         if files is None or script in files:
             commands.append([sys.executable, script, "--self-test"])
     return commands
@@ -832,7 +832,7 @@ class SelectionTest(unittest.TestCase):
         return "\n".join(shlex.join(line) for line in check_commands(affected(list(files)), list(files)))
 
     def test_only_the_changed_crate_and_its_users(self) -> None:
-        self.assertEqual(affected(["crates/mchub-server/src/auth.rs"]), {"mchub-server"})
+        self.assertEqual(affected(["crates/mchub-server/src/auth.rs"]), {"mchub-server", "mchub-design"})
         self.assertEqual(affected(["crates/mchub-youtube/src/lib.rs"]), {"mchub-youtube", "mchub-server"})
         self.assertEqual(affected(["crates/mchub-web/js/a.js"]), {"mchub-web", "mchub-design"})
         self.assertEqual(affected(["crates/mchub-models/src/lib.rs"]), EVERY_CRATE - {"mchub-design"})
@@ -844,6 +844,13 @@ class SelectionTest(unittest.TestCase):
             manifest = (ROOT / "crates" / user / "Cargo.toml").read_text(encoding="utf-8")
             for crate, users in USED_BY.items():
                 self.assertEqual(f"\n{crate}" in manifest, user in users, f"{user} uses {crate}")
+
+    def test_the_design_contract_runs_after_a_change_to_what_it_reads(self) -> None:
+        contract = (ROOT / "crates/mchub-web/tests/design_contract.rs").read_text(encoding="utf-8")
+        read = set(re.findall(r'"crates/(mchub-[a-z]+)/', contract))
+        self.assertIn("mchub-server", read)
+        for crate in read:
+            self.assertIn("mchub-design", affected([f"crates/{crate}/src/lib.rs"]), crate)
 
     def test_web_change_builds_no_server(self) -> None:
         text = self.commands("crates/mchub-web/src/lib.rs")
