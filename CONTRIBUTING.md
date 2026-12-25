@@ -91,6 +91,8 @@ The size limits are in [`scripts/wasm-size-limits.json`](scripts/wasm-size-limit
 
 CI also runs a short browser suite against a demo-mode server. It needs Node.js; [`e2e/README.md`](e2e/README.md) explains how to run it.
 
+To run these checks on another machine, see [`docs/BUILD_CAPACITY.md`](docs/BUILD_CAPACITY.md).
+
 ## AetherFlow UI v2 Design Contract
 
 McHub's UI follows **AetherFlow UI v2 ("Softened A")**. Key visual, accessibility, and security invariants are mechanically enforced by [`crates/mchub-web/tests/design_contract.rs`](crates/mchub-web/tests/design_contract.rs).
