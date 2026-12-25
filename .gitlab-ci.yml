@@ -36,15 +36,15 @@ lint-and-test:
     - cargo clippy --locked --all-targets -- -D warnings
     - scripts/build_pot_helper.sh target/pot-provider
     - MCHUB_TEST_POT_HELPER_DIR="${CI_PROJECT_DIR}/target/pot-provider" cargo test --locked
-    - cargo test --locked -p mchub-web --test design_contract
-    - cargo test --locked -p mchub-web --lib
+    # One command, so the app is compiled for both at the same time instead of one after the other.
+    - cargo test --locked -p mchub-web --lib --test design_contract
 
 wasm-and-dist:
   stage: verify
   <<: *rust_env
   script:
     - python3 scripts/check_wasm_size.py --self-test
-    - cargo check --locked -p mchub-web --target wasm32-unknown-unknown
+    # No separate `cargo check`: Clippy reports the same errors, and Trunk compiles the app again.
     - cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
     - trunk build --release
     - test -f dist/index.html
@@ -55,13 +55,17 @@ wasm-and-dist:
       - dist/
     expire_in: 7 days
 
+# The two audits take seconds and need nothing from the other jobs, so they do not wait for them.
+# They always run: new advisories appear without any change here.
 cargo-deny:
   stage: audit
+  needs: []
   script:
     - cargo deny check advisories bans licenses sources
 
 security-audit:
   stage: audit
+  needs: []
   allow_failure: true
   script:
     - cargo audit
