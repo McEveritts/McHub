@@ -58,7 +58,9 @@ wasm-and-dist:
     - *skip_if_already_passed
     - python3 scripts/check_wasm_size.py --self-test
     # No separate `cargo check`: Clippy reports the same errors, and Trunk compiles the app again.
-    - cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+    # `erase_components` makes Leptos use simpler view types, which halves the work of this step. It
+    # can hide a mismatch between view types, so Trunk has to build without it, as it does below.
+    - RUSTFLAGS="--cfg erase_components" cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
     - trunk build --release
     - test -f dist/index.html
     - python3 scripts/check_wasm_size.py
