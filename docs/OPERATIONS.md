@@ -12,6 +12,7 @@ For a quick overview and Docker Compose quick start, see [`README.md`](../README
   - [Core Server, Security & Sessions](#core-server-security--sessions)
   - [Upstream Media Services](#upstream-media-services)
   - [Native YouTube Engine & PO-Token Provider](#native-youtube-engine--po-token-provider)
+  - [Music](#music)
   - [Inbound Webhooks](#inbound-webhooks)
   - [Outbound Admin Alert Webhooks](#outbound-admin-alert-webhooks)
   - [Rate Limits](#rate-limits)
@@ -183,6 +184,22 @@ A request over any of the three limits waits up to 4 seconds for a free slot, th
 - **`systemd`:** add the folder to `ReadWritePaths=` in `mchub.service` and make it writable by the `mchub` user. The unit blocks writes everywhere else.
 - **Docker:** mount the folder as a volume that the container's user can write to. The rest of the container is read-only.
 - **Your own command:** `TUBE_ARCHIVE_HOOK_CMD` runs directly, not through a shell, so pipes and `$VARIABLES` don't work. McHub adds the video URL, the video ID and, if `TUBE_ARCHIVE_DIR` is set, the target folder as the last arguments. The command also gets `MCHUB_TUBE_VIDEO_URL`, `MCHUB_TUBE_VIDEO_ID`, `MCHUB_TUBE_TITLE`, `MCHUB_TUBE_CHANNEL`, `MCHUB_TUBE_AUDIO_ONLY` (`1` or `0`), `MCHUB_TUBE_JOB_ID` and `MCHUB_TUBE_OUTPUT_DIR` (the target folder, if set), but none of McHub's own settings. It has to finish within 2 hours. If its last line of output is the full path of the saved file inside the target folder, McHub shows that path. Under the shipped `systemd` unit the command can't use programs that need a JIT.
+
+### Music
+
+Music is a second frontend for the same YouTube engine, with YouTube Music as its source. Turn it on with `MUSIC_ENABLED=true` and restart. It needs `TUBE_ENABLED=true`, and each user who has YouTube access also has Music. Rate limits, the PO-token provider and the egress settings above apply to it as well.
+
+- **Streaming:** songs are proxied through McHub like YouTube videos. A song needs far less bandwidth than a video, about 130 kbit/s for each listener.
+- **Song cache:** with `MUSIC_SONG_CACHE=true`, played songs are kept on disk, and the ones not played for longest are removed when the limit is reached. The files are not part of McHub's backups and can be deleted at any time.
+- **Diagnostics:** open **Admin Operations → Pulse** to see Music health, run a live test or empty the caches (`GET /api/hub/admin/music/health`).
+- **Turning it off:** set `MUSIC_ENABLED=false` and restart. Libraries, playlists and history stay in the database, and Chat returns to the phone tab bar.
+
+| Variable | Description | Default | Secret |
+| :--- | :--- | :--- | :--- |
+| `MUSIC_ENABLED` | Enable Music and `/api/hub/music/*`. | `false` | No |
+| `MUSIC_SONG_CACHE` | Keep played songs on the server's disk. | `false` | No |
+| `MUSIC_SONG_CACHE_MAX_MB` | Song cache limit in MB (`64..=102400`). | `5120` | No |
+| `MUSIC_SONG_CACHE_DIR` | Where to keep the song cache. McHub creates the folder `mchub-music-cache` in it. | `$MCHUB_DATA_DIR/music-cache` | No |
 
 ### Inbound Webhooks
 

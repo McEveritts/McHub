@@ -25,6 +25,7 @@ pub async fn run_housekeeping(state: Arc<AppState>, mut shutdown: watch::Receive
         tokio::select! {
             _ = prune_interval.tick() => {
                 contain("pruning expired rows", prune_expired(&state)).await;
+                contain("pruning the Music song cache", prune_music_cache(&state)).await;
             }
             _ = retention_interval.tick() => {
                 contain("daily retention", apply_retention(&state)).await;
@@ -87,6 +88,15 @@ async fn prune_expired(state: &Arc<AppState>) {
     }
 }
 
+async fn prune_music_cache(state: &Arc<AppState>) {
+    let state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || state.music.prune_caches()).await {
+        Ok(n) if n > 0 => tracing::debug!(pruned = n, "Pruned Music song cache entries"),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "Pruning the Music song cache crashed"),
+    }
+}
+
 async fn apply_retention(state: &Arc<AppState>) {
     let db = state.db.clone();
     let policy = RetentionPolicy::from_config(&state.config);
@@ -133,6 +143,10 @@ fn reap_idle_players(state: &Arc<AppState>) {
     let reaped_rooms = state.syncplay.reap_idle_rooms();
     if reaped_rooms > 0 {
         tracing::debug!(reaped_rooms, "Reaped idle SyncPlay rooms");
+    }
+    let reaped_parties = state.music.prune_idle();
+    if reaped_parties > 0 {
+        tracing::debug!(reaped_parties, "Reaped idle Music parties");
     }
 }
 

@@ -8,7 +8,7 @@ use super::archive::{
     sanitize_path_component, TubeArchiveDownloader, TubeArchiveStore,
     TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT,
 };
-use super::cache::{ThumbDiskCache, TubeCache};
+use super::cache::{ThumbDiskCache, TubeCache, AUDIO_PLAYER_CACHE_CLIENT};
 use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
 use super::extras::ExtrasFlights;
@@ -40,9 +40,10 @@ use axum::Json;
 use chrono::{DateTime, TimeZone, Utc};
 use futures::future::BoxFuture;
 use futures::StreamExt;
-use mchub_models::{ApiErrorResponse, TubeArchiveJob, UserSummary};
+use mchub_models::{is_valid_yt_video_id, ApiErrorResponse, TubeArchiveJob, UserSummary};
 use mchub_youtube::{
-    ClientProfile, EgressFamily, JscMode, Lane, MediaFormat, YouTubeEngine, YouTubeEngineConfig,
+    validate_googlevideo_url, ClientProfile, ClientRole, EgressFamily, ExtractedAudio, JscMode,
+    Lane, MediaFormat, YouTubeEngine, YouTubeEngineConfig,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -272,6 +273,10 @@ impl FromRequestParts<Arc<AppState>> for TubeAuthUser {
 
 /// How long a media request waits for a streaming slot before `503 Retry-After: 2`.
 pub const TUBE_STREAM_WAIT: Duration = Duration::from_secs(4);
+/// Minimum per-session slots available to Music audio playback (bounded by
+/// `per_user_max`) so crossfade (two active decks) + next-song preload + seek
+/// probes cannot exhaust or collide with YouTube video streams in the same session.
+pub const MUSIC_MIN_STREAMS_PER_SESSION: usize = 6;
 
 struct StreamGuardInner {
     global: Arc<Semaphore>,
@@ -280,6 +285,7 @@ struct StreamGuardInner {
     per_session_max: usize,
     users: Mutex<HashMap<String, Arc<Semaphore>>>,
     sessions: Mutex<HashMap<String, Arc<Semaphore>>>,
+    music_sessions: Mutex<HashMap<String, Arc<Semaphore>>>,
     wait: Duration,
 }
 
@@ -297,8 +303,13 @@ impl StreamGuardInner {
     }
 
     /// Removes per-key semaphores nobody holds or waits on (only the map's own reference).
-    fn release_idle(&self, user_key: &str, session_key: &str) {
-        for (map, key) in [(&self.users, user_key), (&self.sessions, session_key)] {
+    fn release_idle(&self, user_key: &str, session_key: &str, music_session: bool) {
+        let session_map = if music_session {
+            &self.music_sessions
+        } else {
+            &self.sessions
+        };
+        for (map, key) in [(&self.users, user_key), (session_map, session_key)] {
             let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
             if guard
                 .get(key)
@@ -321,6 +332,7 @@ pub struct TubeStreamPermit {
     inner: Arc<StreamGuardInner>,
     user_key: String,
     session_key: String,
+    music_session: bool,
     permits: Option<(
         OwnedSemaphorePermit,
         OwnedSemaphorePermit,
@@ -337,7 +349,8 @@ impl std::fmt::Debug for TubeStreamPermit {
 impl Drop for TubeStreamPermit {
     fn drop(&mut self) {
         drop(self.permits.take());
-        self.inner.release_idle(&self.user_key, &self.session_key);
+        self.inner
+            .release_idle(&self.user_key, &self.session_key, self.music_session);
     }
 }
 
@@ -376,6 +389,7 @@ impl TubeStreamGuard {
                 per_session_max: per_session.max(1),
                 users: Mutex::new(HashMap::new()),
                 sessions: Mutex::new(HashMap::new()),
+                music_sessions: Mutex::new(HashMap::new()),
                 wait,
             }),
         }
@@ -387,6 +401,15 @@ impl TubeStreamGuard {
             cfg.max_streams_per_user,
             cfg.max_streams_global,
         )
+    }
+
+    /// Per-session limit applied to Music streams (at least
+    /// [`MUSIC_MIN_STREAMS_PER_SESSION`], bounded by `per_user_max`).
+    pub fn music_per_session_max(&self) -> usize {
+        self.inner
+            .per_session_max
+            .max(MUSIC_MIN_STREAMS_PER_SESSION)
+            .min(self.inner.per_user_max)
     }
 
     /// Streams currently holding a global slot.
@@ -403,9 +426,34 @@ impl TubeStreamGuard {
         user_id: &str,
         session_key: &str,
     ) -> Result<TubeStreamPermit, TubeStreamBusy> {
+        self.acquire_in(user_id, session_key, false).await
+    }
+
+    /// Acquires slots for a Music stream using a dedicated per-session bucket
+    /// sized to [`Self::music_per_session_max`] so crossfade + next-song
+    /// preload cannot starve or collide with YouTube video playback in the same
+    /// browser session, while still enforcing per-user and global caps.
+    pub async fn acquire_music(
+        &self,
+        user_id: &str,
+        session_key: &str,
+    ) -> Result<TubeStreamPermit, TubeStreamBusy> {
+        self.acquire_in(user_id, session_key, true).await
+    }
+
+    async fn acquire_in(
+        &self,
+        user_id: &str,
+        session_key: &str,
+        music_session: bool,
+    ) -> Result<TubeStreamPermit, TubeStreamBusy> {
         let inner = &self.inner;
-        let session_sem =
-            StreamGuardInner::semaphore_for(&inner.sessions, session_key, inner.per_session_max);
+        let (session_map, session_max) = if music_session {
+            (&inner.music_sessions, self.music_per_session_max())
+        } else {
+            (&inner.sessions, inner.per_session_max)
+        };
+        let session_sem = StreamGuardInner::semaphore_for(session_map, session_key, session_max);
         let user_sem = StreamGuardInner::semaphore_for(&inner.users, user_id, inner.per_user_max);
         let global_sem = inner.global.clone();
         let acquire_all = async move {
@@ -419,10 +467,11 @@ impl TubeStreamGuard {
                 inner: Arc::clone(inner),
                 user_key: user_id.to_string(),
                 session_key: session_key.to_string(),
+                music_session,
                 permits: Some(permits),
             }),
             _ => {
-                inner.release_idle(user_id, session_key);
+                inner.release_idle(user_id, session_key, music_session);
                 Err(TubeStreamBusy)
             }
         }
@@ -640,6 +689,74 @@ impl FormatRemintCache {
 
 /// Maximum single-file size the native archive downloader accepts.
 pub const TUBE_ARCHIVE_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+/// Upper safety margin subtracted from a signed audio URL's expiry before
+/// persisting it in `tube-cache.sqlite` (30 minutes for standard 6h URLs).
+pub const AUDIO_CACHE_SAFETY_MARGIN_SECS: i64 = 30 * 60;
+/// Minimum remaining lifetime required before serving a persisted audio URL (5 min).
+pub const AUDIO_CACHE_MIN_FRESH_SECS: i64 = 5 * 60;
+
+/// Computes the persistent `player_cache.expires_at` unix timestamp for an audio
+/// extraction, applying a safety margin before the signed URL's real expiry.
+pub(crate) fn audio_cache_expiry(audio: &ExtractedAudio, now: i64) -> Option<i64> {
+    let url_exp = audio
+        .format
+        .url_expiry()
+        .unwrap_or(audio.expires_at.timestamp())
+        .min(audio.expires_at.timestamp());
+    let remaining = url_exp - now;
+    if remaining <= AUDIO_CACHE_MIN_FRESH_SECS {
+        return None;
+    }
+    let margin = (remaining / 4).clamp(AUDIO_CACHE_MIN_FRESH_SECS, AUDIO_CACHE_SAFETY_MARGIN_SECS);
+    let cache_expires_at = url_exp - margin;
+    (cache_expires_at > now).then_some(cache_expires_at)
+}
+
+/// Validates that a persisted [`ExtractedAudio`] is structurally sound and still
+/// has at least [`AUDIO_CACHE_MIN_FRESH_SECS`] left before URL expiry.
+pub(crate) fn is_persisted_audio_fresh(
+    audio: &ExtractedAudio,
+    expected_video_id: &str,
+    now: i64,
+) -> bool {
+    audio.video_id == expected_video_id
+        && audio.client_profile.role == ClientRole::Player
+        && validate_googlevideo_url(&audio.format.url).is_ok()
+        && audio
+            .format
+            .url_expiry()
+            .is_none_or(|exp| exp > now + AUDIO_CACHE_MIN_FRESH_SECS)
+        && audio.expires_at.timestamp() > now + AUDIO_CACHE_MIN_FRESH_SECS
+}
+
+/// Sealed same-origin audio stream returned by [`TubeService::music_stream`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MusicStream {
+    pub video_id: String,
+    /// Same-origin `/api/hub/tube/s/{sealed}` URL bound to the requesting user.
+    pub stream_url: String,
+    pub mime: String,
+    pub itag: u32,
+    pub duration_secs: f64,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_db: Option<f64>,
+    /// RFC 3339 UTC timestamp when the upstream signed stream URL expires.
+    pub expires_at: String,
+    pub client: String,
+    pub title: String,
+    pub from_cache: bool,
+}
+
+impl MusicStream {
+    /// Loudness normalised to integer centi-dB (hundredths of a dB) for
+    /// `Eq`-compatible API responses (`MusicPlayback.loudness_centi_db`).
+    pub fn loudness_centi_db(&self) -> Option<i32> {
+        self.loudness_db
+            .filter(|v| v.is_finite())
+            .map(|v| (v * 100.0).round() as i32)
+    }
+}
 
 /// Every long-lived tube component, shared through `AppState::tube`.
 pub struct TubeService {
@@ -678,6 +795,7 @@ pub struct TubeService {
     pub live: LiveHub,
     pub hls: HlsHub,
     pub demo_mode: bool,
+    crypto: Crypto,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -804,7 +922,8 @@ impl TubeService {
         }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let media = MediaCache::new(tube_cfg.media_cache_mb.saturating_mul(1024 * 1024));
-        let media_upstream: Arc<dyn RangeUpstream> = Arc::new(EngineUpstream::new(engine.clone()));
+        let media_upstream: Arc<dyn RangeUpstream> =
+            Arc::new(EngineUpstream::new(engine.clone(), cache.clone()));
         let relay = Relay::new(
             media.clone(),
             Arc::clone(&media_upstream),
@@ -821,7 +940,7 @@ impl TubeService {
             pages: TubePages::default(),
             account: TubeAccountStore::new(db.clone(), crypto.clone()),
             sponsorblock: SponsorBlockClient::from_config(http.clone(), tube_cfg),
-            branding: BrandingClient::from_config(http, tube_cfg, crypto),
+            branding: BrandingClient::from_config(http, tube_cfg, crypto.clone()),
             extras: ExtrasFlights::default(),
             prefetches: Prefetches::default(),
             party: TubePartyHub::new(),
@@ -842,6 +961,7 @@ impl TubeService {
             media_upstream,
             live: LiveHub::default(),
             demo_mode: config.demo_mode,
+            crypto,
             shutdown_tx,
         })
     }
@@ -924,6 +1044,157 @@ impl TubeService {
             chunk_bytes: chunk_bytes.max(256 * 1024),
             shutdown: self.shutdown_rx(),
         })
+    }
+
+    /// Reads a fresh persisted audio extraction from `tube-cache.sqlite`'s
+    /// `player_cache` (hydrating the in-memory engine cache on hit). Corrupt or
+    /// stale rows are evicted automatically.
+    pub(crate) async fn load_persisted_audio(&self, video_id: &str) -> Option<ExtractedAudio> {
+        let cache = self.cache.clone();
+        let vid = video_id.to_string();
+        let now = now_unix();
+        let raw = blocking(move || cache.get_player(&vid, AUDIO_PLAYER_CACHE_CLIENT, now))
+            .await
+            .ok()
+            .flatten()?;
+        match serde_json::from_str::<ExtractedAudio>(&raw) {
+            Ok(mut audio) if is_persisted_audio_fresh(&audio, video_id, now) => {
+                audio.from_cache = true;
+                self.engine.seed_cached_audio(audio.clone());
+                Some(audio)
+            }
+            _ => {
+                let cache = self.cache.clone();
+                let vid = video_id.to_string();
+                let _ = blocking(move || {
+                    let _ = cache.invalidate_player(&vid);
+                    Ok(())
+                })
+                .await;
+                None
+            }
+        }
+    }
+
+    /// Persists an audio extraction into `tube-cache.sqlite`'s `player_cache`
+    /// with a safety margin before the signed URL expires.
+    pub(crate) async fn store_persisted_audio(&self, audio: &ExtractedAudio) {
+        let now = now_unix();
+        let Some(expires_at) = audio_cache_expiry(audio, now) else {
+            return;
+        };
+        let Ok(payload_json) = serde_json::to_string(audio) else {
+            return;
+        };
+        let cache = self.cache.clone();
+        let vid = audio.video_id.clone();
+        if let Err(err) = blocking(move || {
+            cache.put_player(
+                &vid,
+                AUDIO_PLAYER_CACHE_CLIENT,
+                &payload_json,
+                expires_at,
+                now,
+            )
+        })
+        .await
+        {
+            tracing::debug!(error = %err, "Failed to persist audio extraction in player_cache");
+        }
+    }
+
+    /// Extracts audio for `video_id`, consulting the in-memory cache and then
+    /// persistent `tube-cache.sqlite` `player_cache` when `!force_refresh` so
+    /// repeats and restarts cost no upstream call while the signed URL stays
+    /// valid with a safety margin. Video playback is unaffected.
+    pub async fn extract_audio_cached(
+        &self,
+        video_id: &str,
+        force_refresh: bool,
+        lane: Lane,
+    ) -> ApiResult<ExtractedAudio> {
+        if !is_valid_yt_video_id(video_id) {
+            return Err(ApiError::BadRequest("Invalid YouTube video id".into()));
+        }
+        if !force_refresh {
+            if let Some(hit) = self.engine.lookup_cached_audio(video_id) {
+                return Ok(hit);
+            }
+            if let Some(persisted) = self.load_persisted_audio(video_id).await {
+                return Ok(persisted);
+            }
+        }
+        let audio = self
+            .engine
+            .extract_audio(video_id, force_refresh, lane)
+            .await
+            .map_err(super::proxy::map_yt_error)?;
+        self.store_persisted_audio(&audio).await;
+        Ok(audio)
+    }
+
+    /// Extracts (or reuses cached) audio for `video_id` and returns a sealed
+    /// same-origin `/api/hub/tube/s/{sealed}` stream bound to `user_id`.
+    ///
+    /// Stream URLs minted here set `SealedFormat::music = true` so `/s/{sealed}`
+    /// uses the dedicated Music session stream-guard bucket and open-range cap.
+    pub async fn music_stream(
+        &self,
+        user_id: &str,
+        video_id: &str,
+        force_refresh: bool,
+        lane: Lane,
+    ) -> ApiResult<MusicStream> {
+        if user_id.trim().is_empty() {
+            return Err(ApiError::Unauthorized("Authentication required".into()));
+        }
+        let audio = self
+            .extract_audio_cached(video_id, force_refresh, lane)
+            .await?;
+        let stream_url = super::proxy::music_format_stream_url(
+            &self.crypto,
+            user_id,
+            &audio.video_id,
+            audio.client_used(),
+            &audio.format,
+        )
+        .ok_or_else(|| {
+            ApiError::BadGateway(format!(
+                "Extracted audio format (itag {}, {}) cannot be proxied",
+                audio.format.itag, audio.format.mime_type
+            ))
+        })?;
+        let duration_secs = if audio.duration_secs.is_finite() && audio.duration_secs > 0.0 {
+            audio.duration_secs
+        } else {
+            0.0
+        };
+        let duration_ms = (duration_secs * 1000.0).round() as u64;
+        let mime = audio.format.mime_type.trim().to_ascii_lowercase();
+        let expires_at = audio
+            .expires_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        Ok(MusicStream {
+            video_id: audio.video_id,
+            stream_url,
+            mime,
+            itag: audio.format.itag,
+            duration_secs,
+            duration_ms,
+            loudness_db: audio.loudness_db,
+            expires_at,
+            client: audio.client_profile.key,
+            title: audio.title,
+            from_cache: audio.from_cache,
+        })
+    }
+
+    /// Looks a song's URL up on disk when the engine no longer knows it (after a restart), so
+    /// that a page which was open all along costs no new extraction.
+    pub(super) async fn recall_song(&self, file: &MediaFile) {
+        if self.media_upstream.known_url(file, &[]).is_none() {
+            let _hydrates_the_engine = self.load_persisted_audio(&file.video_id).await;
+        }
     }
 }
 
@@ -1187,6 +1458,222 @@ mod tests {
         }
         assert!(tripped, "6/8 failures (>60%) must trip");
         assert_eq!(breaker.trips(), 1);
+    }
+
+    fn sample_extracted_audio(video_id: &str, expires_in_secs: i64) -> ExtractedAudio {
+        let exp = now_unix() + expires_in_secs;
+        let profile = mchub_youtube::ClientRegistry::builtin()
+            .unwrap()
+            .get("visionos")
+            .unwrap()
+            .clone();
+        let format = mchub_youtube::innertube::player::parse_format(
+            &serde_json::json!({
+                "itag": 140,
+                "url": format!("https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=3400000&expire={exp}"),
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128000,
+                "contentLength": "3400000",
+                "approxDurationMs": "214000",
+                "loudnessDb": 4.96
+            }),
+            false,
+        )
+        .unwrap()
+        .format;
+        ExtractedAudio {
+            video_id: video_id.to_string(),
+            format,
+            client_profile: profile,
+            title: "Not Like Us".into(),
+            duration_secs: 214.0,
+            loudness_db: Some(4.96),
+            expires_at: Utc.timestamp_opt(exp, 0).single().unwrap(),
+            from_cache: false,
+        }
+    }
+
+    fn test_tube_service(data_dir: &Path) -> TubeService {
+        let mut cfg = Config::default_for_tests(
+            "127.0.0.1:0".parse().unwrap(),
+            data_dir.to_path_buf(),
+            data_dir.join("dist"),
+        );
+        cfg.tube.jsc_mode = "off".into();
+        let db = Db::open(&data_dir.join("mchub.sqlite")).expect("open db");
+        let crypto = super::super::test_crypto();
+        TubeService::new(&cfg, db, crypto, reqwest::Client::new(), None).expect("tube service")
+    }
+
+    #[tokio::test]
+    async fn persistent_audio_player_cache_survives_restart_respects_margin_and_evicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let audio = sample_extracted_audio("phLb_SoPBlA", 6 * 3_600);
+
+        // First service instance persists the extraction to tube-cache.sqlite.
+        {
+            let svc = test_tube_service(dir.path());
+            svc.store_persisted_audio(&audio).await;
+            assert!(
+                svc.cache
+                    .get_player("phLb_SoPBlA", AUDIO_PLAYER_CACHE_CLIENT, now_unix())
+                    .unwrap()
+                    .is_some(),
+                "stored in player_cache"
+            );
+        }
+
+        // Simulated restart: fresh TubeService with empty in-memory caches hits
+        // SQLite player_cache and returns the song with zero upstream calls.
+        let restarted = test_tube_service(dir.path());
+        assert!(restarted
+            .engine
+            .lookup_cached_audio("phLb_SoPBlA")
+            .is_none());
+        let hit = restarted
+            .extract_audio_cached("phLb_SoPBlA", false, Lane::Foreground)
+            .await
+            .expect("persistent cache hit after restart");
+        assert!(hit.from_cache);
+        assert_eq!(hit.format.url, audio.format.url);
+        assert_eq!(hit.format.itag, 140);
+        // Hydrated engine memory caches so /s/{sealed} resolves immediately.
+        assert!(restarted
+            .engine
+            .lookup_cached_format("phLb_SoPBlA", "visionos", 140, &hit.format.xtags_hash())
+            .is_some());
+
+        // A page that was open during another restart goes on with its sealed stream.
+        let again = test_tube_service(dir.path());
+        let song = MediaFile::of("phLb_SoPBlA", "visionos", &audio.format).unwrap();
+        assert!(again.media_upstream.known_url(&song, &[]).is_none());
+        again.recall_song(&song).await;
+        let url = again
+            .media_upstream
+            .known_url(&song, &[])
+            .expect("recalled");
+        assert_eq!(url.format.url, audio.format.url);
+
+        // YouTube refuses a video stream: the song stays.
+        let is_kept = || {
+            let row = again
+                .cache
+                .get_player("phLb_SoPBlA", AUDIO_PLAYER_CACHE_CLIENT, now_unix());
+            row.unwrap().is_some()
+        };
+        let video = MediaFile {
+            itag: 137,
+            is_video: true,
+            ..song.clone()
+        };
+        again.media_upstream.note_refused(&video, &url);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(is_kept());
+        assert!(again.engine.lookup_cached_audio("phLb_SoPBlA").is_some());
+
+        // The song itself is refused: its URL is forgotten in memory and on disk.
+        again.media_upstream.note_refused(&song, &url);
+        assert!(again.engine.lookup_cached_audio("phLb_SoPBlA").is_none());
+        for _ in 0..200 {
+            if !is_kept() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!is_kept());
+
+        // Safety margin: URLs with <= AUDIO_CACHE_MIN_FRESH_SECS left are not cached/served.
+        let expiring = sample_extracted_audio("Expiring001", AUDIO_CACHE_MIN_FRESH_SECS - 30);
+        assert!(audio_cache_expiry(&expiring, now_unix()).is_none());
+        restarted.store_persisted_audio(&expiring).await;
+        assert!(restarted
+            .cache
+            .get_player("Expiring001", AUDIO_PLAYER_CACHE_CLIENT, now_unix())
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_guard_music_session_allows_crossfade_and_preload_without_colliding_with_video()
+    {
+        // Even with a conservative per-session video cap (2), Music gets its own
+        // per-session bucket (at least MUSIC_MIN_STREAMS_PER_SESSION, bounded by
+        // per_user) so crossfade (2 decks) + preload (next track) + probes never
+        // collide with a YouTube video tab in the same browser session.
+        let guard = TubeStreamGuard::with_wait(2, 8, 16, Duration::from_millis(50));
+        assert_eq!(guard.music_per_session_max(), 6);
+
+        let v1 = guard.acquire("u1", "s1").await.expect("video slot 1");
+        let v2 = guard.acquire("u1", "s1").await.expect("video slot 2");
+        assert!(
+            guard.acquire("u1", "s1").await.is_err(),
+            "video per-session cap still enforced"
+        );
+
+        let mut music = Vec::new();
+        for i in 0..6 {
+            music.push(
+                guard
+                    .acquire_music("u1", "s1")
+                    .await
+                    .unwrap_or_else(|_| panic!("music slot {i} should succeed")),
+            );
+        }
+        assert_eq!(guard.active_count(), 8);
+        // Per-user cap (8 = 2 video + 6 music) is still strictly enforced.
+        assert!(guard.acquire_music("u1", "s2").await.is_err());
+
+        drop(music);
+        drop((v1, v2));
+        assert_eq!(guard.active_count(), 0);
+        assert!(guard.inner.users.lock().unwrap().is_empty());
+        assert!(guard.inner.sessions.lock().unwrap().is_empty());
+        assert!(guard.inner.music_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn music_stream_returns_sealed_same_origin_url_and_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = test_tube_service(dir.path());
+        let audio = sample_extracted_audio("phLb_SoPBlA", 6 * 3_600);
+        svc.store_persisted_audio(&audio).await;
+
+        assert!(svc
+            .music_stream("", "phLb_SoPBlA", false, Lane::Foreground)
+            .await
+            .is_err());
+        assert!(svc
+            .music_stream("u-alice", "not-a-valid-id", false, Lane::Foreground)
+            .await
+            .is_err());
+
+        let stream = svc
+            .music_stream("u-alice", "phLb_SoPBlA", false, Lane::Foreground)
+            .await
+            .expect("music stream from persisted cache");
+        assert_eq!(stream.video_id, "phLb_SoPBlA");
+        assert!(stream.stream_url.starts_with("/api/hub/tube/s/"));
+        assert!(!stream.stream_url.contains("googlevideo.com"));
+        assert_eq!(stream.mime, "audio/mp4");
+        assert_eq!(stream.itag, 140);
+        assert_eq!(stream.duration_secs, 214.0);
+        assert_eq!(stream.duration_ms, 214_000);
+        assert_eq!(stream.loudness_db, Some(4.96));
+        assert_eq!(stream.loudness_centi_db(), Some(496));
+        assert_eq!(stream.client, "visionos");
+        assert_eq!(stream.title, "Not Like Us");
+        assert!(stream.from_cache);
+        assert!(DateTime::parse_from_rfc3339(&stream.expires_at).is_ok());
+
+        let sealed = stream.stream_url.trim_start_matches("/api/hub/tube/s/");
+        let token = super::super::proxy::open_format(&svc.crypto, sealed).expect("open sealed");
+        assert_eq!(token.uid, "u-alice");
+        assert_eq!(token.vid, "phLb_SoPBlA");
+        assert_eq!(token.itag, 140);
+        assert_eq!(token.cl, "visionos");
+        assert_eq!(token.mime, "audio/mp4");
+        assert_eq!(token.len, 3_400_000);
+        assert!(token.music);
     }
 
     #[tokio::test]

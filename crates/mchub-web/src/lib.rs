@@ -11,7 +11,9 @@ pub mod crash;
 pub mod dialog;
 pub mod icons;
 pub mod modals;
+pub mod music;
 pub mod pages;
+pub mod playback_arbiter;
 pub mod player;
 pub mod push_devices;
 pub mod remote;
@@ -46,6 +48,8 @@ const THEME_STORAGE_KEY: &str = "mchub_theme";
 const TEXT_SIZE_STORAGE_KEY: &str = "mchub_text_size";
 const DEVICE_ID_STORAGE_KEY: &str = "mchub_device_id";
 const SIDEBAR_STORAGE_KEY: &str = "mchub_sidebar";
+/// Written after each sign-in so that other open tabs check at once whose session they now have.
+const SIGNED_IN_AT_STORAGE_KEY: &str = "mchub_signed_in_at";
 /// Per-device "Live device mirror" switch. Not synced: each device decides whether it follows.
 const FOLLOW_LIVE_DEVICES_STORAGE_KEY: &str = "mchub_follow_live_devices";
 /// Prefix for this device's own workspace snapshot (`{prefix}{user_id}`), used to restore
@@ -72,6 +76,8 @@ pub enum Route {
     /// Native YouTube frontend: `/youtube*`, `/feed/*`, `/shorts/*`, `/@*`, `/channel/*`,
     /// `/playlist`, `/results`, and `/watch?v=` (never Jellyfin's `/watch/{item_id}`).
     Tube,
+    /// Native Music frontend (`/music` and `/music/*`).
+    Music,
 }
 
 impl Route {
@@ -80,6 +86,9 @@ impl Route {
         // Jellyfin's player.
         if crate::tube::is_youtube_path(raw) {
             return Route::Tube;
+        }
+        if crate::music::is_music_path(raw) {
+            return Route::Music;
         }
         let pathname = raw.split('?').next().unwrap_or("/");
         let trimmed = pathname.trim_end_matches('/');
@@ -116,6 +125,7 @@ impl Route {
             Route::Login => "Sign in",
             Route::Watch => "Watching",
             Route::Tube => "YouTube",
+            Route::Music => "Music",
         }
     }
 
@@ -131,6 +141,7 @@ impl Route {
             Route::Login => "Sign in",
             Route::Watch => "Watch",
             Route::Tube => "YouTube",
+            Route::Music => "Music",
         }
     }
 
@@ -150,7 +161,10 @@ impl Route {
     /// YouTube sub-navigation (feed, watch, channel, search) never remounts `<TubePage />`,
     /// so the persistent `<TubePlayerHost />` and its page state survive every move.
     pub fn keeps_page_on_path_change(self) -> bool {
-        matches!(self, Route::Library | Route::Requests | Route::Tube)
+        matches!(
+            self,
+            Route::Library | Route::Requests | Route::Tube | Route::Music
+        )
     }
 }
 
@@ -179,6 +193,7 @@ pub(crate) fn page_title_for_route_kind(
         Route::Guide => "TV & App Setup — McHub",
         Route::Watch => "Watch — McHub",
         Route::Tube => "YouTube — McHub",
+        Route::Music => "Music — McHub",
         Route::Login => "Sign in — McHub",
     }
 }
@@ -192,6 +207,7 @@ pub(crate) fn page_title_for_route(is_authenticated: Option<bool>, path: &str) -
 pub struct PendingDiscussDraft {
     pub channel: String,
     pub media_ref: MediaRef,
+    pub prefill_body: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -815,6 +831,9 @@ pub struct AppContext {
     pub sidebar_expanded: RwSignal<bool>,
     pub ws_connected: RwSignal<bool>,
     pub resync_epoch: RwSignal<u64>,
+    /// The Music player of the signed-in shell. Kept here because a session can end in code that
+    /// runs outside any component, where `use_context` finds nothing.
+    music_ui: StoredValue<Option<music::MusicUiContext>>,
     pub session_expired_notice: RwSignal<Option<String>>,
     pub account_deleted_notice: RwSignal<Option<String>>,
     pub ws_event: RwSignal<Option<(u64, WsServerEvent)>>,
@@ -837,6 +856,8 @@ pub struct AppContext {
     pub announcement_modal_open: RwSignal<bool>,
     pub notif_popover_open: RwSignal<bool>,
     pub discuss_draft: RwSignal<Option<PendingDiscussDraft>>,
+    /// Something from Music on its way to Chat, until a channel is chosen.
+    pub music_share: RwSignal<Option<PendingDiscussDraft>>,
     pub issue_draft: RwSignal<Option<PendingIssueDraft>>,
     pub toast: RwSignal<Option<ToastItem>>,
     pub device_id: StoredValue<String>,
@@ -1220,6 +1241,31 @@ impl AppContext {
             .try_with_value(|q| q.borrow_mut().clear());
         let _ = self.pending_sync.try_with_value(|q| q.borrow_mut().clear());
         crate::player::clear_pending_player_prefs_sync();
+        if let Some(music_ui) = self.music_ui.try_get_value().flatten() {
+            music_ui.teardown();
+        } else {
+            crate::music::bridge::clear_music_storage_keys();
+        }
+    }
+
+    pub(crate) fn set_music_ui(&self, music_ui: Option<music::MusicUiContext>) {
+        let _ = self.music_ui.try_set_value(music_ui);
+    }
+
+    /// Stores a fresh session. Signing in as somebody else in another tab changes the account of
+    /// this tab too: everything of the previous user is dropped first, unsent.
+    pub(crate) fn replace_session(&self, session: SessionResponse) {
+        let current_id = self
+            .session
+            .try_with_untracked(|s| s.as_ref().map(|s| s.user.id.clone()))
+            .flatten();
+        if current_id.is_some_and(|id| id != session.user.id) {
+            if let Some(music_ui) = self.music_ui.try_get_value().flatten() {
+                music_ui.teardown_without_saving();
+            }
+            self.clear_session_state();
+        }
+        let _ = self.session.try_set(Some(session));
     }
 
     pub fn handle_session_expired(&self) {
@@ -1258,9 +1304,7 @@ impl AppContext {
         let ctx = *self;
         spawn_local(async move {
             match api::api_get::<SessionResponse>("/api/hub/auth/me").await {
-                Ok(sess) => {
-                    let _ = ctx.session.try_set(Some(sess));
-                }
+                Ok(sess) => ctx.replace_session(sess),
                 Err(err) if err.status == 401 => {
                     ctx.handle_session_expired();
                 }
@@ -2051,11 +2095,25 @@ impl AppContext {
     }
 
     pub fn open_discuss_with_media_ref(&self, media_ref: MediaRef) {
+        self.open_discuss_with_media_ref_and_body(media_ref, None);
+    }
+
+    pub fn open_discuss_with_media_ref_and_body(
+        &self,
+        media_ref: MediaRef,
+        prefill_body: Option<String>,
+    ) {
         let channel = media_ref.kind.default_channel().to_string();
-        self.discuss_draft.set(Some(PendingDiscussDraft {
+        let draft = PendingDiscussDraft {
             channel: channel.clone(),
             media_ref,
-        }));
+            prefill_body,
+        };
+        if draft.media_ref.kind == MediaKind::Music {
+            self.music_share.set(Some(draft));
+            return;
+        }
+        self.discuss_draft.set(Some(draft));
         self.navigate(&format!("/discuss?channel={channel}"));
     }
 
@@ -2291,6 +2349,9 @@ impl AppContext {
         if let Some(tube_ui) = crate::tube::tube_ctx() {
             tube_ui.flush_progress_before_logout();
         }
+        if let Some(music_ui) = self.music_ui.try_get_value().flatten() {
+            music_ui.teardown();
+        }
         spawn_local(async move {
             account::unsubscribe_current_browser_push().await;
             if let Err(err) = api::api_post_empty::<serde_json::Value>("/api/hub/auth/logout").await
@@ -2336,6 +2397,11 @@ pub(crate) fn save_storage(key: &str, value: &str) {
     if let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) {
         let _ = storage.set_item(key, value);
     }
+}
+
+/// Tells the other open tabs of this browser that somebody has just signed in.
+pub(crate) fn announce_sign_in() {
+    save_storage(SIGNED_IN_AT_STORAGE_KEY, &js_sys::Date::now().to_string());
 }
 
 pub(crate) fn remove_storage(key: &str) {
@@ -2442,6 +2508,7 @@ pub fn App() -> impl IntoView {
         sidebar_expanded: RwSignal::new(initial_sidebar),
         ws_connected: RwSignal::new(false),
         resync_epoch: RwSignal::new(0),
+        music_ui: StoredValue::new(None),
         session_expired_notice: RwSignal::new(None),
         account_deleted_notice: RwSignal::new(None),
         ws_event: RwSignal::new(None),
@@ -2463,6 +2530,7 @@ pub fn App() -> impl IntoView {
         announcement_modal_open: RwSignal::new(false),
         notif_popover_open: RwSignal::new(false),
         discuss_draft: RwSignal::new(None),
+        music_share: RwSignal::new(None),
         issue_draft: RwSignal::new(None),
         toast: RwSignal::new(None),
         device_id: StoredValue::new(initial_device_id),
@@ -2546,6 +2614,20 @@ pub fn App() -> impl IntoView {
         });
         popstate_listener.set_value(Some(listener));
         on_cleanup(move || popstate_listener.set_value(None));
+    }
+
+    // Tabs share the session cookie. A sign-in elsewhere may have changed the account.
+    let sign_in_listener = StoredValue::new_local(None::<EventListener>);
+    if let Some(window) = web_sys::window() {
+        let listener = EventListener::new(&window, "storage", move |ev| {
+            let is_sign_in = js_sys::Reflect::get(ev, &JsValue::from_str("key"))
+                .is_ok_and(|key| key == SIGNED_IN_AT_STORAGE_KEY);
+            if is_sign_in && ctx.session.with_untracked(Option::is_some) {
+                ctx.refresh_session();
+            }
+        });
+        sign_in_listener.set_value(Some(listener));
+        on_cleanup(move || sign_in_listener.set_value(None));
     }
 
     startup::begin(ctx);

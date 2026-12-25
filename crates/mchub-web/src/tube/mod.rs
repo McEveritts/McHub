@@ -1,7 +1,7 @@
 //! Native self-contained YouTube WASM frontend engine (Shaka bridge, SponsorBlock timer, queue, importer, routing).
 //!
 //! - [`branding`]: community titles and thumbnails that arrive after their list.
-//! - [`bridge`]: typed `wasm-bindgen` bindings for `/js/tube-bridge.js` (Shaka Player 5.3.8 with
+//! - [`bridge`]: typed `wasm-bindgen` bindings for `/js/youtube-bridge.js` (Shaka Player 5.3.8 with
 //!   native `TextTrack` captions, PiP, fullscreen, Media Session, beacons) + host no-op stubs.
 //! - [`sponsorblock`]: pure SponsorBlock decision engine (auto-skip, prompts, mute, timers).
 //! - [`queue`]: play queue, "still watching?" guard, per-device `localStorage` prefs.

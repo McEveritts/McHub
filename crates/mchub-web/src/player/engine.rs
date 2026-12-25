@@ -3614,6 +3614,30 @@ pub(super) fn play(ctrl: PlayerController) {
         preview::play(ctrl);
         return;
     }
+    let instance_id_for_claim = ctrl.instance_id();
+    let reclaimed = ENGINE.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let state = guard
+            .as_mut()
+            .filter(|s| s.instance_id == instance_id_for_claim)?;
+        state.media_session.as_mut().map(|ms| ms.ensure_lease())
+    });
+    if reclaimed == Some(true) {
+        if let Some(item) = ctrl.item.try_get_untracked().flatten() {
+            ENGINE.with(|slot| {
+                if let Some(state) = slot.borrow().as_ref() {
+                    if let Some(ms) = state.media_session.as_ref() {
+                        ms.set_metadata(&item.item);
+                    }
+                }
+            });
+        }
+    } else if reclaimed.is_none() {
+        let arbiter = crate::playback_arbiter::playback_arbiter();
+        if !arbiter.is_source_active(crate::playback_arbiter::PlayerSource::Jellyfin) {
+            let _ = arbiter.claim(crate::playback_arbiter::PlayerSource::Jellyfin);
+        }
+    }
     let status = ctrl.status.try_get_untracked().unwrap_or_default();
     match status {
         PlayerStatus::AwaitingStart => {
@@ -5744,6 +5768,11 @@ fn on_playing(instance_id: u64, ctrl: PlayerController) {
         let duration = ctrl.duration_secs.try_get_untracked().flatten();
         let is_live = ctrl.is_live.try_get_untracked().unwrap_or(false);
         if let Some(ms) = state.media_session.as_mut() {
+            if ms.ensure_lease() {
+                if let Some(item) = ctrl.item.try_get_untracked().flatten() {
+                    ms.set_metadata(&item.item);
+                }
+            }
             ms.set_playback_state("playing");
             ms.update_position(
                 duration,

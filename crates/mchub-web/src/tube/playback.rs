@@ -607,7 +607,7 @@ impl TubeUiContext {
                 .load_state
                 .with_untracked(|s| *s == TubeLoadState::Ready);
             if ready {
-                player_host::install_media_session(*self, &bundle);
+                player_host::refresh_media_session(*self, &bundle);
             }
             self.watch.set(Some(bundle));
             self.refresh_sb_markers();
@@ -1585,7 +1585,7 @@ impl TubeUiContext {
         if ended {
             let bundle = self.watch.get_untracked();
             if let Some(bundle) = bundle {
-                player_host::install_media_session(*self, &bundle);
+                player_host::refresh_media_session(*self, &bundle);
             }
         }
     }

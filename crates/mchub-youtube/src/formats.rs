@@ -284,19 +284,23 @@ impl MediaFormat {
         self.kind == FormatKind::AudioOnly
     }
 
-    /// Stable short hash of `xtags` (`"0"` when absent) used in sealed stream keys.
+    /// Stable short hash of `xtags` (`"0"` when absent, `"drc"` for tagless DRC
+    /// variants) used in sealed stream keys.
     pub fn xtags_hash(&self) -> String {
         match self.xtags.as_deref().filter(|x| !x.is_empty()) {
             Some(x) => hex::encode(&Sha256::digest(x.as_bytes())[..8]),
+            None if self.is_drc => "drc".to_string(),
             None => "0".to_string(),
         }
     }
 
     /// Unique representation id (`itag` or `itag-xtagshash`).
     pub fn representation_id(&self) -> String {
-        match self.xtags.as_deref().filter(|x| !x.is_empty()) {
-            Some(_) => format!("{}-{}", self.itag, self.xtags_hash()),
-            None => self.itag.to_string(),
+        let xh = self.xtags_hash();
+        if xh == "0" {
+            self.itag.to_string()
+        } else {
+            format!("{}-{xh}", self.itag)
         }
     }
 
@@ -564,6 +568,10 @@ pub struct ExtractedPlayer {
     pub comments_count_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscriber_count_text: Option<String>,
+    /// Player-level loudness metadata (`/playerConfig/audioConfig/loudnessDb`),
+    /// used as a fallback when individual format objects omit `loudnessDb`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loudness_db: Option<f64>,
 }
 
 impl ExtractedPlayer {
@@ -782,6 +790,70 @@ pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelecti
         })
         .cloned();
     selection
+}
+
+/// Priority rank for choosing a Music audio-only stream:
+/// 1. Standard audio before audio-description
+/// 2. Standard dynamic range before DRC ("stable volume")
+/// 3. Original-language track before dubbed
+/// 4. Non-auto-dubbed before auto-dubbed
+/// 5. Upstream `audioIsDefault` flag
+/// 6. Format tier: itag 140 (AAC m4a) > other AAC m4a > Opus (webm) > other audio/mp4
+/// 7. Higher bandwidth within the same tier
+fn music_audio_rank(f: &MediaFormat) -> (bool, bool, bool, bool, bool, u8, u64) {
+    let not_desc = !f.is_descriptive_audio();
+    let not_drc = !f.is_drc;
+    let is_orig = f.is_original_audio();
+    let not_auto_dub = !f.is_auto_dubbed_audio();
+    let is_def = f.audio_track.as_ref().is_some_and(|t| t.is_default);
+    let tier = if f.itag == 140 && f.mime_type == "audio/mp4" {
+        4u8
+    } else if f.mime_type == "audio/mp4" && f.codec_family == CodecFamily::Aac {
+        3u8
+    } else if f.codec_family == CodecFamily::Opus || f.mime_type == "audio/webm" {
+        2u8
+    } else {
+        1u8
+    };
+    (
+        not_desc,
+        not_drc,
+        is_orig,
+        not_auto_dub,
+        is_def,
+        tier,
+        f.bandwidth(),
+    )
+}
+
+/// Select the best single-file audio-only format for Music playback.
+///
+/// Prefers AAC `itag 140`, then other AAC `audio/mp4`, then `opus` (`audio/webm`),
+/// never picks a DRC variant when a normal one exists, and prefers the
+/// original-language track over dubs. Requires a positive content length so the
+/// format can be sealed and range-proxied.
+pub fn select_audio_format(formats: &[MediaFormat]) -> Option<MediaFormat> {
+    let candidates: Vec<MediaFormat> = formats
+        .iter()
+        .filter(|f| {
+            f.kind == FormatKind::AudioOnly
+                && !f.is_otf
+                && f.target_duration_sec.is_none()
+                && f.codec_family != CodecFamily::Other
+                && matches!(f.mime_type.as_str(), "audio/mp4" | "audio/webm")
+                && f.effective_content_length().is_some_and(|len| len > 0)
+        })
+        .map(|f| {
+            let mut cloned = f.clone();
+            cloned.is_drc = cloned.is_drc || xtags_is_drc(cloned.xtags.as_deref());
+            cloned
+        })
+        .collect();
+    candidates.into_iter().max_by(|a, b| {
+        music_audio_rank(a)
+            .cmp(&music_audio_rank(b))
+            .then_with(|| b.audio_track_key().cmp(&a.audio_track_key()))
+    })
 }
 
 /// External WebVTT track attached to a synthesized MPD.
@@ -1490,6 +1562,79 @@ mod tests {
             vec![251]
         );
         assert!(sel.supports_dash());
+    }
+
+    #[test]
+    fn select_audio_format_prefers_140_then_m4a_then_opus_non_drc_original() {
+        // 1. Prefers itag 140 over higher-bitrate m4a (141) and opus (251).
+        let mut f140 = audio(140, "mp4a.40.2", "audio/mp4", None, None);
+        f140.bitrate = 128_000;
+        f140.init_range = None; // Plain audio does not require DASH SegmentBase.
+        f140.index_range = None;
+        let mut f141 = audio(141, "mp4a.40.2", "audio/mp4", None, None);
+        f141.bitrate = 256_000;
+        let mut f251 = audio(251, "opus", "audio/webm", None, None);
+        f251.bitrate = 160_000;
+        let mut f139 = audio(139, "mp4a.40.5", "audio/mp4", None, None);
+        f139.bitrate = 48_000;
+
+        let picked = select_audio_format(&[f251.clone(), f141.clone(), f140.clone()]).unwrap();
+        assert_eq!(picked.itag, 140);
+
+        // 2. Without 140, prefers other AAC m4a (highest bitrate) over opus.
+        let picked = select_audio_format(&[f251.clone(), f139.clone(), f141.clone()]).unwrap();
+        assert_eq!(picked.itag, 141);
+        let picked = select_audio_format(&[f251.clone(), f139.clone()]).unwrap();
+        assert_eq!(picked.itag, 139);
+
+        // 3. Without m4a, falls back to opus (highest bitrate).
+        let mut f249 = audio(249, "opus", "audio/webm", None, None);
+        f249.bitrate = 50_000;
+        let picked = select_audio_format(&[f249, f251.clone()]).unwrap();
+        assert_eq!(picked.itag, 251);
+
+        // 4. Never picks DRC when a normal format exists (even if only opus is normal).
+        let mut f140_drc = f140.clone();
+        f140_drc.is_drc = true;
+        let picked = select_audio_format(&[f140_drc.clone(), f251.clone()]).unwrap();
+        assert_eq!(picked.itag, 251);
+        assert!(!picked.is_drc);
+
+        // Falls back to DRC only when nothing non-DRC exists.
+        let picked = select_audio_format(std::slice::from_ref(&f140_drc)).unwrap();
+        assert_eq!(picked.itag, 140);
+        assert!(picked.is_drc);
+
+        // 5. Prefers original-language track over English auto-dub (even if dub is default).
+        let mut en_dub = audio(
+            140,
+            "mp4a.40.2",
+            "audio/mp4",
+            Some(("en.3", "English (auto-dubbed)", false)),
+            Some("lang=en:acont=dubbed-auto"),
+        );
+        en_dub.audio_track.as_mut().unwrap().is_default = true;
+        en_dub.audio_track.as_mut().unwrap().track_type = Some("DUBBED_AUTO".into());
+        let es_orig = audio(
+            140,
+            "mp4a.40.2",
+            "audio/mp4",
+            Some(("es.4", "Spanish (original)", true)),
+            Some("lang=es:acont=original"),
+        );
+        let picked = select_audio_format(&[en_dub, es_orig]).unwrap();
+        assert_eq!(picked.language(), "es");
+        assert!(picked.is_original_audio());
+
+        // 6. Ignores video-only, progressive, OTF, IAMF, and unknown-length streams.
+        let mut zero_len = f140.clone();
+        zero_len.url = "https://rr1---sn-abc.googlevideo.com/videoplayback?itag=140".into();
+        zero_len.content_length = None;
+        let mut otf = f140.clone();
+        otf.is_otf = true;
+        let iamf = audio(773, "iamf.001.001.Opus", "audio/mp4", None, None);
+        let vid = video(137, 1080, "avc1.640028", "video/mp4");
+        assert!(select_audio_format(&[zero_len, otf, iamf, vid]).is_none());
     }
 
     #[test]

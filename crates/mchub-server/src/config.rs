@@ -338,6 +338,51 @@ impl TubeConfig {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct MusicConfig {
+    pub enabled: bool,
+    pub song_cache: bool,
+    pub song_cache_max_mb: u64,
+    pub song_cache_dir: Option<PathBuf>,
+}
+
+impl Default for MusicConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            song_cache: false,
+            song_cache_max_mb: 5_120,
+            song_cache_dir: None,
+        }
+    }
+}
+
+impl MusicConfig {
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        let enabled = parse_bool_env("MUSIC_ENABLED", defaults.enabled);
+        let song_cache = parse_bool_env("MUSIC_SONG_CACHE", defaults.song_cache);
+        let song_cache_max_mb =
+            parse_u64_env("MUSIC_SONG_CACHE_MAX_MB", defaults.song_cache_max_mb).clamp(64, 102_400);
+        let song_cache_dir = env_non_empty("MUSIC_SONG_CACHE_DIR").map(PathBuf::from);
+        Self {
+            enabled,
+            song_cache,
+            song_cache_max_mb,
+            song_cache_dir,
+        }
+    }
+
+    /// The cache deletes audio files it does not know, so it never works in the configured folder
+    /// itself: that may be someone's music collection.
+    pub fn song_cache_dir(&self, data_dir: &std::path::Path) -> PathBuf {
+        match &self.song_cache_dir {
+            Some(dir) => dir.join("mchub-music-cache"),
+            None => data_dir.join("music-cache"),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub bind_addr: SocketAddr,
@@ -417,6 +462,7 @@ pub struct Config {
     pub web_push_vapid_subject: Option<String>,
     pub web_push_allow_insecure_loopback: bool,
     pub tube: TubeConfig,
+    pub music: MusicConfig,
 }
 
 fn redacted_opt<T>(opt: &Option<T>) -> Option<&'static str> {
@@ -550,6 +596,8 @@ impl fmt::Debug for Config {
                 "web_push_allow_insecure_loopback",
                 &self.web_push_allow_insecure_loopback,
             )
+            .field("tube", &self.tube)
+            .field("music", &self.music)
             .finish()
     }
 }
@@ -669,6 +717,7 @@ impl Config {
             web_push_vapid_subject: None,
             web_push_allow_insecure_loopback: false,
             tube: TubeConfig::default(),
+            music: MusicConfig::default(),
         }
     }
 
@@ -1094,6 +1143,7 @@ impl Config {
             web_push_vapid_subject,
             web_push_allow_insecure_loopback: false,
             tube: TubeConfig::from_env()?,
+            music: MusicConfig::from_env(),
         };
         cfg.validate_demo_guard()?;
         Ok(cfg)
@@ -1119,6 +1169,7 @@ impl Config {
             jellyfin_public_url: self.jellyfin_public_url.clone(),
             seerr_configured: self.jellyseerr_url.is_some(),
             tube_enabled: self.tube.enabled,
+            music_enabled: self.music.enabled && self.tube.enabled,
             version: Some(build.version),
             build_id: Some(build.build_id),
             build_channel: Some(build.build_channel),

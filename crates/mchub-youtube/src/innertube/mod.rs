@@ -20,18 +20,30 @@ use transport::{HttpReply, HttpRequest, Transport};
 
 /// Base URL of the InnerTube v1 API.
 pub const YOUTUBEI_BASE: &str = "https://www.youtube.com/youtubei/v1/";
+/// Base URL of the YouTube Music InnerTube v1 API.
+pub const YOUTUBEI_MUSIC_BASE: &str = "https://music.youtube.com/youtubei/v1/";
 /// Largest JSON response accepted.
 pub const MAX_JSON_BODY: usize = 16 * 1024 * 1024;
 
 /// InnerTube endpoints this crate is allowed to call.
-pub const ALLOWED_ENDPOINTS: [&str; 6] = [
+pub const ALLOWED_ENDPOINTS: [&str; 7] = [
     "player",
     "next",
     "browse",
     "search",
     "navigation/resolve_url",
     "visitor_id",
+    "music/get_search_suggestions",
 ];
+
+/// InnerTube v1 base URL for `profile` (`music.youtube.com` or `www.youtube.com`).
+pub fn base_url_for(profile: &ClientProfile) -> &'static str {
+    if profile.use_music_host {
+        YOUTUBEI_MUSIC_BASE
+    } else {
+        YOUTUBEI_BASE
+    }
+}
 
 /// Validate an opaque continuation cursor.
 pub fn validate_cursor(cursor: &str) -> Result<&str, YouTubeError> {
@@ -214,7 +226,7 @@ impl InnerTubeApi {
                 clock.start();
             }
             let request = HttpRequest {
-                url: format!("{YOUTUBEI_BASE}{endpoint}?prettyPrint=false"),
+                url: format!("{}{endpoint}?prettyPrint=false", base_url_for(profile)),
                 headers: profile.headers(visitor),
                 body: Some(body),
                 limit: MAX_JSON_BODY,
@@ -342,5 +354,26 @@ mod tests {
         let err = json_error(&body, "browse").unwrap();
         assert!(matches!(err, YouTubeError::InvalidInput(ref m) if m.contains("invalid argument")));
         assert!(json_error(&json!({"contents": {}}), "browse").is_none());
+    }
+
+    #[test]
+    fn music_host_and_endpoint_allowlist() {
+        assert!(ALLOWED_ENDPOINTS.contains(&"music/get_search_suggestions"));
+        let reg = crate::clients::ClientRegistry::builtin().unwrap();
+        assert_eq!(base_url_for(reg.metadata_profile().unwrap()), YOUTUBEI_BASE);
+        assert_eq!(
+            base_url_for(
+                reg.music_profile(crate::clients::MusicClient::WebRemix)
+                    .unwrap()
+            ),
+            YOUTUBEI_MUSIC_BASE
+        );
+        assert_eq!(
+            base_url_for(
+                reg.music_profile(crate::clients::MusicClient::AndroidMusic)
+                    .unwrap()
+            ),
+            YOUTUBEI_MUSIC_BASE
+        );
     }
 }

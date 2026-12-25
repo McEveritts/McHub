@@ -183,6 +183,12 @@ pub fn WatchPage() -> impl IntoView {
     let controller = PlayerController::new();
     provide_context(controller);
     provide_context(crate::player::syncplay::SyncPlayUiHandle::new());
+    let arbiter_guard = StoredValue::new_local(Some(
+        crate::playback_arbiter::playback_arbiter()
+            .register(crate::playback_arbiter::PlayerSource::Jellyfin, move || {
+                controller.pause()
+            }),
+    ));
 
     let item_id = Memo::new(move |_| ctx.path.with(|path| watch_item_id(path)));
     let activity_tracker =
@@ -264,6 +270,7 @@ pub fn WatchPage() -> impl IntoView {
     });
 
     on_cleanup(move || {
+        arbiter_guard.set_value(None);
         let _ = activity_sync_seq.try_update(|s| *s = s.wrapping_add(1));
         controller.close();
     });

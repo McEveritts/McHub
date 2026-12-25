@@ -55,3 +55,19 @@ test('signing out ends the session', async ({ page, playwright, baseURL }) => {
   await page.goto('/library');
   await expect(heading(page, 'Sign in to McHub')).toBeVisible();
 });
+
+test('signing out and in again on the same page works without a reload', async ({ page }) => {
+  await page.goto('/login');
+  await signIn(page, 'sam', accounts.sam.password);
+  await expect(homeGreeting(page, 'sam')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Account and display settings' }).click();
+  await page.getByRole('menuitem', { name: 'Sign out' }).click();
+  await page.getByRole('menuitem', { name: 'Tap again to sign out' }).click();
+  await expect(heading(page, 'Sign in to McHub')).toBeVisible();
+
+  // No reload in between: the app has to start over from what the last session left behind.
+  await signIn(page, 'sam', accounts.sam.password);
+  await expect(homeGreeting(page, 'sam')).toBeVisible();
+  await expect(page).toHaveURL('/');
+});

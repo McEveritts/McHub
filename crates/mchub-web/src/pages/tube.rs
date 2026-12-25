@@ -194,6 +194,22 @@ pub fn TubePage() -> impl IntoView {
     let demo = Memo::new(move |_| matches!(access.get(), TubeAccess::Ready { demo: true }));
 
     Effect::new(move |_| {
+        let music_allowed = app
+            .session
+            .with(|s| s.as_ref().is_some_and(|sess| sess.music.allowed));
+        if !music_allowed {
+            return;
+        }
+        let target = view.with(|v| match v {
+            TubeView::ShareResolve { raw_url } => music_share_target_href(raw_url, true),
+            _ => None,
+        });
+        if let Some(href) = target {
+            untrack(|| app.replace_path(&href));
+        }
+    });
+
+    Effect::new(move |_| {
         if ready.get() {
             untrack(|| tube.ensure_prefs_loaded());
             tube.warm_up_when_idle();
@@ -822,6 +838,24 @@ fn PartyJoinView(view: Memo<TubeView>) -> impl IntoView {
     }
 }
 
+/// Redirects shared `music.youtube.com` links into Music (`/music/search?q=<link>`) when Music is on.
+pub(crate) fn music_share_target_href(raw: &str, music_allowed: bool) -> Option<String> {
+    if !music_allowed {
+        return None;
+    }
+    let url = extract_youtube_url_from_text(raw)?;
+    let lower = url.to_ascii_lowercase();
+    let without_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))?;
+    let host = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if host == "music.youtube.com" {
+        Some(format!("/music/search?q={}", encode_uri_component(&url)))
+    } else {
+        None
+    }
+}
+
 /// `/youtube?share_url=` (Android share target and pasted links): resolve to a McHub view.
 #[component]
 fn ShareResolveView(view: Memo<TubeView>) -> impl IntoView {
@@ -839,6 +873,13 @@ fn ShareResolveView(view: Memo<TubeView>) -> impl IntoView {
             return;
         }
         untrack(|| error.set(None));
+        let music_allowed = app
+            .session
+            .with(|s| s.as_ref().is_some_and(|sess| sess.music.allowed));
+        if let Some(music_href) = music_share_target_href(&raw_url, music_allowed) {
+            untrack(|| app.replace_path(&music_href));
+            return;
+        }
         let local = extract_youtube_url_from_text(&raw_url)
             .and_then(|u| youtube_url_to_view(&u))
             .filter(|v| !matches!(v, TubeView::ShareResolve { .. }));
@@ -998,5 +1039,27 @@ mod tests {
             }) == Some(NavSection::Playlists)
         );
         assert!(nav_section(&parse_tube_view("/youtube/watch?v=dQw4w9WgXcQ")).is_none());
+    }
+
+    #[test]
+    fn music_share_target_routes_ytm_links_only_when_music_allowed() {
+        let ytm = "https://music.youtube.com/watch?v=mcdSynth001";
+        assert_eq!(
+            music_share_target_href(ytm, true).as_deref(),
+            Some("/music/search?q=https%3A%2F%2Fmusic.youtube.com%2Fwatch%3Fv%3DmcdSynth001")
+        );
+        assert_eq!(
+            music_share_target_href(
+                "Check out https://music.youtube.com/playlist?list=OLAK5uy_abc",
+                true
+            )
+            .as_deref(),
+            Some("/music/search?q=https%3A%2F%2Fmusic.youtube.com%2Fplaylist%3Flist%3DOLAK5uy_abc")
+        );
+        assert_eq!(music_share_target_href(ytm, false), None);
+        assert_eq!(
+            music_share_target_href("https://www.youtube.com/watch?v=dQw4w9WgXcQ", true),
+            None
+        );
     }
 }

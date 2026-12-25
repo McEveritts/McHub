@@ -1045,6 +1045,8 @@ pub struct AppState {
     pub syncplay: Arc<crate::syncplay::SyncPlayState>,
     /// Native YouTube subsystem (`/api/hub/tube/*`).
     pub tube: Arc<crate::tube::service::TubeService>,
+    /// Native Music subsystem (`/api/hub/music/*`).
+    pub music: Arc<crate::music::MusicService>,
 }
 
 impl AppState {
@@ -1127,6 +1129,9 @@ impl AppState {
         }
         if config.demo_mode && config.jellyfin_url.is_none() {
             db.seed_demo_data()?;
+            if config.music.enabled {
+                crate::music::demo::seed_demo_music_db(&db)?;
+            }
         }
 
         let http = reqwest::Client::builder()
@@ -1194,6 +1199,13 @@ impl AppState {
             )
             .context("Failed to initialize the Tube subsystem")?,
         );
+        if config.demo_mode && config.jellyfin_url.is_none() && config.music.enabled {
+            crate::music::demo::seed_demo_music_cache(&tube.cache)?;
+        }
+        let music = Arc::new(crate::music::MusicService::new(&config, db.clone()));
+        if music.is_enabled() {
+            db.ensure_music_channel()?;
+        }
 
         Ok(Arc::new(Self {
             config,
@@ -1284,7 +1296,17 @@ impl AppState {
             epg: Arc::new(crate::epg::EpgState::new()),
             syncplay: Arc::new(crate::syncplay::SyncPlayState::new()),
             tube,
+            music,
         }))
+    }
+
+    /// Ends both YouTube watch parties and Music Listen Together parties for `user_id`
+    /// and notifies remaining participants (including any host handoff).
+    pub fn leave_all_media_parties_and_broadcast(&self, user_id: &str) {
+        self.tube
+            .leave_all_parties_and_broadcast(&self.chat, user_id);
+        self.music
+            .leave_all_parties_and_broadcast(&self.chat, user_id);
     }
 }
 

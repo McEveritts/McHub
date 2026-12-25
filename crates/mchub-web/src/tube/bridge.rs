@@ -1,4 +1,4 @@
-//! Typed bindings for `/js/tube-bridge.js`: Shaka Player 5.3.8, Picture-in-Picture, fullscreen,
+//! Typed bindings for `/js/youtube-bridge.js`: Shaka Player 5.3.8, Picture-in-Picture, fullscreen,
 //! Media Session and unload beacons for the native YouTube dock.
 //!
 //! The raw `wasm-bindgen` imports only exist on `wasm32`. On the host every wrapper compiles to a
@@ -15,7 +15,7 @@ use web_sys::{HtmlElement, HtmlVideoElement};
 
 use crate::tube::prefetch::LinkHints;
 
-/// Must match `API_VERSION` exported by `js/tube-bridge.js`.
+/// Must match `API_VERSION` exported by `js/youtube-bridge.js`.
 pub const TUBE_BRIDGE_API_VERSION: u32 = 3;
 
 /// Shaka `shaka.util.Error.Severity.CRITICAL`.
@@ -369,7 +369,7 @@ mod ffi {
     use wasm_bindgen::prelude::*;
     use web_sys::HtmlVideoElement;
 
-    #[wasm_bindgen(module = "/js/tube-bridge.js")]
+    #[wasm_bindgen(module = "/js/youtube-bridge.js")]
     extern "C" {
         #[wasm_bindgen(js_name = apiVersion)]
         pub fn api_version() -> u32;
@@ -815,16 +815,28 @@ struct MediaSessionClosures {
 }
 
 /// Keeps the Media Session handlers alive. Replace by installing a new one; call
-/// [`TubeMediaSession::clear`] when playback ends (dropping alone leaves inert handlers).
+/// [`TubeMediaSession::clear`] when playback ends (guarded by the shared [`MediaSessionLease`]
+/// so a stale YouTube session never clears Music's or Jellyfin's lock-screen controls).
 pub struct TubeMediaSession {
+    lease: crate::playback_arbiter::MediaSessionLease,
     #[cfg(target_arch = "wasm32")]
     _closures: MediaSessionClosures,
-    #[cfg(not(target_arch = "wasm32"))]
-    _host: (),
 }
 
 impl TubeMediaSession {
     pub fn install(
+        title: &str,
+        artist: &str,
+        artwork_url: &str,
+        handlers: TubeMediaSessionHandlers,
+    ) -> Self {
+        let lease = crate::playback_arbiter::playback_arbiter()
+            .claim(crate::playback_arbiter::PlayerSource::Tube);
+        Self::install_with_lease(lease, title, artist, artwork_url, handlers)
+    }
+
+    pub fn install_with_lease(
+        lease: crate::playback_arbiter::MediaSessionLease,
         title: &str,
         artist: &str,
         artwork_url: &str,
@@ -858,32 +870,35 @@ impl TubeMediaSession {
                     .map(|c| JsValue::from(glue::function_of(c).clone()))
                     .unwrap_or(JsValue::UNDEFINED)
             }
-            ffi::set_tube_media_session(
-                title,
-                artist,
-                artwork_url,
-                glue::function_of(&closures._on_play),
-                glue::function_of(&closures._on_pause),
-                &optional(&closures._on_seek_backward),
-                &optional(&closures._on_seek_forward),
-                &optional(&closures._on_prev),
-                &optional(&closures._on_next),
-                &optional(&closures._on_seek_to),
-            );
+            lease.if_current(|| {
+                ffi::set_tube_media_session(
+                    title,
+                    artist,
+                    artwork_url,
+                    glue::function_of(&closures._on_play),
+                    glue::function_of(&closures._on_pause),
+                    &optional(&closures._on_seek_backward),
+                    &optional(&closures._on_seek_forward),
+                    &optional(&closures._on_prev),
+                    &optional(&closures._on_next),
+                    &optional(&closures._on_seek_to),
+                );
+            });
             Self {
+                lease,
                 _closures: closures,
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let _ = (title, artist, artwork_url, handlers);
-            Self { _host: () }
+            Self { lease }
         }
     }
 
-    /// Removes every handler and the metadata, then drops the closures.
+    /// Removes every handler and the metadata only if this lease still owns Media Session.
     pub fn clear(self) {
-        clear_tube_media_session();
+        self.lease.release_and_clear(clear_tube_media_session);
     }
 }
 
@@ -1228,7 +1243,7 @@ mod tests {
         ] {
             assert!(json.get(key).is_some(), "{key}");
             assert!(
-                include_str!("../../js/tube-bridge.js").contains(&format!("options.{key}")),
+                include_str!("../../js/youtube-bridge.js").contains(&format!("options.{key}")),
                 "{key} is not read by the bridge"
             );
         }
@@ -1280,7 +1295,7 @@ mod tests {
             !error(r#"{"code":1001,"category":1,"severity":2,"status":503,"captions":true}"#)
                 .is_critical()
         );
-        let bridge = include_str!("../../js/tube-bridge.js");
+        let bridge = include_str!("../../js/youtube-bridge.js");
         assert!(
             bridge.contains("ignoreTextStreamFailures: true"),
             "Shaka stops the whole stream otherwise"

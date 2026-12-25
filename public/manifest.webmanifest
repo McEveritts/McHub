@@ -45,6 +45,13 @@
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     },
     {
+      "name": "Music",
+      "short_name": "Music",
+      "description": "Listen to music, browse new releases, and manage your library",
+      "url": "/music",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
+    },
+    {
       "name": "YouTube",
       "short_name": "YouTube",
       "description": "Ad-free subscriptions, playlists, and SponsorBlock YouTube player",

@@ -30,7 +30,7 @@ use mchub_youtube::session::{bootstrap_visitor_data, is_plausible_visitor_data};
 use mchub_youtube::{
     classify_media_status, run_jsc_worker_stdio, validate_googlevideo_url, validate_yt_image_url,
     DirectRangeStreamSource, EgressFamily, ExtractedWatch, FilteringResolver, JscMode, Lane,
-    MediaStatus, StreamSource, YouTubeEngine, YouTubeEngineConfig, JSC_WORKER_ARG,
+    MediaStatus, MusicClient, StreamSource, YouTubeEngine, YouTubeEngineConfig, JSC_WORKER_ARG,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -50,14 +50,15 @@ USAGE:
     tube-probe jsc-worker            (internal: out-of-process solver)
 
 OPTIONS:
-    --gate <list>            all | g1..g9 | canary | clients | stability, comma separated
+    --gate <list>            all | g1..g9 | canary | clients | stability | music | ranges,
+                             comma separated
                              [default: all = g1..g9]
-    --video <id>             video for player/media gates [default: jNQXAC9IVRw]
+    --video <id>             video for player/media/music gates [default: jNQXAC9IVRw]
     --video2 <id>            second video for the stability gate [default: dQw4w9WgXcQ]
     --channel <UC id>        channel for browse/RSS gates [default: UC_x5XG1OV2P6uZZ5FSM9Ttw]
     --handle <@handle>       handle for network URL resolution [default: @YouTube]
     --playlist <id>          playlist for G7 (default: first playlist of --channel)
-    --query <text>           search query for G7 [default: rust programming language]
+    --query <text>           search query for G7/music [default: rust programming language]
     --family <ipv4|ipv6|any> egress family [default: ipv4]
     --jsc <mode>             subprocess | inprocess | off [default: subprocess]
     --clients <a,b,..>       player chain [default: built-in chain]
@@ -84,6 +85,8 @@ enum Gate {
     Canary,
     Clients,
     Stability,
+    Music,
+    Ranges,
 }
 
 impl Gate {
@@ -113,6 +116,8 @@ impl Gate {
             "canary" => Gate::Canary,
             "clients" => Gate::Clients,
             "stability" => Gate::Stability,
+            "music" => Gate::Music,
+            "ranges" => Gate::Ranges,
             _ => return None,
         })
     }
@@ -131,6 +136,8 @@ impl Gate {
             Gate::Canary => "canary",
             Gate::Clients => "clients",
             Gate::Stability => "stability",
+            Gate::Music => "music",
+            Gate::Ranges => "ranges",
         }
     }
 
@@ -148,6 +155,8 @@ impl Gate {
             Gate::Canary => "engine canary (extract + 1 KiB media read)",
             Gate::Clients => "client identity matrix (raw /player status per chain client)",
             Gate::Stability => "re-extraction after playback (remint path) per chain client",
+            Gate::Music => "YouTube Music transport + audio-only extraction + HTTP 206 range read",
+            Gate::Ranges => "whole-file playability (start, middle and end of audio and video)",
         }
     }
 }
@@ -392,6 +401,8 @@ async fn run(args: Args) -> i32 {
         background_rps: 1.0,
         max_height: args.max_height,
         canary_video_id: args.video.clone(),
+        music_canary_query: args.query.clone(),
+        music_canary_video_id: args.video.clone(),
         ..YouTubeEngineConfig::default()
     };
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
@@ -432,6 +443,8 @@ async fn run(args: Args) -> i32 {
             Gate::Canary => gate_canary(&ctx).await,
             Gate::Clients => gate_clients(&ctx).await,
             Gate::Stability => gate_stability(&ctx).await,
+            Gate::Music => gate_music(&ctx).await,
+            Gate::Ranges => gate_ranges(&ctx).await,
         };
         let ms = ms_since(t0);
         let entry = match outcome {
@@ -1619,6 +1632,64 @@ async fn engine_reextract(ctx: &Ctx) -> Value {
     json!({ "ok": ok, "steps": steps })
 }
 
+async fn probe_media_range_206(
+    ctx: &Ctx,
+    format: &MediaFormat,
+    profile: &ClientProfile,
+    start: u64,
+    len: u64,
+) -> Result<(u16, Option<String>, Vec<u8>), String> {
+    let source = DirectRangeStreamSource {
+        use_range_header: true,
+    };
+    let range = RangeRequest {
+        start,
+        end_inclusive: Some(start + len.saturating_sub(1)),
+    };
+    let mut resp = source
+        .fetch_range(ctx.engine.media_http(), format, profile, range)
+        .await
+        .map_err(err_str)?;
+    let status = resp.status().as_u16();
+    let content_range = resp
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut buf = Vec::new();
+    if classify_media_status(status) == MediaStatus::Ok {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| e.without_url().to_string())?
+        {
+            buf.extend_from_slice(&chunk);
+            if buf.len() as u64 >= len {
+                break;
+            }
+        }
+    }
+    Ok((status, content_range, buf))
+}
+
+fn find_music_lyrics_browse_id(next_json: &Value) -> Option<String> {
+    let tabs = next_json
+        .pointer("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs")
+        .and_then(Value::as_array)?;
+    for tab in tabs {
+        let Some(browse_id) = tab
+            .pointer("/tabRenderer/endpoint/browseEndpoint/browseId")
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if browse_id.starts_with("MPLY") {
+            return Some(browse_id.to_string());
+        }
+    }
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Canary
 // ---------------------------------------------------------------------------
@@ -1630,6 +1701,305 @@ async fn gate_canary(ctx: &Ctx) -> GateResult {
         Ok(value)
     } else {
         Err(format!("canary failed: {value}").into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole-file playability
+// ---------------------------------------------------------------------------
+
+/// Reads the start, the middle and the end of the selected audio and video
+/// streams. Some client identities get URLs that only serve the first part of
+/// a file, which the 1 KiB reads of the other gates cannot notice. Combine with
+/// `--clients <key>` to check one client.
+async fn gate_ranges(ctx: &Ctx) -> GateResult {
+    const MIB: u64 = 1024 * 1024;
+    const PART: u64 = 64 * 1024;
+    let mut rows = Vec::new();
+    let mut ok = true;
+    let mut streams = Vec::new();
+    match ctx
+        .engine
+        .extract_audio(&ctx.args.video, true, Lane::Foreground)
+        .await
+    {
+        Ok(audio) => streams.push(("audio", audio.format, audio.client_profile)),
+        Err(e) => {
+            ok = false;
+            rows.push(json!({ "stream": "audio", "ok": false, "error": e.to_string() }));
+        }
+    }
+    match ctx.engine.extract_watch(&ctx.args.video, true).await {
+        Ok(watch) => {
+            let profile = watch.client_profile;
+            if let Some(format) = watch.selection.video.into_iter().next() {
+                streams.push(("video", format, profile));
+            }
+        }
+        Err(e) => {
+            ok = false;
+            rows.push(json!({ "stream": "video", "ok": false, "error": e.to_string() }));
+        }
+    }
+    for (stream, format, profile) in streams {
+        let len = format.effective_content_length().unwrap_or(0);
+        let mut reads = vec![("first_kib", 0, 1024), ("first_mib", 0, MIB)];
+        if len > MIB + PART {
+            reads.push(("after_first_mib", MIB, PART));
+            reads.push(("across_first_mib", 0, (2 * MIB).min(len)));
+            reads.push(("middle", (len / 2).max(MIB), PART));
+            reads.push(("end", len - PART, PART));
+        }
+        let mut stream_ok = true;
+        let mut statuses = serde_json::Map::new();
+        for (name, start, size) in reads {
+            let result = probe_media(ctx, &format, &profile, start, size).await;
+            stream_ok &= matches!(&result, Ok((code, bytes))
+                if classify_media_status(*code) == MediaStatus::Ok && !bytes.is_empty());
+            statuses.insert(
+                name.to_string(),
+                match result {
+                    Ok((code, _)) => json!(code),
+                    Err(e) => json!(e),
+                },
+            );
+        }
+        ok &= stream_ok;
+        rows.push(json!({
+            "stream": stream, "ok": stream_ok, "client": profile.key, "itag": format.itag,
+            "bytes": len, "reads": statuses,
+        }));
+    }
+    let detail = json!({ "video": ctx.args.video, "streams": rows });
+    if ok {
+        Ok(detail)
+    } else {
+        Err(format!("not every part of the media is readable: {detail}").into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Music (B transport + C audio-only extraction + HTTP 206 range read)
+// ---------------------------------------------------------------------------
+
+async fn gate_music(ctx: &Ctx) -> GateResult {
+    let mut checks = serde_json::Map::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut record = |name: &str, required: bool, result: Result<Value, String>| match result {
+        Ok(v) => {
+            checks.insert(
+                name.to_string(),
+                json!({ "ok": true, "required": required, "detail": v }),
+            );
+        }
+        Err(e) => {
+            if required {
+                failures.push(format!("{name}: {e}"));
+            }
+            checks.insert(
+                name.to_string(),
+                json!({ "ok": false, "required": required, "error": e }),
+            );
+        }
+    };
+
+    // B1: WEB_REMIX browse (FEmusic_home)
+    let home = ctx
+        .engine
+        .music_browse(
+            Some("FEmusic_home"),
+            None,
+            None,
+            MusicClient::WebRemix,
+            Lane::Foreground,
+        )
+        .await;
+    record(
+        "music_browse_home",
+        true,
+        home.map_err(err_str).and_then(|v| {
+            ctx.save_json("music_browse_home.json", &v);
+            if v.get("contents").is_none() {
+                return Err("response missing contents".into());
+            }
+            Ok(json!({
+                "client": "web_remix",
+                "has_contents": true,
+                "top_keys": v.as_object().map(|o| o.len()).unwrap_or(0),
+            }))
+        }),
+    );
+
+    // B2: WEB_REMIX search
+    let search = ctx
+        .engine
+        .music_search(Some(&ctx.args.query), None, None, Lane::Foreground)
+        .await;
+    record(
+        "music_search",
+        true,
+        search.map_err(err_str).and_then(|v| {
+            ctx.save_json("music_search.json", &v);
+            if v.get("contents").is_none() {
+                return Err("response missing contents".into());
+            }
+            Ok(json!({
+                "query": ctx.args.query,
+                "has_contents": true,
+                "top_keys": v.as_object().map(|o| o.len()).unwrap_or(0),
+            }))
+        }),
+    );
+
+    // B3: WEB_REMIX search suggestions
+    let suggestions = ctx
+        .engine
+        .music_suggestions(&ctx.args.query, Lane::Foreground)
+        .await;
+    record(
+        "music_suggestions",
+        true,
+        suggestions.map_err(err_str).and_then(|v| {
+            ctx.save_json("music_suggestions.json", &v);
+            let sections = v
+                .get("contents")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            if sections == 0 {
+                return Err("response missing suggestion sections".into());
+            }
+            Ok(json!({ "sections": sections }))
+        }),
+    );
+
+    // B4: WEB_REMIX next (radio / watch-next tabs)
+    let mut lyrics_browse_id = None;
+    let next = ctx
+        .engine
+        .music_next(
+            Some(&ctx.args.video),
+            None,
+            None,
+            None,
+            MusicClient::WebRemix,
+            Lane::Foreground,
+        )
+        .await;
+    record(
+        "music_next",
+        true,
+        next.map_err(err_str).and_then(|v| {
+            ctx.save_json("music_next.json", &v);
+            if v.get("contents").is_none() {
+                return Err("response missing contents".into());
+            }
+            lyrics_browse_id = find_music_lyrics_browse_id(&v);
+            Ok(json!({
+                "video_id": ctx.args.video,
+                "has_contents": true,
+                "lyrics_browse_id": lyrics_browse_id,
+            }))
+        }),
+    );
+
+    // B5 (informational): ANDROID_MUSIC browse if the track exposed a lyrics tab
+    if let Some(browse_id) = lyrics_browse_id {
+        let lyrics = ctx
+            .engine
+            .music_browse(
+                Some(&browse_id),
+                None,
+                None,
+                MusicClient::AndroidMusic,
+                Lane::Foreground,
+            )
+            .await;
+        record(
+            "music_lyrics_android",
+            false,
+            lyrics.map_err(err_str).and_then(|v| {
+                ctx.save_json("music_lyrics_android.json", &v);
+                if v.get("contents").is_none() {
+                    return Err("lyrics response missing contents".into());
+                }
+                Ok(json!({
+                    "client": "android_music",
+                    "browse_id": browse_id,
+                    "has_contents": true,
+                }))
+            }),
+        );
+    }
+
+    // C: Audio-only extraction + HTTP 206 Range read
+    let audio = ctx
+        .engine
+        .extract_audio(&ctx.args.video, true, Lane::Foreground)
+        .await;
+    match audio {
+        Ok(audio) => {
+            let content_length = audio.format.effective_content_length();
+            record(
+                "extract_audio",
+                true,
+                Ok(json!({
+                    "video_id": audio.video_id,
+                    "client_used": audio.client_used(),
+                    "itag": audio.format.itag,
+                    "mime": audio.format.mime_type,
+                    "codecs": audio.format.codecs,
+                    "bitrate": audio.format.bitrate,
+                    "is_drc": audio.format.is_drc,
+                    "content_length": content_length,
+                    "duration_secs": audio.duration_secs,
+                    "loudness_db": audio.loudness_db,
+                    "title_len": audio.title.len(),
+                    "expires_at": audio.expires_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+                })),
+            );
+
+            let want_len = content_length.unwrap_or(65_536).clamp(1, 65_536);
+            let range_res =
+                probe_media_range_206(ctx, &audio.format, &audio.client_profile, 0, want_len).await;
+            record(
+                "media_range_206",
+                true,
+                range_res.and_then(|(status, content_range, bytes)| {
+                    let magic = container_magic(&audio.format, &bytes);
+                    let detail = json!({
+                        "status": status,
+                        "content_range": content_range,
+                        "bytes": bytes.len(),
+                        "magic": magic,
+                    });
+                    if status != 206 {
+                        return Err(format!("expected HTTP 206, got HTTP {status}: {detail}"));
+                    }
+                    if bytes.is_empty() || magic.is_none() {
+                        return Err(format!(
+                            "206 response missing valid container magic: {detail}"
+                        ));
+                    }
+                    Ok(detail)
+                }),
+            );
+        }
+        Err(err) => {
+            record("extract_audio", true, Err(err.to_string()));
+            record(
+                "media_range_206",
+                true,
+                Err("skipped because extract_audio failed".into()),
+            );
+        }
+    }
+
+    let detail = Value::Object(checks);
+    if failures.is_empty() {
+        Ok(detail)
+    } else {
+        Err(format!("{}; detail: {detail}", failures.join("; ")).into())
     }
 }
 
@@ -1653,7 +2023,7 @@ mod tests {
     fn parses_gate_lists_and_rejects_unknown_flags() {
         let ok = parse_args(vec![
             "--gate".into(),
-            "g1,G4,canary,clients".into(),
+            "g1,G4,canary,clients,music".into(),
             "--jsc".into(),
             "in-process".into(),
         ]);
@@ -1662,7 +2032,7 @@ mod tests {
         };
         assert_eq!(
             args.gates,
-            vec![Gate::G1, Gate::G4, Gate::Canary, Gate::Clients]
+            vec![Gate::G1, Gate::G4, Gate::Canary, Gate::Clients, Gate::Music,]
         );
         assert_eq!(args.jsc, JscMode::InProcess);
         assert!(parse_args(vec!["--bogus".into()]).is_err());
@@ -1688,5 +2058,35 @@ mod tests {
             (1, 1, 2, 2)
         );
         assert!(inspect_mpd("<MPD><Period></MPD>").is_err());
+    }
+
+    #[test]
+    fn extracts_lyrics_browse_id_from_music_next() {
+        let next = json!({
+            "contents": {
+                "singleColumnMusicWatchNextResultsRenderer": {
+                    "tabbedRenderer": {
+                        "watchNextTabbedResultsRenderer": {
+                            "tabs": [
+                                { "tabRenderer": { "title": "Up next" } },
+                                {
+                                    "tabRenderer": {
+                                        "title": "Lyrics",
+                                        "endpoint": {
+                                            "browseEndpoint": { "browseId": "MPLYt_abc123" }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            find_music_lyrics_browse_id(&next).as_deref(),
+            Some("MPLYt_abc123")
+        );
+        assert_eq!(find_music_lyrics_browse_id(&json!({})), None);
     }
 }

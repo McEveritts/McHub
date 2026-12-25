@@ -20,8 +20,32 @@ pub const DEFAULT_PLAYER_CHAIN: [&str; 4] =
 
 /// Profile key of the metadata client used for `next` / `browse` / `search` / comments.
 pub const METADATA_CLIENT_KEY: &str = "web";
+/// Profile key of the YouTube Music web client (`WEB_REMIX`, metadata only).
+pub const WEB_REMIX_CLIENT_KEY: &str = "web_remix";
+/// Profile key of the YouTube Music Android client (`ANDROID_MUSIC`, metadata only).
+pub const ANDROID_MUSIC_CLIENT_KEY: &str = "android_music";
 /// Profile key of the PO-token gated mobile-web fallback.
 pub const MWEB_CLIENT_KEY: &str = "mweb";
+
+/// Metadata client identity used for YouTube Music InnerTube calls.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicClient {
+    /// Desktop web YouTube Music (`WEB_REMIX` on `music.youtube.com`).
+    #[default]
+    WebRemix,
+    /// Android YouTube Music (`ANDROID_MUSIC`, e.g. line-synced lyrics).
+    AndroidMusic,
+}
+
+impl MusicClient {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::WebRemix => WEB_REMIX_CLIENT_KEY,
+            Self::AndroidMusic => ANDROID_MUSIC_CLIENT_KEY,
+        }
+    }
+}
 
 const MAX_OVERRIDE_BYTES: u64 = 256 * 1024;
 
@@ -91,6 +115,10 @@ pub struct ClientProfile {
     /// other clients when re-extracting / re-minting such videos.
     #[serde(default)]
     pub reextract_unstable: bool,
+    /// Route InnerTube requests for this profile to `music.youtube.com` instead
+    /// of `www.youtube.com`.
+    #[serde(default)]
+    pub use_music_host: bool,
     /// Extra keys merged verbatim into `context.client`.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub extra_client_context: Map<String, Value>,
@@ -353,6 +381,18 @@ impl ClientRegistry {
             })
     }
 
+    /// The requested YouTube Music metadata profile (`WEB_REMIX` or `ANDROID_MUSIC`).
+    pub fn music_profile(&self, client: MusicClient) -> Result<&ClientProfile, YouTubeError> {
+        let key = client.key();
+        self.get(key)
+            .filter(|p| p.role == ClientRole::Metadata)
+            .ok_or_else(|| {
+                YouTubeError::InvalidInput(format!(
+                    "client registry has no metadata profile for {key:?}"
+                ))
+            })
+    }
+
     /// Relative player JS path for a variant name.
     pub fn player_variant_path(&self, variant: &str) -> Option<&str> {
         self.player_variants.get(variant).map(String::as_str)
@@ -425,6 +465,21 @@ mod tests {
         let web = reg.metadata_profile().unwrap();
         assert_eq!(web.client_name, "WEB");
         assert_eq!(web.role, ClientRole::Metadata);
+        assert!(!web.use_music_host);
+
+        let remix = reg.music_profile(MusicClient::WebRemix).unwrap();
+        assert_eq!(remix.client_name, "WEB_REMIX");
+        assert_eq!(remix.innertube_client_id, 67);
+        assert_eq!(remix.role, ClientRole::Metadata);
+        assert!(remix.use_music_host);
+        assert_eq!(remix.origin, "https://music.youtube.com");
+
+        let android_music = reg.music_profile(MusicClient::AndroidMusic).unwrap();
+        assert_eq!(android_music.client_name, "ANDROID_MUSIC");
+        assert_eq!(android_music.innertube_client_id, 21);
+        assert_eq!(android_music.client_version, "7.21.50");
+        assert_eq!(android_music.role, ClientRole::Metadata);
+        assert!(android_music.use_music_host);
     }
 
     #[test]
@@ -449,6 +504,8 @@ mod tests {
 
         let requested = vec![
             "web".to_string(),
+            "web_remix".to_string(),
+            "android_music".to_string(),
             "mweb".to_string(),
             "bogus".to_string(),
             "tv_samsung".to_string(),

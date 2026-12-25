@@ -441,7 +441,9 @@ pub(crate) fn install_media_session(tube: TubeUiContext, bundle: &TubeWatchRespo
         on_seek_to: (!on_air)
             .then(|| -> Box<dyn FnMut(f64)> { Box::new(move |secs| tube.seek_to_elapsed(secs)) }),
     };
-    tube.install_media_session(TubeMediaSession::install(
+    let lease = tube.claim_playback();
+    tube.install_media_session(TubeMediaSession::install_with_lease(
+        lease,
         &title,
         &bundle.video.channel_name,
         &artwork,
@@ -459,7 +461,16 @@ pub(super) fn renew_media_session(tube: TubeUiContext) {
         .load_state
         .with_untracked(|s| *s == TubeLoadState::Ready);
     if let Some(bundle) = tube.watch.get_untracked().filter(|_| ready) {
-        install_media_session(tube, &bundle);
+        refresh_media_session(tube, &bundle);
+    }
+}
+
+/// Shows `bundle` in the system player while it still belongs to YouTube. Installing claims
+/// playback, so late details would otherwise pause Music or Jellyfin; YouTube's own next play
+/// installs whatever is known by then.
+pub(super) fn refresh_media_session(tube: TubeUiContext, bundle: &TubeWatchResponse) {
+    if tube.owns_media_session() {
+        install_media_session(tube, bundle);
     }
 }
 
@@ -942,6 +953,12 @@ pub fn TubePlayerHost() -> impl IntoView {
     let idle = RwSignal::new(false);
     let idle_timer = StoredValue::new_local(None::<gloo_timers::callback::Timeout>);
     let element_listeners = StoredValue::new_local(Vec::<EventListener>::new());
+    let arbiter_guard = StoredValue::new_local(Some(
+        crate::playback_arbiter::playback_arbiter()
+            .register(crate::playback_arbiter::PlayerSource::Tube, move || {
+                tube.media_pause()
+            }),
+    ));
 
     // Load Tube preferences once the session permits YouTube access (avoids 403/503 noise
     // for users without access, and loads automatically if access is granted live).
@@ -1084,6 +1101,7 @@ pub fn TubePlayerHost() -> impl IntoView {
         outside_handle.remove();
         doc_listeners.set_value(Vec::new());
         element_listeners.set_value(Vec::new());
+        arbiter_guard.set_value(None);
         let _ = idle_timer.try_update_value(|t| *t = None);
         tube.flush_progress(crate::tube::state::TubeFlushReason::Hidden);
         tube.unbind_elements();
@@ -1096,7 +1114,7 @@ pub fn TubePlayerHost() -> impl IntoView {
                 spawn_local(player.destroy());
             }
         }
-        bridge::clear_tube_media_session();
+        tube.clear_media_session_if_owned();
     });
 
     let wake_controls = move || {

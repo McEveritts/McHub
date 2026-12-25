@@ -13,6 +13,7 @@ fn media_kind_icon(kind: MediaKind) -> IconName {
         MediaKind::Series | MediaKind::Episode => IconName::Tv,
         MediaKind::LiveTv => IconName::Radio,
         MediaKind::YouTube => IconName::Play,
+        MediaKind::Music => IconName::Music,
         MediaKind::General | MediaKind::Unknown => IconName::Tag,
     }
 }
@@ -364,6 +365,8 @@ pub(crate) enum MediaTagAction {
     /// Native Requests title page (`/requests/{movie|tv}/{tmdb_id}`) for TMDB-tagged media
     /// that is not in the library yet (no `item_id`).
     Requests { path: String },
+    /// Music item shared in chat (`/music/track/...`, `/music/album/...`, `/music/artist/...`, `/music/playlist/...`).
+    Music { path: String },
     /// Fallback library search (`/?q=...`) when `item_id` is absent/unsafe or kind is non-playable.
     LibrarySearch { query: String },
 }
@@ -378,6 +381,15 @@ pub(crate) fn resolve_media_tag_action(
     }
     if has_on_click {
         return MediaTagAction::CustomCallback;
+    }
+    if media.kind == MediaKind::Music {
+        if let Some(path) = media
+            .item_id
+            .as_deref()
+            .and_then(mchub_models::music_media_item_href)
+        {
+            return MediaTagAction::Music { path };
+        }
     }
     if media.kind == MediaKind::Series {
         if let Some(id) = media
@@ -438,6 +450,13 @@ pub(crate) fn media_tag_aria_label(title_text: &str, action: &MediaTagAction) ->
                 format!("View {clean} in Requests")
             }
         }
+        MediaTagAction::Music { .. } => {
+            if clean.is_empty() {
+                "Open in Music".to_string()
+            } else {
+                format!("Open {clean} in Music")
+            }
+        }
         MediaTagAction::LibrarySearch { .. } => {
             if clean.is_empty() {
                 "Find in library".to_string()
@@ -471,6 +490,13 @@ pub(crate) fn media_tag_tooltip(title_text: &str, action: &MediaTagAction) -> St
                 "View in Requests".to_string()
             } else {
                 format!("View {clean} in Requests")
+            }
+        }
+        MediaTagAction::Music { .. } => {
+            if clean.is_empty() {
+                "Open in Music".to_string()
+            } else {
+                format!("Open {clean} in Music")
             }
         }
         MediaTagAction::LibrarySearch { query } => {
@@ -586,6 +612,9 @@ pub fn MediaTagChip(
                 </a>
             }
             .into_any()
+        }
+        MediaTagAction::Music { path } => {
+            view! { <crate::music::social::MusicChatCard media=media path=path /> }.into_any()
         }
         MediaTagAction::Requests { path } => {
             let ctx = crate::app();

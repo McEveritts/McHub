@@ -138,8 +138,24 @@ impl YouTubeEngine {
         force_refresh: bool,
         lane: Lane,
     ) -> Result<Arc<ExtractedWatch>, YouTubeError> {
+        self.extract_watch_as(video_id, force_refresh, lane, false)
+            .await
+    }
+
+    /// [`Self::extract_watch_with`]; `retry_refused` asks even for a video that was refused by
+    /// several clients a moment ago (the admin self-test).
+    pub(super) async fn extract_watch_as(
+        &self,
+        video_id: &str,
+        force_refresh: bool,
+        lane: Lane,
+        retry_refused: bool,
+    ) -> Result<Arc<ExtractedWatch>, YouTubeError> {
         validate_video_id(video_id)?;
         let inner = &self.inner;
+        if force_refresh && !retry_refused {
+            inner.check_video_pressure(video_id)?;
+        }
         inner.settle_guess(video_id, lane);
         let look = || match force_refresh {
             true => None,
@@ -208,6 +224,34 @@ impl YouTubeEngine {
         inner.start_play(video_id, lane, false).await
     }
 
+    /// The sound of a video as a single stream: `/player` only, without the rest of the page.
+    /// Reuses what is known from an earlier song or watch page unless `force_refresh`.
+    pub async fn extract_audio(
+        &self,
+        video_id: &str,
+        force_refresh: bool,
+        lane: Lane,
+    ) -> Result<ExtractedAudio, YouTubeError> {
+        validate_video_id(video_id)?;
+        let inner = &self.inner;
+        inner.settle_guess(video_id, lane);
+        let known = || match force_refresh {
+            true => None,
+            false => self.lookup_cached_audio(video_id),
+        };
+        if let Some(audio) = known() {
+            return Ok(audio);
+        }
+        inner.check_video_pressure(video_id)?;
+        let _admission = inner.admit(video_id, lane).await?;
+        // Somebody else may have asked while this one was held back.
+        if let Some(audio) = known() {
+            return Ok(audio);
+        }
+        let audio = inner.start_audio(video_id, lane).await?;
+        Ok((*audio).clone())
+    }
+
     /// The cached watch, complete or not.
     pub fn cached_watch(&self, video_id: &str) -> Option<Arc<ExtractedWatch>> {
         self.inner.watches.get(&video_id.to_string())
@@ -233,10 +277,13 @@ impl YouTubeEngine {
 impl EngineInner {
     fn known(&self, video_id: &str) -> Option<WatchResult> {
         let key = video_id.to_string();
-        match self.watches.get(&key) {
-            Some(watch) => Some(Ok(watch)),
-            None => self.refusals.get(&key).map(Err),
+        if let Some(watch) = self.watches.get(&key) {
+            return Some(Ok(watch));
         }
+        let refusal = self.refusals.get(&key);
+        refusal
+            .or_else(|| self.check_video_pressure(video_id).err())
+            .map(Err)
     }
 
     /// Gives a guess back when somebody asks for the video.
@@ -252,7 +299,10 @@ impl EngineInner {
     async fn admit(&self, video_id: &str, lane: Lane) -> Result<Option<GatePermit>, YouTubeError> {
         match lane {
             Lane::Playback | Lane::Foreground => Ok(None),
-            Lane::Background => Ok(Some(self.gate.background().await)),
+            Lane::Background => {
+                self.check_background_pressure(lane)?;
+                Ok(Some(self.gate.background().await))
+            }
             Lane::Opportunistic | Lane::Likely => {
                 if !self.gate.admit_likely() {
                     return Err(YouTubeError::RateLimited(
@@ -291,7 +341,9 @@ impl EngineInner {
     }
 
     async fn play(&self, video_id: &str, awaited: &Awaited) -> WatchResult {
-        let (player, profile) = self.extract_chain(video_id, awaited).await?;
+        let (player, profile) = self
+            .extract_chain(video_id, awaited, ChainMode::FullWatch)
+            .await?;
         let mut player = (*player).clone();
         player.chapters = chapters_from_description(&player.description);
         let selection = select_formats(&player.formats, self.config.max_height);
@@ -321,6 +373,38 @@ impl EngineInner {
             Some(next) => self.complete(video_id, &watch, &next),
             None => watch,
         })
+    }
+
+    /// Starts or joins the audio-only extraction of a video.
+    fn start_audio(self: &Arc<Self>, video_id: &str, lane: Lane) -> Flight<AudioResult> {
+        let inner = Arc::clone(self);
+        let vid = video_id.to_string();
+        let awaited = self.audio_audience.of(video_id, is_awaited(lane));
+        self.audio_flight.start(vid.clone(), move || async move {
+            inner.build_audio(&vid, &awaited).await.map(Arc::new)
+        })
+    }
+
+    pub(super) async fn build_audio(
+        &self,
+        video_id: &str,
+        awaited: &Awaited,
+    ) -> Result<ExtractedAudio, YouTubeError> {
+        let (player, profile) = self
+            .extract_chain(video_id, awaited, ChainMode::AudioOnly)
+            .await?;
+        let audio =
+            audio_from_player(&player, &profile, false).ok_or(YouTubeError::NoPlayableFormats)?;
+        self.cache_audio(video_id, &audio);
+        Ok(audio)
+    }
+
+    fn cache_audio(&self, video_id: &str, audio: &ExtractedAudio) {
+        let ttl = audio_ttl(audio);
+        if !ttl.is_zero() {
+            self.audios
+                .insert(video_id.to_string(), Arc::new(audio.clone()), ttl);
+        }
     }
 
     fn cache_watch(&self, video_id: &str, watch: &Arc<ExtractedWatch>) {
@@ -386,8 +470,8 @@ impl EngineInner {
             .unwrap_or_else(|| Arc::new(watch.with_next(next)))
     }
 
-    /// Asks the player clients in fallback order until one has the video in full quality. The
-    /// next one is asked when the last one failed; the first good answer wins.
+    /// Asks the player clients in fallback order until one has what `mode` needs. The next one
+    /// is asked when the last one failed; the first good answer wins.
     ///
     /// While somebody waits for the picture, the next one is also asked when the last one is
     /// clearly late. Not once YouTube has refused a client, though: a second request at that
@@ -397,6 +481,7 @@ impl EngineInner {
         &self,
         video_id: &str,
         awaited: &Awaited,
+        mode: ChainMode,
     ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
         let (available, chain_len) = self.available_player_chain(video_id)?;
         let shortened = available.len() < chain_len;
@@ -410,6 +495,7 @@ impl EngineInner {
         // distinct non-POT clients hit IP-level bot-checks / 429s in one call,
         // while still letting any available PO-token client attempt recovery.
         let mut non_pot_pressure_hits = 0usize;
+        let mut tripped_clients: Vec<String> = Vec::new();
         // First progressive-only result, served only if no client yields DASH.
         let mut degraded: Option<(ExtractedPlayer, ClientProfile)> = None;
         // The attempt whose lateness or failure brings in the next one; none once all were asked.
@@ -431,7 +517,9 @@ impl EngineInner {
             if ask_next && (may_ask_two || running.is_empty()) {
                 ask_next = false;
                 last = upcoming
-                    .find(|(_, profile)| profile.needs_pot || non_pot_pressure_hits < 2)
+                    .find(|(_, profile)| {
+                        profile.needs_pot || non_pot_pressure_hits < MAX_NON_POT_PRESSURE_HITS
+                    })
                     .map(|(idx, profile)| {
                         Arc::new(Attempt {
                             idx,
@@ -482,7 +570,14 @@ impl EngineInner {
                     self.gate.record_success(&profile.key);
                     self.answer_times
                         .note(&profile.key, attempt.clock.elapsed());
-                    if !is_full_quality(&player) {
+                    self.pressure_failed_videos.remove(&video_id.to_string());
+                    if mode == ChainMode::AudioOnly {
+                        if select_audio_format(&player.formats).is_none() {
+                            tracing::debug!(client = %profile.key, video_id, "client returned no usable audio-only format");
+                            errors.push(YouTubeError::NoPlayableFormats);
+                            continue;
+                        }
+                    } else if !is_full_quality(&player) {
                         tracing::debug!(client = %profile.key, video_id, "client returned no DASH-capable formats");
                         if player.is_live {
                             // Nothing plays a broadcast without HLS or adaptive formats.
@@ -514,6 +609,7 @@ impl EngineInner {
                         if !profile.needs_pot {
                             non_pot_pressure_hits += 1;
                         }
+                        tripped_clients.push(profile.key.clone());
                     } else {
                         tracing::debug!(client = %profile.key, video_id, error = %err, "player client failed");
                     }
@@ -540,7 +636,19 @@ impl EngineInner {
             );
             return Ok((self.cache_player(video_id, &profile, player), profile));
         }
-        Err(aggregate_chain_errors(errors))
+        let err = aggregate_chain_errors(errors);
+        if non_pot_pressure_hits >= MAX_NON_POT_PRESSURE_HITS && err.is_bot_or_rate_limit() {
+            let ttl = tripped_clients
+                .iter()
+                .filter_map(|key| self.gate.open_remaining(key))
+                .min()
+                .unwrap_or_else(|| self.gate.breaker_base());
+            if !ttl.is_zero() {
+                self.pressure_failed_videos
+                    .insert(video_id.to_string(), err.to_string(), ttl);
+            }
+        }
+        Err(err)
     }
 
     /// Counts a client as failed when one that was asked after it answered first, so that one
@@ -623,6 +731,12 @@ impl EngineInner {
         if let Some(watch) = cached.filter(|w| w.client_profile.key == profile.key) {
             let watch = Arc::new(watch.with_streams(&fresh, self.config.max_height));
             self.cache_watch(video_id, &watch);
+        }
+        let cached = self.audios.get(&video_id.to_string());
+        if cached.is_some_and(|a| a.client_profile.key == profile.key) {
+            if let Some(audio) = audio_from_player(&fresh, profile, false) {
+                self.cache_audio(video_id, &audio);
+            }
         }
     }
 }
