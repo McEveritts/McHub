@@ -170,3 +170,11 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = "none"
+
+# `trunk build` without --release: a bundle to look at a change, never one to ship. Larger, but built sooner.
+[profile.wasm-quick]
+inherits = "wasm-release"
+opt-level = 1
+lto = "off"
+codegen-units = 64
+incremental = true

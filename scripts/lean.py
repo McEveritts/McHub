@@ -375,7 +375,7 @@ def affected(files: list[str]) -> set[str]:
             return set(EVERY_CRATE)
         elif name == "styles/mchub.css":
             crates |= {"mchub-design", STYLES}
-        elif parts[0] in ("styles", "public", "index.html"):
+        elif parts[0] in ("styles", "public", "index.html", "Trunk.toml"):
             crates.add("mchub-design")
     return crates
 
@@ -407,20 +407,25 @@ ENDING = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if o
 
 
 def web_env(command: list[str], environ) -> dict[str, str]:
-    """Faster checks and unit tests of the web app: `view!` then builds boxed instead of nested types.
+    """Faster checks, unit tests and quick bundles of the web app: `view!` builds boxed, not nested types.
 
-    Leptos made this switch for development builds. Never for a bundle, so not for trunk or --release.
+    Leptos made this switch for development builds. Never for a bundle to ship, so not with --release.
     """
     text = f" {shlex.join(command)} "
     packages = set(re.findall(r" (?:-p|--package)[ =]?([\w-]+)", text.partition(" -- ")[0]))
     action = next((word for word in command[1:] if not word.startswith(("-", "+"))), "")
+    program = Path(command[0]).stem
+    actions = {
+        "cargo": ("check", "c", "clippy", "test", "t", "nextest"),
+        "trunk": ("build", "serve", "watch"),
+    }
+    # Set by hand, so leave it alone. The last one is --release by another name.
+    chosen = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "TRUNK_BUILD_RELEASE")
     if (
-        Path(command[0]).stem != "cargo"
-        or action not in ("check", "c", "clippy", "test", "t", "nextest")
-        or packages != {"mchub-web"}
+        action not in actions.get(program, ())
+        or (program == "cargo" and packages != {"mchub-web"})
         or re.search(r" (-r|--release|--profile)[ =]", text)
-        or "RUSTFLAGS" in environ
-        or "CARGO_ENCODED_RUSTFLAGS" in environ
+        or any(name in environ for name in chosen)
     ):
         return {}
     return {"RUSTFLAGS": "--cfg erase_components"}
@@ -826,7 +831,8 @@ class SelectionTest(unittest.TestCase):
         self.assertIn("cargo test --locked -p mchub-web --lib", text)
 
     def test_page_and_style_changes_do_not_run_clippy_on_the_web_app(self) -> None:
-        self.assertNotIn("mchub-web", self.commands("public/sw.js", "index.html"))
+        self.assertNotIn("mchub-web", self.commands("public/sw.js", "index.html", "Trunk.toml"))
+        self.assertIn("mchub-design", self.commands("Trunk.toml"))
         text = self.commands("styles/mchub.css")
         self.assertIn("cargo test --locked -p mchub-web --lib", text)
         self.assertNotIn("wasm32", text)
@@ -878,10 +884,15 @@ class RunTest(unittest.TestCase):
         for text in ("cargo +stable test", "/usr/bin/cargo build", "trunk build --release", "npx playwright"):
             self.assertGreater(memory_need(text.split(), 4), 0, text)
 
-    def test_only_checks_and_tests_of_the_web_app_use_boxed_views(self) -> None:
-        for text in ("cargo test --locked -p mchub-web --lib", "cargo clippy --package=mchub-web -- -D warnings"):
+    def test_boxed_views_are_never_in_a_bundle_to_ship(self) -> None:
+        for text in (
+            "cargo test --locked -p mchub-web --lib",
+            "cargo clippy --package=mchub-web -- -D warnings",
+            "trunk build --dist target/quick-dist",
+        ):
             self.assertEqual(web_env(text.split(), {}), {"RUSTFLAGS": "--cfg erase_components"}, text)
             self.assertEqual(web_env(text.split(), {"RUSTFLAGS": ""}), {}, text)
+        self.assertEqual(web_env(["trunk", "build"], {"TRUNK_BUILD_RELEASE": "true"}), {})
         for text in (
             "trunk build --release",
             "cargo build -p mchub-web",

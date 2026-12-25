@@ -1184,6 +1184,27 @@ fn loading_screen_is_static_styled_and_csp_safe() {
     );
 }
 
+/// `trunk build --release` makes the bundle we ship, so it has to compile the `wasm-release` profile.
+/// An attribute in index.html would win over Trunk.toml.
+#[test]
+fn release_bundles_use_the_release_profile() {
+    let config = read_repo_file("Trunk.toml");
+    assert!(
+        config
+            .lines()
+            .any(|line| line.trim() == "cargo_profile = \"wasm-release\""),
+        "Trunk.toml must keep `cargo_profile = \"wasm-release\"`"
+    );
+    let html = read_repo_file("index.html");
+    let link = between(&html, "<link data-trunk rel=\"rust\"", ">");
+    for attribute in ["data-cargo-profile=", "data-cargo-profile-release="] {
+        assert!(
+            !link.contains(attribute),
+            "index.html must not set `{attribute}`"
+        );
+    }
+}
+
 #[test]
 fn crash_hook_is_installed_before_the_app_mounts() {
     let main = read_repo_file("crates/mchub-web/src/main.rs");
