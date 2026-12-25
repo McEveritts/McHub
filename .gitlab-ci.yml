@@ -48,8 +48,9 @@ lint-and-test:
     - cargo clippy --locked --all-targets -- -D warnings
     - scripts/build_pot_helper.sh target/pot-provider
     - MCHUB_TEST_POT_HELPER_DIR="${CI_PROJECT_DIR}/target/pot-provider" cargo test --locked
-    # `cargo test` above also ran the design contract (crate mchub-design).
-    - cargo test --locked -p mchub-web --lib
+    # `cargo test` above also ran the design contract (crate mchub-design). The switch is explained
+    # in wasm-and-dist, which builds the web app without it.
+    - RUSTFLAGS="--cfg erase_components" cargo test --locked -p mchub-web --lib
 
 wasm-and-dist:
   stage: verify

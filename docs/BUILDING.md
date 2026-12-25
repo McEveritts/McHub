@@ -14,6 +14,8 @@ With [sccache](https://github.com/mozilla/sccache) 0.23 or newer on the `PATH`, 
 
 If you already set `RUSTC_WRAPPER`, any `SCCACHE_*` variable, or an sccache configuration file, your settings stay as they are. `LEAN_SCCACHE=0` turns the cache off, and deleting the folder is always safe.
 
+This cache is the only thing checkouts should share. Give each its own `target` folder: Cargo decides by path inside the repository and file time what is up to date, so with a shared folder it can run a program that was built from the other checkout.
+
 ## Boxed Views in Checks of the Web App
 
 Most of the time in `mchub-web` goes into the very long types that Leptos builds from `view!`. For `check`, `clippy` and `test` of `mchub-web` alone, the script sets `RUSTFLAGS="--cfg erase_components"`, the switch Leptos has for development builds, and views become boxed values with short types. Bundles and `--release` builds never get it, and it is left out when you set `RUSTFLAGS` yourself.
