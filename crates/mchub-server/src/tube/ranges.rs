@@ -4,6 +4,7 @@
 //! and a short upstream hiccup is retried, so the reader only sees bytes or a final error. The
 //! player asks again as well, and the attempts multiply: here they stay few.
 
+use super::cache::TubeCache;
 use super::media_cache::{MediaFetchError, Upstream};
 use super::service::FormatRemintCache;
 use bytes::Bytes;
@@ -157,13 +158,31 @@ pub trait RangeUpstream: Send + Sync + 'static {
 pub struct EngineUpstream {
     engine: YouTubeEngine,
     remints: FormatRemintCache,
+    /// Holds the URLs of songs across restarts.
+    songs: TubeCache,
 }
 
 impl EngineUpstream {
-    pub fn new(engine: YouTubeEngine) -> Self {
+    pub fn new(engine: YouTubeEngine, songs: TubeCache) -> Self {
         Self {
             engine,
             remints: FormatRemintCache::default(),
+            songs,
+        }
+    }
+
+    /// Drops the remembered URL of a song, in memory and on disk.
+    fn forget_song(&self, video_id: &str) {
+        self.engine.evict_cached_audio(video_id);
+        let (songs, video_id) = (self.songs.clone(), video_id.to_string());
+        let forget = move || {
+            if let Err(err) = songs.invalidate_player(&video_id) {
+                tracing::debug!(error = %err, video_id, "Failed to forget a song URL");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => drop(handle.spawn_blocking(forget)),
+            Err(_) => forget(),
         }
     }
 }
@@ -233,6 +252,9 @@ impl RangeUpstream for EngineUpstream {
     fn note_refused(&self, file: &MediaFile, url: &StreamUrl) {
         self.engine
             .note_media_refused(&file.video_id, &url.profile.key, &url.format);
+        if !file.is_video {
+            self.forget_song(&file.video_id);
+        }
     }
 
     fn note_served(&self, file: &MediaFile, url: &StreamUrl) {

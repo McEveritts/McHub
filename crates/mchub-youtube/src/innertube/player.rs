@@ -84,6 +84,40 @@ pub fn player_js_url(player_id: &str, variant_path: &str) -> Result<String, YouT
     ))
 }
 
+/// Normalize curly apostrophes, case, and whitespace for playability matching.
+fn normalize_playability_text(raw: &str) -> String {
+    let replaced: String = raw
+        .chars()
+        .map(|c| match c {
+            '\u{2019}' | '\u{2018}' | '\u{02bc}' | '\u{201b}' => '\'',
+            _ => c,
+        })
+        .collect();
+    replaced
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// True when `playabilityStatus` carries YouTube's guest-session / IP rate-limit
+/// wording ("This content isn't available, try again later.") under a matching
+/// failure status. Genuine unavailability (removed, private, region, age,
+/// members-only, "Video unavailable") stays `Playability` / `NotFound`.
+fn is_rate_limit_playability(status: &str, reason: &str, subreason: Option<&str>) -> bool {
+    if !matches!(status, "UNPLAYABLE" | "ERROR" | "LOGIN_REQUIRED") {
+        return false;
+    }
+    let combined = match subreason {
+        Some(sub) if !sub.is_empty() && !reason.contains(sub) => format!("{reason} {sub}"),
+        _ => reason.to_string(),
+    };
+    let norm = normalize_playability_text(&combined);
+    let content_unavailable =
+        norm.contains("content isn't available") || norm.contains("content is not available");
+    content_unavailable && norm.contains("try again later")
+}
+
 /// Inspect `playabilityStatus`; `Ok(())` when the video is playable.
 pub fn check_playability(json: &Value) -> Result<(), YouTubeError> {
     let Some(ps) = json.get("playabilityStatus") else {
@@ -98,16 +132,26 @@ pub fn check_playability(json: &Value) -> Result<(), YouTubeError> {
     if status == "OK" {
         return Ok(());
     }
+    let subreason = text_at(ps, "/errorScreen/playerErrorMessageRenderer/subreason");
     let reason = ps
         .get("reason")
         .and_then(text)
         .or_else(|| text_at(ps, "/errorScreen/playerErrorMessageRenderer/reason"))
-        .or_else(|| text_at(ps, "/errorScreen/playerErrorMessageRenderer/subreason"))
+        .or_else(|| subreason.clone())
         .or_else(|| ps.pointer("/messages/0").and_then(text))
         .unwrap_or_else(|| "unknown reason".to_string());
     let lower = reason.to_ascii_lowercase();
     if lower.contains("not a bot") || (lower.contains("confirm") && lower.contains("bot")) {
         return Err(YouTubeError::BotCheck(reason));
+    }
+    if is_rate_limit_playability(status, &reason, subreason.as_deref()) {
+        let message = match subreason.as_deref() {
+            Some(sub) if !sub.is_empty() && !reason.contains(sub) => {
+                format!("{reason} ({sub})")
+            }
+            _ => reason,
+        };
+        return Err(YouTubeError::RateLimited(message));
     }
     if status == "ERROR"
         && (lower.contains("removed")
@@ -337,6 +381,7 @@ pub struct PlayerResponse {
     pub expires_in_secs: u64,
     pub captions: Vec<TubeCaptionTrack>,
     pub storyboard: Option<TubeStoryboardSpec>,
+    pub loudness_db: Option<f64>,
 }
 
 impl PlayerResponse {
@@ -503,6 +548,9 @@ pub fn parse_player_response(
             .pointer("/storyboards/playerStoryboardSpecRenderer/spec")
             .and_then(Value::as_str)
             .and_then(|spec| parse_storyboard_spec(spec, duration_secs.unwrap_or(0) as f64)),
+        loudness_db: json
+            .pointer("/playerConfig/audioConfig/loudnessDb")
+            .and_then(Value::as_f64),
         video,
         formats,
         hls_manifest_url,
@@ -875,6 +923,99 @@ mod tests {
         assert!(is_made_for_kids_reason(
             &check_playability(&kids).unwrap_err()
         ));
+    }
+
+    #[test]
+    fn playability_rate_limit_exact_variants_and_near_misses() {
+        // Exact wording across statuses, case variations, and straight/curly apostrophes.
+        for (status, reason) in [
+            (
+                "UNPLAYABLE",
+                "This content isn't available, try again later.",
+            ),
+            ("ERROR", "This content isn't available, try again later."),
+            (
+                "LOGIN_REQUIRED",
+                "This content isn't available, try again later.",
+            ),
+            (
+                "UNPLAYABLE",
+                "This content isn\u{2019}t available, try again later.",
+            ),
+            (
+                "UNPLAYABLE",
+                "THIS CONTENT ISN'T AVAILABLE, TRY AGAIN LATER",
+            ),
+            ("ERROR", "This content is not available, try again later."),
+            (
+                "UNPLAYABLE",
+                "This content isn\u{2018}t available. Try again later.",
+            ),
+        ] {
+            let payload = json!({"playabilityStatus": {"status": status, "reason": reason}});
+            assert!(
+                matches!(
+                    check_playability(&payload),
+                    Err(YouTubeError::RateLimited(_))
+                ),
+                "expected RateLimited for ({status}, {reason:?}), got {:?}",
+                check_playability(&payload)
+            );
+        }
+
+        // Split reason + subreason in playerErrorMessageRenderer.
+        let split = json!({
+            "playabilityStatus": {
+                "status": "UNPLAYABLE",
+                "errorScreen": {
+                    "playerErrorMessageRenderer": {
+                        "reason": { "simpleText": "This content isn\u{2019}t available." },
+                        "subreason": { "simpleText": "Try again later." }
+                    }
+                }
+            }
+        });
+        assert!(matches!(
+            check_playability(&split),
+            Err(YouTubeError::RateLimited(ref m)) if m.contains("Try again later")
+        ));
+
+        // Near-misses and genuine unavailability MUST NOT map to RateLimited.
+        for (status, reason) in [
+            ("ERROR", "Video unavailable"),
+            ("UNPLAYABLE", "Video unavailable"),
+            ("UNPLAYABLE", "This content isn't available."),
+            ("UNPLAYABLE", "This video isn't available anymore."),
+            (
+                "UNPLAYABLE",
+                "This video is still processing, try again later.",
+            ),
+            (
+                "LIVE_STREAM_OFFLINE",
+                "This content isn't available, try again later.",
+            ),
+            ("LOGIN_REQUIRED", "This video is private"),
+            ("UNPLAYABLE", "This video has been removed by the uploader"),
+            (
+                "UNPLAYABLE",
+                "The uploader has not made this video available in your country",
+            ),
+            ("LOGIN_REQUIRED", "Sign in to confirm your age"),
+            (
+                "UNPLAYABLE",
+                "Join this channel to get access to members-only content",
+            ),
+        ] {
+            let payload = json!({"playabilityStatus": {"status": status, "reason": reason}});
+            assert!(
+                matches!(
+                    check_playability(&payload),
+                    Err(YouTubeError::Playability { .. })
+                ),
+                "expected Playability for ({status}, {reason:?}), got {:?}",
+                check_playability(&payload)
+            );
+        }
     }
 
     #[test]

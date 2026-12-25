@@ -61,6 +61,13 @@ impl YouTubeError {
         }
     }
 
+    /// True when McHub itself held the request back, so that YouTube never saw it.
+    pub fn is_local_refusal(&self) -> bool {
+        matches!(self, Self::RateLimited(msg) if msg.contains("politeness gate")
+            || msg.contains("cooling down")
+            || msg.contains("background polling paused"))
+    }
+
     /// Suggested HTTP status for `mchub-server` to map this error onto.
     pub fn http_status_hint(&self) -> u16 {
         match self {

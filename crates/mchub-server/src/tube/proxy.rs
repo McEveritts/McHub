@@ -41,12 +41,20 @@ pub const CAPTIONS_ROUTE_PREFIX: &str = "/api/hub/tube/captions";
 pub const SEALED_FORMAT_TTL_SECS: i64 = 12 * 3_600;
 /// Container types a sealed format may be served as (never sniffed from upstream).
 pub const STREAM_MIME_ALLOWLIST: [&str; 4] = ["video/mp4", "video/webm", "audio/mp4", "audio/webm"];
+/// Largest answer to a Music request that names no end (`Range: bytes=a-`), so preloading or
+/// crossfading `<audio>` elements give their stream slot back soon instead of holding it for as
+/// long as the browser's buffer is full.
+pub const MUSIC_OPEN_RANGE_CAP_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEALED_CHARS: usize = 8 * 1024;
 const FORMAT_TOKEN_KIND: &str = "fmt";
 
 // =============================================================================================
 // Sealed tokens
 // =============================================================================================
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 /// Sealed format identity. Deliberately excludes the upstream URL: it is looked up (or
 /// re-minted) server-side from `(vid, cl, itag, xh)` on every request.
@@ -61,6 +69,8 @@ pub struct SealedFormat {
     pub mime: String,
     pub len: u64,
     pub exp: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub music: bool,
 }
 
 pub(super) fn seal_json<T: Serialize>(crypto: &Crypto, value: &T) -> Option<String> {
@@ -78,14 +88,13 @@ pub(super) fn open_json<T: DeserializeOwned>(crypto: &Crypto, sealed: &str) -> O
     serde_json::from_str(&json).ok()
 }
 
-/// Seals a format for `user_id` (`None` when its container type is not allowlisted or its
-/// byte length is unknown).
-pub fn seal_format(
+fn seal_format_with(
     crypto: &Crypto,
     user_id: &str,
     video_id: &str,
     client: &str,
     format: &MediaFormat,
+    music: bool,
 ) -> Option<String> {
     let mime = format.mime_type.trim().to_ascii_lowercase();
     if !STREAM_MIME_ALLOWLIST.contains(&mime.as_str()) {
@@ -104,8 +113,32 @@ pub fn seal_format(
             mime,
             len,
             exp: now_unix() + SEALED_FORMAT_TTL_SECS,
+            music,
         },
     )
+}
+
+/// Seals a format for `user_id` (`None` when its container type is not allowlisted or its
+/// byte length is unknown).
+pub fn seal_format(
+    crypto: &Crypto,
+    user_id: &str,
+    video_id: &str,
+    client: &str,
+    format: &MediaFormat,
+) -> Option<String> {
+    seal_format_with(crypto, user_id, video_id, client, format, false)
+}
+
+/// Seals a Music audio format for `user_id` with `SealedFormat::music = true`.
+pub fn seal_music_format(
+    crypto: &Crypto,
+    user_id: &str,
+    video_id: &str,
+    client: &str,
+    format: &MediaFormat,
+) -> Option<String> {
+    seal_format_with(crypto, user_id, video_id, client, format, true)
 }
 
 /// `/api/hub/tube/s/{sealed}` for a format.
@@ -117,6 +150,19 @@ pub fn format_stream_url(
     format: &MediaFormat,
 ) -> Option<String> {
     seal_format(crypto, user_id, video_id, client, format)
+        .map(|sealed| format!("{STREAM_ROUTE_PREFIX}/{sealed}"))
+}
+
+/// `/api/hub/tube/s/{sealed}` for a Music audio stream (uses the dedicated
+/// Music session stream-guard bucket and open-range cap).
+pub fn music_format_stream_url(
+    crypto: &Crypto,
+    user_id: &str,
+    video_id: &str,
+    client: &str,
+    format: &MediaFormat,
+) -> Option<String> {
+    seal_music_format(crypto, user_id, video_id, client, format)
         .map(|sealed| format!("{STREAM_ROUTE_PREFIX}/{sealed}"))
 }
 
@@ -364,7 +410,20 @@ pub async fn stream_format_handler(
         is_video: token.mime.starts_with("video/"),
     };
     let tube = &state.tube;
-    let slot = tube.stream_guard.acquire(&auth.user_id, auth.session_key());
+    if !file.is_video {
+        tube.recall_song(&file).await;
+    }
+    let slot = async {
+        let guard = &tube.stream_guard;
+        match token.music {
+            true => guard.acquire_music(&auth.user_id, auth.session_key()).await,
+            false => guard.acquire(&auth.user_id, auth.session_key()).await,
+        }
+    };
+    let open_cap = match token.music {
+        true => MUSIC_OPEN_RANGE_CAP_BYTES.min(tube.relay.chunk_bytes()),
+        false => tube.relay.chunk_bytes(),
+    };
     serve_file(
         &tube.relay,
         &file,
@@ -372,14 +431,16 @@ pub async fn stream_format_handler(
         auth.session_key(),
         method,
         range_header(&headers),
+        open_cap,
         tube.shutdown_rx(),
         slot,
     )
     .await
 }
 
-/// Answers an authorised request for (a range of) `file`. `slot` is waited for only when there
-/// are bytes to send, and held until they are sent.
+/// Answers an authorised request for (a range of) `file`, with at most `open_cap` bytes when it
+/// names no end. `slot` is waited for only when there are bytes to send, and held until they are
+/// sent.
 #[allow(clippy::too_many_arguments)]
 async fn serve_file(
     relay: &Relay,
@@ -388,6 +449,7 @@ async fn serve_file(
     session: &str,
     method: Method,
     range: Option<&str>,
+    open_cap: u64,
     mut shutdown: watch::Receiver<bool>,
     slot: impl Future<Output = Result<TubeStreamPermit, TubeStreamBusy>>,
 ) -> Response {
@@ -400,7 +462,7 @@ async fn serve_file(
         "media request"
     );
     let mut open_ended = is_open_ended(range);
-    let mut spec = match resolve_range(range, file.len, Some(relay.chunk_bytes())) {
+    let mut spec = match resolve_range(range, file.len, Some(open_cap)) {
         Ok(spec) => spec,
         Err(RangeUnsatisfiable) => return range_not_satisfiable(file.len),
     };
@@ -803,6 +865,7 @@ mod tests {
             mime: "audio/webm".into(),
             len: 1234,
             exp: now_unix() + 60,
+            music: false,
         };
         let sealed = seal_json(&crypto, &token).expect("seal");
         assert!(!sealed.contains('/') && !sealed.contains('+') && !sealed.contains('='));
@@ -847,7 +910,19 @@ mod tests {
             let shutdown = self.shutdown.subscribe();
             let file = &self.file().file;
             let mime = "audio/mp4";
-            serve_file(&self.relay, file, mime, "s", method, range, shutdown, slot).await
+            let cap = self.relay.chunk_bytes();
+            serve_file(
+                &self.relay,
+                file,
+                mime,
+                "s",
+                method,
+                range,
+                cap,
+                shutdown,
+                slot,
+            )
+            .await
         }
 
         async fn get(&self, range: &str) -> Response {
@@ -958,5 +1033,55 @@ mod tests {
         assert_eq!(player.guard.active_count(), 0);
         let late = player.get("bytes=300000-309999").await;
         assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn music_sealed_tokens_set_flag_and_preserve_legacy_deserialization() {
+        let crypto = super::super::test_crypto();
+        let format = mchub_youtube::innertube::player::parse_format(
+            &serde_json::json!({
+                "itag": 140,
+                "url": "https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&clen=3400000&expire=2000000000",
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128000,
+                "contentLength": "3400000"
+            }),
+            false,
+        )
+        .unwrap()
+        .format;
+
+        let music_url = music_format_stream_url(&crypto, "u1", "phLb_SoPBlA", "visionos", &format)
+            .expect("music stream url");
+        assert!(music_url.starts_with("/api/hub/tube/s/"));
+        assert!(!music_url.contains("googlevideo.com"));
+        let music_token = open_format(&crypto, music_url.trim_start_matches("/api/hub/tube/s/"))
+            .expect("open music token");
+        assert!(music_token.music);
+        assert_eq!(music_token.uid, "u1");
+        assert_eq!(music_token.vid, "phLb_SoPBlA");
+        assert_eq!(music_token.itag, 140);
+        assert_eq!(music_token.mime, "audio/mp4");
+
+        let video_url = format_stream_url(&crypto, "u1", "phLb_SoPBlA", "visionos", &format)
+            .expect("video stream url");
+        let video_token = open_format(&crypto, video_url.trim_start_matches("/api/hub/tube/s/"))
+            .expect("open video token");
+        assert!(!video_token.music);
+
+        // Legacy tokens serialized before the `music` field existed still open cleanly.
+        let legacy: SealedFormat = serde_json::from_value(serde_json::json!({
+            "k": FORMAT_TOKEN_KIND,
+            "uid": "u1",
+            "vid": "phLb_SoPBlA",
+            "itag": 140,
+            "xh": "0",
+            "cl": "visionos",
+            "mime": "audio/mp4",
+            "len": 3400000,
+            "exp": now_unix() + 60
+        }))
+        .expect("legacy deserialize");
+        assert!(!legacy.music);
     }
 }

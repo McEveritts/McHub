@@ -18,6 +18,7 @@ pub mod library;
 pub mod media;
 pub mod metrics;
 pub mod moderation;
+pub mod music;
 pub mod notifications;
 pub mod player;
 pub mod push_devices;
@@ -98,6 +99,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .nest("/epg", epg::router())
         .nest("/syncplay", syncplay::router())
         .nest("/tube", tube::routes::api_router())
+        .nest("/music", music::api_router())
         .route(
             "/webhooks/seerr",
             post(notifications::seerr_webhook_handler),
@@ -350,6 +352,8 @@ async fn spa_fallback(State(state): State<Arc<AppState>>, req: Request) -> Respo
 
         let is_spa_route_prefix = path == "/youtube"
             || path.starts_with("/youtube/")
+            || path == "/music"
+            || path.starts_with("/music/")
             || path.starts_with("/@")
             || path.starts_with("/shorts/")
             || path.starts_with("/channel/")
@@ -645,7 +649,15 @@ async fn try_serve_contained_file(
                 ) if a == "player" && b == "vendor"
             )
         });
-    let is_no_cache_asset = is_html || is_sw || is_manifest || file_name == "pwa-register.js";
+    // `/snippets/<crate>-<hash>/js/*.js` are the JavaScript bridges. The hash is made from the crate
+    // name and version, not from the content, while `index.html` pins the content with `integrity`.
+    // A copy kept for even a minute therefore stops the app from starting after an update that
+    // changes a bridge without a new version number, so browsers must ask every time (304).
+    let is_bridge = canonical_file
+        .strip_prefix(canonical_dist)
+        .is_ok_and(|rel| rel.starts_with("snippets"));
+    let is_no_cache_asset =
+        is_html || is_sw || is_manifest || is_bridge || file_name == "pwa-register.js";
     let is_compressible = is_compressible_extension(ext.as_deref());
 
     let cache_control = if is_no_cache_asset {

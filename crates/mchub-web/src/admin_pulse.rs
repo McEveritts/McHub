@@ -5,7 +5,8 @@ use mchub_models::{
     slugify_channel_name, AdminAuditEntry, AdminChannelsResponse, AdminLivePulseResponse,
     AdminMessageReport, AdminReportsResponse, AlertTestResponse, BackupFileInfo,
     BackupStatusResponse, ChannelSummary, CreateBanRequest, CreateChannelRequest,
-    CreateMuteRequest, NativePlayerPulseSummary, OpsStatusResponse, PlayMethodKind,
+    CreateMuteRequest, MusicAdminCachePurgeResponse, MusicAdminCanaryResponse,
+    MusicAdminHealthResponse, NativePlayerPulseSummary, OpsStatusResponse, PlayMethodKind,
     PurgeUserMessagesResponse, ReorderChannelsRequest, ReportResolveAction, ReportStatus,
     ResolveMessageReportRequest, ResolveMessageReportResponse, S3BackupStatus,
     S3BackupUploadOutcome, StopNativePlayerHandleResponse, TubeAccessUpdateRequest,
@@ -150,6 +151,8 @@ fn audit_action_label(slug: &str) -> String {
         "update_container_hook_requested" => "Requested container update".to_string(),
         "announcement_created" => "Published announcement".to_string(),
         "announcement_deleted" => "Removed announcement".to_string(),
+        "music_canary_run" => "Music canary run".to_string(),
+        "music_cache_purged" => "Music cache purged".to_string(),
         other => {
             let spaced = other.replace('_', " ");
             let mut chars = spaced.chars();
@@ -640,6 +643,285 @@ fn render_tube_engine_facts(h: TubeAdminHealthResponse) -> AnyView {
     .into_any()
 }
 
+/// Extended payload from `GET /api/hub/admin/music/health`.
+///
+/// Tolerates both the base [`MusicAdminHealthResponse`] shape and the extended
+/// fields returned by `server/src/music/admin.rs` (music client health rows,
+/// metadata KV cache counters, and canary latency/client details).
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+struct MusicAdminHealthPayload {
+    #[serde(flatten)]
+    base: MusicAdminHealthResponse,
+    #[serde(default)]
+    clients: Vec<TubeClientHealthEntry>,
+    #[serde(default)]
+    player_under_pressure: bool,
+    #[serde(default)]
+    kv_cache_entries: u64,
+    #[serde(default)]
+    kv_cache_bytes: u64,
+    #[serde(default)]
+    last_canary_latency_ms: Option<u64>,
+    #[serde(default)]
+    last_canary_client: Option<String>,
+    #[serde(default)]
+    last_canary_search_ok: Option<bool>,
+    #[serde(default)]
+    last_canary_audio_ok: Option<bool>,
+}
+
+/// Status chip `(label, tone)` for the Music engine.
+fn music_engine_status(health: &MusicAdminHealthPayload) -> (&'static str, &'static str) {
+    if !health.base.enabled {
+        ("Disabled", "neutral")
+    } else if health.base.demo_mode {
+        ("Demo", "accent")
+    } else {
+        ("Enabled", "ok")
+    }
+}
+
+/// Optional disk song-cache status `(label, tone)`.
+fn music_song_cache_status(health: &MusicAdminHealthPayload) -> (&'static str, &'static str) {
+    if health.base.song_cache_enabled {
+        ("On", "ok")
+    } else {
+        ("Off", "neutral")
+    }
+}
+
+/// Formats byte counts for Music cache tiles and toast messages.
+fn format_cache_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MB {
+        format!("{:.1} KB", bytes as f64 / KB)
+    } else if (bytes as f64) < GB {
+        format!("{:.1} MB", bytes as f64 / MB)
+    } else {
+        format!("{:.2} GB", bytes as f64 / GB)
+    }
+}
+
+/// Resolves the two Music InnerTube clients (`web_remix`, `android_music`),
+/// falling back to the YouTube health snapshot when the Music endpoint returns
+/// only the minimal base contract.
+fn music_engine_clients(
+    health: &MusicAdminHealthPayload,
+    fallback_tube: Option<&TubeAdminHealthResponse>,
+) -> Vec<TubeClientHealthEntry> {
+    if !health.clients.is_empty() {
+        return health.clients.clone();
+    }
+    let Some(tube) = fallback_tube else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(2);
+    for key in ["web_remix", "android_music"] {
+        if let Some(entry) = tube.clients.iter().find(|c| c.client == key) {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
+/// Flattens Music Engine diagnostics (canary error, player pressure, and
+/// cooling-down Music clients) into uniform `(tone_class, key, message)` rows.
+fn music_engine_diag_rows(
+    h: &MusicAdminHealthPayload,
+    clients: &[TubeClientHealthEntry],
+) -> Vec<(&'static str, String, String)> {
+    let mut rows = Vec::new();
+    if h.base.last_canary_ok == Some(false) {
+        if let Some(err) = h
+            .base
+            .last_canary_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rows.push((
+                "mh-tube-engine-diag-row mh-tube-engine-diag-row--bad",
+                "canary".to_string(),
+                err.to_string(),
+            ));
+        }
+    }
+    if h.player_under_pressure {
+        rows.push((
+            "mh-tube-engine-diag-row mh-tube-engine-diag-row--warn",
+            "player".to_string(),
+            "Audio player clients cooling down — cached songs still play".to_string(),
+        ));
+    }
+    for c in clients {
+        let err = c
+            .last_error
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if c.healthy && err.is_none() {
+            continue;
+        }
+        let row_cls = if c.backoff_until.is_some() {
+            "mh-tube-engine-diag-row mh-tube-engine-diag-row--warn"
+        } else {
+            "mh-tube-engine-diag-row mh-tube-engine-diag-row--bad"
+        };
+        let mut meta = Vec::new();
+        if c.trips > 0 {
+            meta.push(format!("trip #{}", c.trips));
+        } else if c.consecutive_failures > 0 {
+            meta.push(format!("{} failed", c.consecutive_failures));
+        }
+        if let Some(until) = c.backoff_until.as_deref().filter(|u| !u.is_empty()) {
+            meta.push(format!("until {until}"));
+        }
+        let msg = err.unwrap_or("cooling down");
+        let summary = if meta.is_empty() {
+            msg.to_string()
+        } else {
+            format!("{msg} ({})", meta.join(" · "))
+        };
+        rows.push((row_cls, c.client.clone(), summary));
+    }
+    rows
+}
+
+fn render_music_engine_facts(
+    h: MusicAdminHealthPayload,
+    fallback_tube: Option<TubeAdminHealthResponse>,
+) -> AnyView {
+    let (status_label, status_tone) = music_engine_status(&h);
+    let (cache_label, cache_tone) = music_song_cache_status(&h);
+    let (canary_label, canary_tone) = tube_canary_status(h.base.last_canary_ok);
+    let canary_when = h
+        .base
+        .last_canary_at
+        .as_deref()
+        .filter(|at| !at.is_empty())
+        .map(fmt_relative_time);
+    let canary_meta = match (
+        h.base.last_canary_ok,
+        h.last_canary_client.as_deref(),
+        h.last_canary_latency_ms,
+    ) {
+        (Some(true), Some(cl), Some(ms)) => Some(format!("{cl} · {ms} ms")),
+        (Some(true), None, Some(ms)) => Some(format!("{ms} ms")),
+        _ => None,
+    };
+    let song_cache_usage = if h.base.song_cache_enabled {
+        format!(
+            "{} / {} MB",
+            format_cache_bytes(h.base.song_cache_used_bytes),
+            h.base.song_cache_max_mb
+        )
+    } else {
+        "MUSIC_SONG_CACHE=false".to_string()
+    };
+    let kv_summary = format!(
+        "{} entr{} · {}",
+        h.kv_cache_entries,
+        if h.kv_cache_entries == 1 { "y" } else { "ies" },
+        format_cache_bytes(h.kv_cache_bytes)
+    );
+    let demo_hint = h.base.enabled && h.base.demo_mode;
+    let clients = music_engine_clients(&h, fallback_tube.as_ref());
+    let diag_rows = music_engine_diag_rows(&h, &clients);
+    let canary_checks = match (h.last_canary_search_ok, h.last_canary_audio_ok) {
+        (Some(s), Some(a)) => Some(format!(
+            "search: {} · audio: {}",
+            if s { "ok" } else { "fail" },
+            if a { "ok" } else { "fail" }
+        )),
+        _ => None,
+    };
+
+    view! {
+        <dl class="af-v2-facts mh-ops-facts mh-tube-engine-facts">
+            <div class="af-v2-fact">
+                <dt class="af-v2-fact-label">"Music subsystem"</dt>
+                <dd class="af-v2-fact-value">
+                    <Chip tone=status_tone xs=true>{status_label}</Chip>
+                    {demo_hint.then(|| view! {
+                        <span class="mh-muted">"Demo catalog"</span>
+                    })}
+                </dd>
+            </div>
+            <div class="af-v2-fact">
+                <dt class="af-v2-fact-label">"Disk song cache"</dt>
+                <dd class="af-v2-fact-value">
+                    <Chip tone=cache_tone xs=true>{cache_label}</Chip>
+                    <span class="mh-muted mh-tube-engine-mono">{song_cache_usage}</span>
+                </dd>
+            </div>
+            <div class="af-v2-fact">
+                <dt class="af-v2-fact-label">"Metadata KV cache"</dt>
+                <dd class="af-v2-fact-value">
+                    <span class="mh-tube-engine-mono">{kv_summary}</span>
+                </dd>
+            </div>
+            <div class="af-v2-fact">
+                <dt class="af-v2-fact-label">"Last music canary"</dt>
+                <dd class="af-v2-fact-value">
+                    {if canary_tone == "neutral" {
+                        view! { <span class="af-v2-hint">{canary_label}</span> }.into_any()
+                    } else {
+                        view! { <Chip tone=canary_tone xs=true>{canary_label}</Chip> }.into_any()
+                    }}
+                    {canary_when.map(|when| view! { <span class="mh-muted">{when}</span> })}
+                    {canary_meta.map(|meta| view! { <span class="mh-muted mh-tube-engine-mono">{format!("· {meta}")}</span> })}
+                </dd>
+            </div>
+            <div class="af-v2-fact mh-tube-engine-facts-wide">
+                <dt class="af-v2-fact-label">
+                    <span>"Music InnerTube clients"</span>
+                    {canary_checks.map(|checks| view! {
+                        <span class="mh-tube-engine-meta mh-tube-engine-mono">{checks}</span>
+                    })}
+                </dt>
+                <dd class="af-v2-fact-value mh-tube-engine-clients-col">
+                    {if clients.is_empty() {
+                        view! {
+                            <span class="af-v2-hint">"No Music InnerTube client status reported yet."</span>
+                        }
+                        .into_any()
+                    } else {
+                        view! {
+                            <div class="mh-tube-engine-clients" role="list" aria-label="Music InnerTube client health">
+                                {clients.into_iter().map(|c| {
+                                    let tone = tube_client_tone(&c);
+                                    let detail = tube_client_detail(&c);
+                                    view! {
+                                        <span role="listitem" title=detail.clone() aria-label=detail>
+                                            <Chip tone=tone xs=true class="mh-tube-engine-mono">{c.client}</Chip>
+                                        </span>
+                                    }
+                                }).collect_view()}
+                            </div>
+                        }
+                        .into_any()
+                    }}
+                    {(!diag_rows.is_empty()).then(|| view! {
+                        <div class="mh-tube-engine-diag" role="region" aria-label="Music engine diagnostics">
+                            {diag_rows.into_iter().map(|(cls, key, msg)| view! {
+                                <div class=cls>
+                                    <span class="mh-tube-engine-diag-key mh-tube-engine-mono">{key}</span>
+                                    <span class="mh-tube-engine-diag-msg">{msg}</span>
+                                </div>
+                            }).collect_view()}
+                        </div>
+                    })}
+                </dd>
+            </div>
+        </dl>
+    }
+    .into_any()
+}
+
 fn tube_access_toast(name: &str, enabled: bool) -> String {
     if enabled {
         format!("YouTube turned on for {name}.")
@@ -817,6 +1099,38 @@ pub fn AdminOpsDrawer(
     let tube_users_loading = RwSignal::new(false);
     let tube_toggling_user = RwSignal::new(None::<String>);
 
+    // Music engine health & cache administration (Pulse)
+    let music_health = RwSignal::new(None::<MusicAdminHealthPayload>);
+    let music_health_error = RwSignal::new(None::<String>);
+    // A server without the Music admin routes answers 404: the panel stays hidden.
+    let music_health_missing = RwSignal::new(false);
+    let music_health_loaded = Memo::new(move |_| music_health.with(Option::is_some));
+    let music_canary_running = RwSignal::new(false);
+    let music_purge_running = RwSignal::new(false);
+
+    let load_music_health = move |silent: bool| {
+        if !silent {
+            let _ = music_health_error.try_set(None);
+        }
+        spawn_local(async move {
+            match api_get::<MusicAdminHealthPayload>("/api/hub/admin/music/health").await {
+                Ok(health) => {
+                    let _ = music_health_missing.try_set(false);
+                    let _ = music_health_error.try_set(None);
+                    let _ = music_health.try_set(Some(health));
+                }
+                Err(err) if err.status == 404 => {
+                    let _ = music_health_missing.try_set(true);
+                }
+                Err(err) => {
+                    if !silent {
+                        let _ = music_health_error.try_set(Some(err.message));
+                    }
+                }
+            }
+        });
+    };
+
     let load_tube_health = move |silent: bool| {
         if !silent {
             let _ = tube_health_error.try_set(None);
@@ -897,11 +1211,89 @@ pub fn AdminOpsDrawer(
             match res {
                 Ok(health) => {
                     let _ = tube_health.try_set(Some(health));
+                    load_music_health(true);
                     ctx.show_toast("ok", "YouTube client and RSS cooldowns cleared.");
                 }
                 Err(err) if err.code == "decode_error" => {
                     load_tube_health(true);
+                    load_music_health(true);
                     ctx.show_toast("ok", "YouTube cooldowns cleared.");
+                }
+                Err(err) => ctx.show_toast("bad", err.message),
+            }
+        });
+    };
+
+    let run_music_canary = move || {
+        if music_canary_running.get_untracked() {
+            return;
+        }
+        music_canary_running.set(true);
+        spawn_local(async move {
+            let res =
+                api_post_empty::<MusicAdminCanaryResponse>("/api/hub/admin/music/canary").await;
+            let _ = music_canary_running.try_set(false);
+            match res {
+                Ok(report) => {
+                    load_music_health(true);
+                    load_tube_health(true);
+                    if report.ok {
+                        let msg = match report
+                            .detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(detail) => format!(
+                                "Music canary passed ({} ms · {detail}).",
+                                report.latency_ms
+                            ),
+                            None => format!("Music canary passed ({} ms).", report.latency_ms),
+                        };
+                        ctx.show_toast("ok", msg);
+                    } else {
+                        let reason = report
+                            .detail
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("Check client health in the Music Engine panel.");
+                        ctx.show_toast("bad", format!("Music canary failed: {reason}"));
+                    }
+                }
+                Err(err) => ctx.show_toast("bad", err.message),
+            }
+        });
+    };
+
+    let purge_music_cache = move || {
+        if music_purge_running.get_untracked() {
+            return;
+        }
+        music_purge_running.set(true);
+        spawn_local(async move {
+            let res =
+                api_post_empty::<MusicAdminCachePurgeResponse>("/api/hub/admin/music/cache/purge")
+                    .await;
+            let _ = music_purge_running.try_set(false);
+            match res {
+                Ok(purged) => {
+                    load_music_health(true);
+                    let msg = if purged.removed_entries == 0 {
+                        "Music caches are already empty.".to_string()
+                    } else {
+                        format!(
+                            "Purged {} cached Music entr{} ({} freed).",
+                            purged.removed_entries,
+                            if purged.removed_entries == 1 {
+                                "y"
+                            } else {
+                                "ies"
+                            },
+                            format_cache_bytes(purged.freed_bytes),
+                        )
+                    };
+                    ctx.show_toast("ok", msg);
                 }
                 Err(err) => ctx.show_toast("bad", err.message),
             }
@@ -1176,6 +1568,7 @@ pub fn AdminOpsDrawer(
             OpsTab::Pulse => {
                 load_pulse(false);
                 load_tube_health(false);
+                load_music_health(false);
                 spawn_local(async move {
                     let mut tick = 0u32;
                     loop {
@@ -1190,10 +1583,15 @@ pub fn AdminOpsDrawer(
                             continue;
                         }
                         load_pulse(true);
-                        // YouTube engine health changes slowly: refresh every 30s.
+                        // YouTube and Music engine health change slowly: refresh every 30s.
                         tick = tick.wrapping_add(1);
-                        if tick.is_multiple_of(3) && !tube_health_missing.get_untracked() {
-                            load_tube_health(true);
+                        if tick.is_multiple_of(3) {
+                            if !tube_health_missing.get_untracked() {
+                                load_tube_health(true);
+                            }
+                            if !music_health_missing.get_untracked() {
+                                load_music_health(true);
+                            }
                         }
                     }
                 });
@@ -2002,6 +2400,7 @@ pub fn AdminOpsDrawer(
                                             on:click=move |_| {
                                                 load_pulse(false);
                                                 load_tube_health(false);
+                                                load_music_health(false);
                                             }
                                         >
                                             <Icon name=IconName::RefreshCw class="af-icon--sm" />
@@ -2671,6 +3070,189 @@ pub fn AdminOpsDrawer(
                                                             </div>
 
                                                             {move || tube_health.get().map(render_tube_engine_facts)}
+                                                        }
+                                                        .into_any()
+                                                    }}
+                                                </section>
+                                            }
+                                        })
+                                    }}
+
+                                    {move || {
+                                        (!music_health_missing.get()).then(|| {
+                                            let mstat = move |f: fn(&MusicAdminHealthPayload) -> String| {
+                                                Signal::derive(move || {
+                                                    music_health.with(|h| h.as_ref().map(f).unwrap_or_default())
+                                                })
+                                            };
+                                            let state_val = mstat(|h| music_engine_status(h).0.to_string());
+                                            let state_tone = mstat(|h| {
+                                                match music_engine_status(h).1 {
+                                                    "ok" => "ok",
+                                                    "accent" => "accent",
+                                                    _ => "idle",
+                                                }
+                                                .to_string()
+                                            });
+                                            let state_meta = mstat(|h| {
+                                                if !h.base.enabled {
+                                                    "MUSIC_ENABLED=false".to_string()
+                                                } else if h.base.demo_mode {
+                                                    "Demo audio mode".to_string()
+                                                } else if h.player_under_pressure {
+                                                    "Player cooling down".to_string()
+                                                } else {
+                                                    "Live YouTube Music".to_string()
+                                                }
+                                            });
+                                            let songs_val = mstat(|h| {
+                                                if h.base.song_cache_enabled {
+                                                    h.base.song_cache_entries.to_string()
+                                                } else {
+                                                    "Off".to_string()
+                                                }
+                                            });
+                                            let songs_meta = mstat(|h| {
+                                                if h.base.song_cache_enabled {
+                                                    format!(
+                                                        "{} / {} MB",
+                                                        format_cache_bytes(h.base.song_cache_used_bytes),
+                                                        h.base.song_cache_max_mb
+                                                    )
+                                                } else {
+                                                    "Optional disk cache".to_string()
+                                                }
+                                            });
+                                            let songs_tone = mstat(|h| {
+                                                if h.base.song_cache_enabled {
+                                                    if h.base.song_cache_entries > 0 { "ok" } else { "accent" }
+                                                } else {
+                                                    "idle"
+                                                }
+                                                .to_string()
+                                            });
+                                            let kv_val = mstat(|h| h.kv_cache_entries.to_string());
+                                            let kv_meta = mstat(|h| {
+                                                format!("{} cached", format_cache_bytes(h.kv_cache_bytes))
+                                            });
+                                            let canary_val = mstat(|h| {
+                                                match h.base.last_canary_ok {
+                                                    Some(true) => "Passed",
+                                                    Some(false) => "Failed",
+                                                    None => "Never",
+                                                }
+                                                .to_string()
+                                            });
+                                            let canary_tone = mstat(|h| {
+                                                match h.base.last_canary_ok {
+                                                    Some(true) => "ok",
+                                                    Some(false) => "bad",
+                                                    None => "idle",
+                                                }
+                                                .to_string()
+                                            });
+                                            let canary_meta = mstat(|h| {
+                                                match (
+                                                    h.base.last_canary_at.as_deref().filter(|s| !s.is_empty()),
+                                                    h.last_canary_latency_ms,
+                                                ) {
+                                                    (Some(at), Some(ms)) => {
+                                                        format!("{} · {ms} ms", fmt_relative_time(at))
+                                                    }
+                                                    (Some(at), None) => fmt_relative_time(at),
+                                                    _ => "Not run yet".to_string(),
+                                                }
+                                            });
+                                            view! {
+                                                <section class="mh-ops-card mh-tube-engine" aria-labelledby="ops-music-engine-title">
+                                                    <div class="mh-ops-bar">
+                                                        <div class="mh-pulse-native-head">
+                                                            <h3 id="ops-music-engine-title" class="mh-ops-card-title">
+                                                                "Music Engine"
+                                                            </h3>
+                                                            {move || {
+                                                                music_health.with(|h| {
+                                                                    h.as_ref().map(|h| {
+                                                                        let (label, tone) = music_engine_status(h);
+                                                                        view! { <Chip tone=tone xs=true>{label}</Chip> }
+                                                                    })
+                                                                })
+                                                            }}
+                                                        </div>
+                                                        <div class="mh-tube-engine-actions">
+                                                            <button
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                aria-busy=move || music_purge_running.get().to_string()
+                                                                disabled=move || {
+                                                                    music_purge_running.get()
+                                                                        || music_canary_running.get()
+                                                                        || !music_health_loaded.get()
+                                                                }
+                                                                on:click=move |_| purge_music_cache()
+                                                            >
+                                                                <Icon name=IconName::Trash2 class="af-icon--sm" />
+                                                                <span>
+                                                                    {move || {
+                                                                        if music_purge_running.get() {
+                                                                            "Purging…"
+                                                                        } else {
+                                                                            "Purge cache"
+                                                                        }
+                                                                    }}
+                                                                </span>
+                                                            </button>
+                                                            <button
+                                                                type="button"
+                                                                class="af-v2-btn af-v2-btn--sm"
+                                                                aria-busy=move || music_canary_running.get().to_string()
+                                                                disabled=move || {
+                                                                    music_canary_running.get()
+                                                                        || music_purge_running.get()
+                                                                        || !music_health.with(|h| h.as_ref().is_some_and(|h| h.base.enabled))
+                                                                }
+                                                                on:click=move |_| run_music_canary()
+                                                            >
+                                                                <Icon name=IconName::Activity class="af-icon--sm" />
+                                                                <span>
+                                                                    {move || {
+                                                                        if music_canary_running.get() {
+                                                                            "Running canary…"
+                                                                        } else {
+                                                                            "Run music canary"
+                                                                        }
+                                                                    }}
+                                                                </span>
+                                                            </button>
+                                                        </div>
+                                                    </div>
+
+                                                    {move || music_health_error.get().map(|err| view! {
+                                                        <Callout tone="bad" title="Could not load Music engine health" body=err />
+                                                    })}
+
+                                                    {move || {
+                                                        if !music_health_loaded.get() {
+                                                            return view! {
+                                                                <div class="mh-ops-kpis" aria-busy="true" aria-label="Loading Music engine health">
+                                                                    {(0..4).map(|_| view! { <div class="af-v2-skeleton mh-skeleton--tile" /> }).collect_view()}
+                                                                </div>
+                                                            }
+                                                            .into_any();
+                                                        }
+                                                        view! {
+                                                            <div class="mh-ops-kpis">
+                                                                <KpiTile label="Music state" value=state_val meta=state_meta tone=state_tone dot=true />
+                                                                <KpiTile label="Song cache" value=songs_val meta=songs_meta tone=songs_tone dot=true />
+                                                                <KpiTile label="Metadata cache" value=kv_val meta=kv_meta />
+                                                                <KpiTile label="Last canary" value=canary_val meta=canary_meta tone=canary_tone dot=true />
+                                                            </div>
+
+                                                            {move || {
+                                                                music_health
+                                                                    .get()
+                                                                    .map(|h| render_music_engine_facts(h, tube_health.get()))
+                                                            }}
                                                         }
                                                         .into_any()
                                                     }}
@@ -4792,5 +5374,86 @@ mod tests {
             tube_access_toast("Ana", false),
             "YouTube turned off for Ana."
         );
+    }
+
+    #[test]
+    fn music_engine_card_helpers_handle_status_caches_clients_and_diagnostics() {
+        assert_eq!(audit_action_label("music_canary_run"), "Music canary run");
+        assert_eq!(
+            audit_action_label("music_cache_purged"),
+            "Music cache purged"
+        );
+
+        assert_eq!(format_cache_bytes(0), "0 B");
+        assert_eq!(format_cache_bytes(512), "512 B");
+        assert_eq!(format_cache_bytes(2048), "2.0 KB");
+        assert_eq!(format_cache_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_cache_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+
+        // Tolerates minimal base MusicAdminHealthResponse payload.
+        let base_json = serde_json::json!({
+            "enabled": true,
+            "demo_mode": false,
+            "song_cache_enabled": true,
+            "song_cache_max_mb": 512,
+            "song_cache_used_bytes": 1048576,
+            "song_cache_entries": 4,
+            "last_canary_at": "2026-12-22T18:00:00Z",
+            "last_canary_ok": true,
+            "last_canary_error": null
+        });
+        let base_only: MusicAdminHealthPayload =
+            serde_json::from_value(base_json).expect("decode base health");
+        assert_eq!(music_engine_status(&base_only), ("Enabled", "ok"));
+        assert_eq!(music_song_cache_status(&base_only), ("On", "ok"));
+        assert!(base_only.clients.is_empty());
+
+        // Falls back to YouTube health snapshot for web_remix and android_music.
+        let mut tube = tube_health(true, false);
+        tube.clients = vec![
+            TubeClientHealthEntry {
+                client: "visionos".to_string(),
+                healthy: true,
+                ..Default::default()
+            },
+            TubeClientHealthEntry {
+                client: "android_music".to_string(),
+                healthy: true,
+                ..Default::default()
+            },
+            TubeClientHealthEntry {
+                client: "web_remix".to_string(),
+                healthy: false,
+                backoff_until: Some("2026-12-22T18:10:00Z".to_string()),
+                consecutive_failures: 2,
+                trips: 1,
+                last_error: Some("429 rate limited".to_string()),
+                ..Default::default()
+            },
+        ];
+        let clients = music_engine_clients(&base_only, Some(&tube));
+        let names: Vec<&str> = clients.iter().map(|c| c.client.as_str()).collect();
+        assert_eq!(names, vec!["web_remix", "android_music"]);
+
+        // Extended payload with canary failure + player pressure produces clear diagnostic rows.
+        let mut failing = base_only;
+        failing.base.last_canary_ok = Some(false);
+        failing.base.last_canary_error = Some("search timed out".to_string());
+        failing.player_under_pressure = true;
+        let rows = music_engine_diag_rows(&failing, &clients);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].1, "canary");
+        assert_eq!(rows[1].1, "player");
+        assert_eq!(rows[2].1, "web_remix");
+        assert!(rows[2].2.contains("trip #1"));
+
+        // Disabled and demo status labels.
+        let mut demo = MusicAdminHealthPayload::default();
+        demo.base.enabled = true;
+        demo.base.demo_mode = true;
+        assert_eq!(music_engine_status(&demo), ("Demo", "accent"));
+        assert_eq!(music_song_cache_status(&demo), ("Off", "neutral"));
+        demo.base.enabled = false;
+        assert_eq!(music_engine_status(&demo), ("Disabled", "neutral"));
     }
 }

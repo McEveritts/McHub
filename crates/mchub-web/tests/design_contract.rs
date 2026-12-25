@@ -794,12 +794,12 @@ fn vendored_shaka_player_and_license_exist() {
 
 #[test]
 fn tube_bridge_js_is_strict_csp_safe() {
-    let path = web_manifest_dir().join("js/tube-bridge.js");
+    let path = web_manifest_dir().join("js/youtube-bridge.js");
     let raw = fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
     assert!(
         !raw.trim().is_empty(),
-        "crates/mchub-web/js/tube-bridge.js must not be empty"
+        "crates/mchub-web/js/youtube-bridge.js must not be empty"
     );
     let code = strip_js_comments(&raw);
     for needle in [
@@ -818,7 +818,32 @@ fn tube_bridge_js_is_strict_csp_safe() {
     ] {
         assert!(
             !code.contains(needle),
-            "crates/mchub-web/js/tube-bridge.js must not contain `{needle}`"
+            "crates/mchub-web/js/youtube-bridge.js must not contain `{needle}`"
+        );
+    }
+}
+
+#[test]
+fn music_bridge_js_is_strict_csp_safe() {
+    let path = web_manifest_dir().join("js/music-bridge.js");
+    let raw = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+    assert!(
+        !raw.trim().is_empty(),
+        "crates/mchub-web/js/music-bridge.js must not be empty"
+    );
+    let code = strip_js_comments(&raw);
+    for needle in [
+        "eval(",
+        "new Function",
+        "setAttribute(\"style\"",
+        "setAttribute('style'",
+        ".cssText",
+        "innerHTML",
+    ] {
+        assert!(
+            !code.contains(needle),
+            "crates/mchub-web/js/music-bridge.js must not contain `{needle}`"
         );
     }
 }
@@ -834,7 +859,7 @@ fn tube_bridge_separates_the_ranges_of_a_stream() {
     };
     let server = read("crates/mchub-server/src/tube/proxy.rs");
     assert!(server.contains("const STREAM_ROUTE_PREFIX: &str = \"/api/hub/tube/s\";"));
-    let bridge = strip_js_comments(&read("crates/mchub-web/js/tube-bridge.js"));
+    let bridge = strip_js_comments(&read("crates/mchub-web/js/youtube-bridge.js"));
     assert!(bridge.contains("const STREAM_PATH = \"/api/hub/tube/s/\";"));
     let filter = bridge
         .split_once("registerRequestFilter(")

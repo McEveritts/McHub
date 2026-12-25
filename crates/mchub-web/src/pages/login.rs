@@ -63,6 +63,7 @@ pub fn LoginPage() -> impl IntoView {
                     ctx.session_expired_notice.set(None);
                     ctx.account_deleted_notice.set(None);
                     ctx.session.set(Some(sess));
+                    crate::announce_sign_in();
                     ctx.auth_loading.set(false);
                     let _ = submitting.try_set(false);
 

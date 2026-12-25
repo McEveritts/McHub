@@ -104,7 +104,9 @@ impl IntoResponse for ApiError {
             } if status.is_server_error()
                 && !matches!(
                     status,
-                    StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+                    StatusCode::BAD_GATEWAY
+                        | StatusCode::SERVICE_UNAVAILABLE
+                        | StatusCode::NOT_IMPLEMENTED
                 ) =>
             {
                 tracing::error!(error = %message, code = %code, "Internal server error");

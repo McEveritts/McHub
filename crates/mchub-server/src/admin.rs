@@ -85,6 +85,12 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/tube/reset", post(reset_tube_breakers))
         .route("/tube/users", get(list_tube_users))
         .route("/tube/users/{user_id}", patch(update_tube_user_access))
+        .route("/music/health", get(crate::music::admin::health_handler))
+        .route("/music/canary", post(crate::music::admin::canary_handler))
+        .route(
+            "/music/cache/purge",
+            post(crate::music::admin::cache_purge_handler),
+        )
         .nest("/updates", crate::updater::api_router())
         .nest("/s3-backups", crate::s3_ops::router())
 }
@@ -1040,13 +1046,7 @@ async fn update_tube_user_access(
 
     state.tube.auth_cache.evict_user(&user_id);
     if !enabled {
-        for room in state.tube.party.leave_all_rooms(&user_id) {
-            crate::tube::party::TubePartyHub::broadcast_room_state_to(
-                &state.chat,
-                &room,
-                &[user_id.as_str()],
-            );
-        }
+        state.leave_all_media_parties_and_broadcast(&user_id);
     }
     state.chat.send_to_user(
         &user_id,
@@ -1057,6 +1057,12 @@ async fn update_tube_user_access(
                 demo_mode: state.config.demo_mode,
                 max_height: state.config.tube.max_height,
             },
+        },
+    );
+    state.chat.send_to_user(
+        &user_id,
+        WsServerEvent::MusicStatusUpdated {
+            music: state.music.status_for_user(enabled),
         },
     );
 

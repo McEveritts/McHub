@@ -3580,6 +3580,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                         MediaKind::Movie => "e.g. Dune: Part Two",
                                                         MediaKind::LiveTv => "e.g. Local News HD",
                                                         MediaKind::YouTube => "e.g. Video title or YouTube ID",
+                                                        MediaKind::Music => "e.g. Song, album, or artist",
                                                         MediaKind::General | MediaKind::Unknown => "e.g. Subtitle downloads or login",
                                                     }
                                                     maxlength=MAX_MEDIA_TITLE_CHARS as i64
@@ -3721,6 +3722,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                         MediaKind::LiveTv => "Channel number / time (optional)",
                                                         MediaKind::Movie => "Where in the movie? (optional)",
                                                         MediaKind::YouTube => "Video timestamp or client (optional)",
+                                                        MediaKind::Music => "Track timestamp or playlist (optional)",
                                                         MediaKind::General | MediaKind::Unknown => "Area / detail (optional)",
                                                     }}
                                                 </label>
@@ -3733,6 +3735,7 @@ pub fn IssuesPage() -> impl IntoView {
                                                         MediaKind::LiveTv => "e.g. Ch 7.1 at 8:00 PM",
                                                         MediaKind::Movie => "e.g. Around 42 minutes in",
                                                         MediaKind::YouTube => "e.g. 04:15 · Buffering or SponsorBlock",
+                                                        MediaKind::Music => "e.g. 01:30 · Lyrics or playback skip",
                                                         MediaKind::General | MediaKind::Unknown => "e.g. Home screen or subtitle settings",
                                                     }
                                                     maxlength=MAX_MEDIA_DETAIL_CHARS as i64
@@ -4190,6 +4193,7 @@ pub fn IssuesPage() -> impl IntoView {
                                             MediaKind::LiveTv => "Channel / time",
                                             MediaKind::Movie => "Where in the movie",
                                             MediaKind::YouTube => "Video detail",
+                                            MediaKind::Music => "Music detail",
                                             MediaKind::General | MediaKind::Unknown => "Area",
                                         };
                                         let description = issue.description.trim().to_string();

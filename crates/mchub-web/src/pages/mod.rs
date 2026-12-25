@@ -5,6 +5,7 @@ pub mod home;
 pub mod issues;
 pub mod library;
 pub mod login;
+pub mod music;
 pub mod requests;
 pub mod tube;
 pub mod tube_import;

@@ -934,4 +934,20 @@ fn migration_v5_to_latest_adds_channel_columns_and_backfills_seeded_channels() {
     assert_eq!(created.slug, "4k-releases");
     assert_eq!(created.sort_order, 4);
     assert_eq!(created.created_by.as_deref(), Some("admin-1"));
+
+    // The Music channel is added once; what an admin made of it afterwards stays.
+    db.ensure_music_channel().expect("add the Music channel");
+    let (music, _) = db
+        .update_channel("music", Some("Songs"), None, None, Some(true))
+        .expect("rename and archive the Music channel");
+    assert_eq!(music.icon, "music");
+    db.ensure_music_channel().expect("start again");
+    let channels = db.list_all_channels().expect("list channels again");
+    assert_eq!(channels.len(), 5);
+    let music = channels
+        .iter()
+        .find(|c| c.slug == "music")
+        .expect("the Music channel");
+    assert_eq!(music.name, "Songs");
+    assert!(music.archived_at.is_some());
 }

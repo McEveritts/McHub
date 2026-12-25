@@ -160,6 +160,12 @@ async fn run_server() -> anyhow::Result<()> {
             mchub_server::tube::pot_helper::run_pot_helper,
         ),
         spawn_worker(
+            "Music mood prep",
+            &state,
+            &shutdown_rx,
+            mchub_server::music::personal::run_daily_mood_prep_scheduler,
+        ),
+        spawn_worker(
             "update checker",
             &state,
             &shutdown_rx,

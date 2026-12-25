@@ -786,6 +786,7 @@ pub struct TubeUiContext {
     elements: StoredValue<Option<(HtmlVideoElement, HtmlAudioElement)>, LocalStorage>,
     pub(crate) shaka: StoredValue<ShakaSlot, LocalStorage>,
     media_session: StoredValue<Option<TubeMediaSession>, LocalStorage>,
+    playback_lease: StoredValue<Option<crate::playback_arbiter::MediaSessionLease>, LocalStorage>,
     pub(super) primed: StoredValue<Option<Primed>, LocalStorage>,
     sb_timer: StoredValue<Option<Timeout>, LocalStorage>,
     toast_timer: StoredValue<Option<Timeout>, LocalStorage>,
@@ -813,9 +814,7 @@ impl TubeUiContext {
         }
         self.stop_timers();
         self.media_pause();
-        if let Some(session) = self.media_session.try_update_value(Option::take).flatten() {
-            session.clear();
-        }
+        self.clear_media_session_if_owned();
         let _ = self.fetch_seq.try_update_value(|s| *s = s.wrapping_add(1));
         self.drop_lookahead();
         let _ = self.playing.try_set(false);
@@ -1095,6 +1094,54 @@ impl TubeUiContext {
             .unwrap_or_else(|| self.device_prefs.with_untracked(|p| p.playback_rate))
     }
 
+    pub(crate) fn claim_playback(&self) -> crate::playback_arbiter::MediaSessionLease {
+        if let Some(existing) = self
+            .playback_lease
+            .try_with_value(|slot| {
+                slot.clone()
+                    .filter(crate::playback_arbiter::MediaSessionLease::is_current)
+            })
+            .flatten()
+        {
+            return existing;
+        }
+        let lease = crate::playback_arbiter::playback_arbiter()
+            .claim(crate::playback_arbiter::PlayerSource::Tube);
+        let _ = self.playback_lease.try_set_value(Some(lease.clone()));
+        lease
+    }
+
+    /// Takes playback ownership when the element starts playing. If Music or Jellyfin used
+    /// `navigator.mediaSession` in between, their handlers are still registered there, so
+    /// ownership alone is not enough: YouTube's own metadata and handlers go back too.
+    fn resume_playback_ownership(&self) {
+        if self.owns_media_session() {
+            return;
+        }
+        let _ = self.claim_playback();
+        if let Some(bundle) = self.watch.try_get_untracked().flatten() {
+            crate::tube::player_host::install_media_session(*self, &bundle);
+        }
+    }
+
+    pub(crate) fn owns_media_session(&self) -> bool {
+        self.playback_lease
+            .try_with_value(|slot| {
+                slot.as_ref()
+                    .is_some_and(crate::playback_arbiter::MediaSessionLease::is_current)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn clear_media_session_if_owned(&self) {
+        if let Some(session) = self.media_session.try_update_value(Option::take).flatten() {
+            session.clear();
+        }
+        if let Some(lease) = self.playback_lease.try_update_value(Option::take).flatten() {
+            lease.release_and_clear(bridge::clear_tube_media_session);
+        }
+    }
+
     pub(crate) fn install_media_session(&self, session: TubeMediaSession) {
         // The new session already replaced the browser handlers; replacing the slot drops
         // any previous session's closures without calling `clear()`.
@@ -1131,6 +1178,7 @@ impl TubeUiContext {
         let Some(media) = self.media() else {
             return;
         };
+        self.resume_playback_ownership();
         if media.paused() {
             self.return_to_window();
         }
@@ -1549,9 +1597,7 @@ impl TubeUiContext {
             let _ = audio.remove_attribute("src");
             audio.load();
         }
-        if let Some(session) = self.media_session.try_update_value(Option::take).flatten() {
-            session.clear();
-        }
+        self.clear_media_session_if_owned();
         self.video_id.set(None);
         self.settle();
         self.load_state.set(TubeLoadState::Idle);
@@ -1657,7 +1703,10 @@ impl TubeUiContext {
         set_if_changed(self.current_time, t);
         self.sb_evaluate(false);
         let view = self.live.get_untracked();
-        if t.floor() != previous.floor() && !view.is_some_and(|v| v.on_air) {
+        if t.floor() != previous.floor()
+            && self.owns_media_session()
+            && !view.is_some_and(|v| v.on_air)
+        {
             let d = self.duration.get_untracked();
             if d.is_finite() && d > 0.0 {
                 let t = view.map_or(t, |v| v.elapsed(t));
@@ -1681,6 +1730,7 @@ impl TubeUiContext {
     }
 
     pub(crate) fn on_play_event(&self) {
+        self.resume_playback_ownership();
         set_if_changed(self.playing, true);
         set_if_changed(self.buffering, false);
         self.on_playback_moves();
@@ -2600,10 +2650,12 @@ impl TubeUiContext {
     }
 }
 
+/// Creates the YouTube player context and provides it to everything below.
+///
+/// Always a new one: the shell is rebuilt at every sign-in, and after a sign-out without a page
+/// reload `use_context` still finds the previous session's context, whose signals are disposed.
+/// Pages that only want the shell's context use [`tube_ctx`].
 pub fn provide_tube_context() -> TubeUiContext {
-    if let Some(existing) = use_context::<TubeUiContext>() {
-        return existing;
-    }
     let device_prefs = TubeDevicePrefs::load();
     let ctx = TubeUiContext {
         mode: RwSignal::new(TubePlayerMode::Off),
@@ -2673,6 +2725,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         elements: StoredValue::new_local(None),
         shaka: StoredValue::new_local(ShakaSlot::Unattached),
         media_session: StoredValue::new_local(None),
+        playback_lease: StoredValue::new_local(None),
         primed: StoredValue::new_local(None),
         sb_timer: StoredValue::new_local(None),
         toast_timer: StoredValue::new_local(None),
