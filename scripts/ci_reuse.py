@@ -59,8 +59,10 @@ DOCUMENTS = (
     ".env.example",
     ".github/",
     ".gitlab/",
+    "AGENTS.md",
     "ARCHITECTURE.md",
     "CHANGELOG.md",
+    "CLAUDE.md",
     "CODE_OF_CONDUCT.md",
     "CONTRIBUTING.md",
     "Dockerfile",
@@ -383,7 +385,11 @@ class CommandTest(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.enterContext(contextlib.chdir(folder.name))
-        self.enterContext(mock.patch.dict(os.environ, self.ENV))
+        self.enterContext(mock.patch.dict(os.environ))
+        # A Git hook sets GIT_DIR. With it, the commits below would land in the real repository.
+        for name in [name for name in os.environ if name.startswith("GIT_")]:
+            del os.environ[name]
+        os.environ.update(self.ENV)
         long_ago = datetime.min.replace(tzinfo=timezone.utc)
         self.enterContext(mock.patch(f"{__name__}.tools_changed_at", return_value=long_ago))
         git("init", "--quiet")
