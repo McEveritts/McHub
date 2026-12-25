@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - nightly
+    # GitLab creates every tag and mirrors it here. The push to nightly already builds its nightly tag.
     tags:
       - "v*"
       - "!v*-nightly.*"
@@ -40,6 +41,7 @@ jobs:
   resolve:
     name: Resolve release metadata
     runs-on: ubuntu-latest
+    timeout-minutes: 195
     outputs:
       publish: ${{ steps.meta.outputs.publish }}
       channel: ${{ steps.meta.outputs.channel }}
@@ -48,7 +50,6 @@ jobs:
       git_sha: ${{ steps.meta.outputs.git_sha }}
       built_at: ${{ steps.meta.outputs.built_at }}
       source_ref: ${{ steps.meta.outputs.source_ref }}
-      sync_nightly: ${{ steps.meta.outputs.sync_nightly }}
       is_highest_stable: ${{ steps.meta.outputs.is_highest_stable }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       is_rebuild: ${{ steps.meta.outputs.is_rebuild }}
@@ -66,8 +67,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           SOURCE_REF: ${{ github.ref }}
           HEAD_SHA: ${{ github.sha }}
-          RUN_NUMBER: ${{ github.run_number }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
           INPUT_MODE: ${{ inputs.mode }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
@@ -82,9 +81,12 @@ jobs:
           import re
           import subprocess
           import sys
+          import time
           import tomllib
 
           STABLE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+          NIGHTLY_RELEASE_RE = re.compile(STABLE_TAG_RE.pattern[:-1] + r"-nightly\.([1-9][0-9]*)\.([1-9][0-9]*)$")
+          NIGHTLY_TAG_WAIT_SECONDS = 10800
           STABLE_VER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
           NIGHTLY_TAG_RE = re.compile(r"^v.*-nightly\.")
 
@@ -132,12 +134,33 @@ jobs:
                   fail(f"Invalid [workspace.package].version in Cargo.toml at {sha}: {version!r}")
               return version
 
-          def compute_nightly_tag(sha: str, run_number: str, run_attempt: str) -> str:
-              base = read_workspace_version(sha)
-              major, minor, patch = (int(part) for part in base.split("."))
-              while ref_exists(f"refs/tags/v{major}.{minor}.{patch}"):
-                  patch += 1
-              return f"v{major}.{minor}.{patch}-nightly.{run_number}.{run_attempt}"
+          def wait_for_nightly_tag(sha: str) -> str:
+              """Return GitLab's nightly tag for this commit, or "" when nightly moved on without one.
+
+              The nightly-tag job in .gitlab-ci.yml names every nightly. The mirror brings its tag here
+              shortly after the branch, or later when the GitLab runner is busy.
+              """
+              deadline = time.monotonic() + NIGHTLY_TAG_WAIT_SECONDS
+              while True:
+                  proc = git("ls-remote", "origin", "refs/heads/nightly", "refs/tags/v*-nightly.*", check=False)
+                  refs = [line.split("\t") for line in proc.stdout.splitlines()]
+                  tags = [
+                      (tuple(int(part) for part in m.groups()), tag)
+                      for commit, ref in refs
+                      if commit == sha
+                      and (m := NIGHTLY_RELEASE_RE.match(tag := ref.removeprefix("refs/tags/").removesuffix("^{}")))
+                  ]
+                  if tags:
+                      return max(tags)[1]
+                  if proc.returncode == 0 and [sha, "refs/heads/nightly"] not in refs:
+                      return ""
+                  if time.monotonic() >= deadline:
+                      fail(
+                          f"GitLab has no nightly tag for {sha}. Check the nightly-tag job in the GitLab "
+                          "pipeline for this commit, then re-run this workflow."
+                      )
+                  print(f"Waiting for GitLab's nightly tag for {sha}.", flush=True)
+                  time.sleep(15)
 
           def append_summary(markdown: str) -> None:
               summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
@@ -148,8 +171,6 @@ jobs:
           event_name = os.environ["EVENT_NAME"]
           source_ref = os.environ["SOURCE_REF"]
           head_sha = os.environ["HEAD_SHA"]
-          run_number = os.environ["RUN_NUMBER"]
-          run_attempt = os.environ["RUN_ATTEMPT"]
           input_mode = os.environ.get("INPUT_MODE", "").strip()
           input_tag = os.environ.get("INPUT_TAG", "").strip()
           built_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -158,7 +179,6 @@ jobs:
           channel = "nightly"
           release_tag = ""
           git_sha = head_sha
-          sync_nightly = False
           is_highest_stable = False
           prerelease = True
           is_rebuild = False
@@ -195,39 +215,20 @@ jobs:
                   is_highest_stable = compute_is_highest_stable(tag)
 
           elif event_name == "push" and source_ref == "refs/heads/nightly":
-              publish = True
-              channel = "nightly"
-              release_tag = compute_nightly_tag(git_sha, run_number, run_attempt)
-              prerelease = True
+              release_tag = wait_for_nightly_tag(git_sha)
+              publish = bool(release_tag)
+              if not publish:
+                  print(f"::notice::nightly has moved on from {git_sha}; the newer commit gets the build.")
 
           elif event_name == "push" and source_ref == "refs/heads/main":
-              if (not ref_exists("refs/remotes/origin/nightly")) or is_ancestor(
-                  "refs/remotes/origin/nightly", git_sha
-              ):
-                  publish = True
-                  channel = "nightly"
-                  release_tag = compute_nightly_tag(git_sha, run_number, run_attempt)
-                  sync_nightly = True
-                  prerelease = True
-              else:
-                  msg = (
-                      "Branch `origin/nightly` has commits that are not in `main`; "
-                      "skipping automatic nightly release and fast-forward sync from `main`. "
-                      "Merge `main` into `nightly` to publish a combined nightly build."
-                  )
-                  print(f"::warning::{msg}")
-                  append_summary(f"### Nightly Release Skipped\n\n{msg}\n")
+              print("::notice::Checks only. GitLab moves nightly up to main, and that push builds the nightly.")
 
           elif event_name == "workflow_dispatch":
               if input_mode == "nightly":
-                  if not source_ref.startswith("refs/heads/"):
-                      fail(
-                          f"Manual nightly dispatch must target a branch ref (got {source_ref!r})."
-                      )
-                  publish = True
-                  channel = "nightly"
-                  release_tag = compute_nightly_tag(git_sha, run_number, run_attempt)
-                  prerelease = True
+                  if source_ref != "refs/heads/nightly":
+                      fail(f"Manual nightly dispatch must run on the nightly branch (got {source_ref!r}).")
+                  release_tag = wait_for_nightly_tag(git_sha)
+                  publish = bool(release_tag)
               elif input_mode == "rebuild-stable":
                   if not input_tag:
                       fail("Input 'tag' is required when mode=rebuild-stable.")
@@ -266,7 +267,6 @@ jobs:
               "git_sha": git_sha,
               "built_at": built_at,
               "source_ref": source_ref,
-              "sync_nightly": str(sync_nightly).lower(),
               "is_highest_stable": str(is_highest_stable).lower(),
               "prerelease": str(prerelease).lower(),
               "is_rebuild": str(is_rebuild).lower(),
@@ -283,7 +283,7 @@ jobs:
   ci:
     name: Run CI checks
     needs: resolve
-    if: needs.resolve.outputs.publish == 'true' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly'
+    if: needs.resolve.outputs.publish == 'true' || github.ref == 'refs/heads/main'
     permissions:
       contents: read
       checks: write
@@ -880,7 +880,7 @@ jobs:
             --jq '"Published release \(.tag_name) (id=\(.id), make_latest='"${LATEST_FLAG}"'): \(.html_url)"'
 
   # Release gate: must stay free of publishing steps, so that a build that cannot start
-  # leaves no release, draft, nightly tag or container image behind.
+  # leaves no release, draft or container image behind.
   boot-test:
     name: Boot-test container images
     needs: [resolve, build-linux]
@@ -1146,33 +1146,14 @@ jobs:
             type=gha,scope=container-amd64
             type=gha,scope=container-arm64
 
-  sync-and-prune:
-    name: Sync nightly branch & prune old nightlies
+  prune:
+    name: Prune old nightlies
     needs: [resolve, github-release]
     if: always() && needs.github-release.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Checkout repository for nightly fast-forward
-        if: needs.resolve.outputs.sync_nightly == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          token: ${{ github.token }}
-
-      - name: Fast-forward nightly branch to main commit
-        if: needs.resolve.outputs.sync_nightly == 'true'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          GIT_SHA: ${{ needs.resolve.outputs.git_sha }}
-        run: |
-          set -euo pipefail
-          if ! git push origin "${GIT_SHA}:refs/heads/nightly"; then
-            echo "::warning::Failed to fast-forward branch nightly to ${GIT_SHA} (non-fast-forward or branch updated concurrently). Merge main into nightly manually."
-          fi
-
       - name: Prune stale draft and excess published nightly releases
         shell: bash
         env:
@@ -1244,12 +1225,13 @@ jobs:
                   published_nightlies.append((key, tag))
 
           published_nightlies.sort(key=lambda item: item[0], reverse=True)
+          # Keep the tags: GitLab owns them, and its mirror would only push them back.
           for _, tag in published_nightlies[KEEP_COUNT:]:
               if tag == current_tag:
                   continue
               print(f"Pruning old nightly release {tag}")
               res = subprocess.run(
-                  ["gh", "release", "delete", tag, "--yes", "--cleanup-tag"],
+                  ["gh", "release", "delete", tag, "--yes"],
                   text=True,
                   capture_output=True,
               )

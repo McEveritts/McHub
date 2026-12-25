@@ -1,7 +1,12 @@
 workflow:
+  auto_cancel:
+    # A newer push still cancels the checks of an older one, but never nightly-tag.
+    on_new_commit: interruptible
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "web"'
+    # Always run for nightly, also while a merge request from nightly is open: nightly-tag needs it.
+    - if: '$CI_COMMIT_BRANCH == "nightly"'
     - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
       when: never
     - if: '$CI_COMMIT_BRANCH == "main" || $CI_COMMIT_BRANCH == "nightly"'
@@ -28,6 +33,25 @@ variables:
         export RUSTC_WRAPPER="$(command -v sccache)"
       fi
 
+# Every nightly gets its version here. The push mirror copies the tag to GitHub, where
+# .github/workflows/release.yml waits for it, then builds and publishes it.
+# Needs "Allow Git push requests to the repository" (Settings > CI/CD > Job token permissions).
+nightly-tag:
+  stage: verify
+  needs: []
+  interruptible: false
+  resource_group: nightly-tag
+  retry: 1
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && ($CI_COMMIT_BRANCH == "nightly" || $CI_COMMIT_BRANCH == "main")'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $CI_COMMIT_BRANCH == "nightly"'
+      when: manual
+      allow_failure: true
+  script:
+    - python3 scripts/ci/nightly_tag.py
+
 lint-and-test:
   stage: verify
   <<: *rust_env
@@ -44,6 +68,7 @@ wasm-and-dist:
   <<: *rust_env
   script:
     - python3 scripts/check_wasm_size.py --self-test
+    - python3 scripts/ci/nightly_tag.py --self-test
     - cargo check --locked -p mchub-web --target wasm32-unknown-unknown
     - cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
     - trunk build --release
