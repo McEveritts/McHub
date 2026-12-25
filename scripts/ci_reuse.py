@@ -138,6 +138,16 @@ def commits_with_same_files(job: str) -> list[str]:
     return [commit for commit in history if of(commit) == wanted]
 
 
+def installed_browsers() -> list[Path]:
+    # Playwright's own rule: this variable, or a folder in the user's cache when it is not set.
+    folder = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    browsers = Path(folder) if folder else Path.home() / ".cache/ms-playwright"
+    installed = sorted(browsers.glob("chromium*/INSTALLATION_COMPLETE"))
+    if not installed:
+        raise Unproven(f"no Chromium in {browsers}")
+    return installed
+
+
 def tools_changed_at(job: str) -> datetime:
     """When the newest of the tools this job uses was installed or replaced."""
     files = []
@@ -154,11 +164,7 @@ def tools_changed_at(job: str) -> datetime:
     )
     files += [sysroot / "bin/rustc", sysroot / "lib/rustlib/components"]
     if job == "browser-smoke":
-        browsers = Path(os.environ["PLAYWRIGHT_BROWSERS_PATH"])
-        installed = sorted(browsers.glob("chromium*/INSTALLATION_COMPLETE"))
-        if not installed:
-            raise Unproven(f"no Chromium in {browsers}")
-        files += installed
+        files += installed_browsers()
     return datetime.fromtimestamp(max(file.stat().st_ctime for file in files), timezone.utc)
 
 
@@ -401,6 +407,35 @@ class FindPassTest(unittest.TestCase):
                 "lint-and-test", ["c"] * 50, fetch, this_pipeline=9, runner=5, not_before=self.SINCE
             )
         self.assertEqual(fetch.call_count, MAX_LOOKUPS)
+
+
+class InstalledBrowsersTest(unittest.TestCase):
+    def setUp(self) -> None:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": folder.name}))
+        os.environ.pop("PLAYWRIGHT_BROWSERS_PATH", None)
+
+    def install(self, browsers: str) -> Path:
+        done = self.home / browsers / "chromium-1/INSTALLATION_COMPLETE"
+        done.parent.mkdir(parents=True)
+        done.touch()
+        return done
+
+    def test_a_runner_that_does_not_set_the_folder_uses_the_default_one(self) -> None:
+        default = self.install(".cache/ms-playwright")
+        self.assertEqual(installed_browsers(), [default])
+
+    def test_the_folder_that_is_set_wins(self) -> None:
+        self.install(".cache/ms-playwright")
+        chosen = self.install("elsewhere")
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(self.home / "elsewhere")
+        self.assertEqual(installed_browsers(), [chosen])
+
+    def test_without_a_browser_nothing_is_proven(self) -> None:
+        with self.assertRaises(Unproven):
+            installed_browsers()
 
 
 class CommandTest(unittest.TestCase):
