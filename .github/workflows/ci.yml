@@ -62,7 +62,7 @@ jobs:
         run: cargo test --locked
 
       - name: Run AetherFlow UI v2 design contract tests
-        run: cargo test --locked -p mchub-web --test design_contract
+        run: cargo test --locked -p mchub-design
 
       - name: Run mchub-web library unit tests
         run: cargo test --locked -p mchub-web --lib

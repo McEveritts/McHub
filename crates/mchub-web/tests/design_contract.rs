@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 mod startup_scripts;
 
 fn web_manifest_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    // The mchub-design crate runs this file too.
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../mchub-web")
 }
 
 fn repo_root() -> PathBuf {

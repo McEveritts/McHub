@@ -1,0 +1,17 @@
+[package]
+name = "mchub-design"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Runs the design contract without compiling the web app."
+
+# The contract only reads text files. As a test of mchub-web, Cargo first compiles that whole crate
+# for the host: many minutes for a test of a few seconds.
+[[test]]
+name = "design_contract"
+path = "../mchub-web/tests/design_contract.rs"
+
+[dev-dependencies]
+rquickjs.workspace = true
+serde_json.workspace = true

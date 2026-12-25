@@ -5,11 +5,13 @@ members = [
     "crates/mchub-youtube",
     "crates/mchub-server",
     "crates/mchub-web",
+    "crates/mchub-design",
 ]
 default-members = [
     "crates/mchub-models",
     "crates/mchub-youtube",
     "crates/mchub-server",
+    "crates/mchub-design",
 ]
 
 [workspace.package]
