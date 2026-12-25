@@ -18,7 +18,7 @@ This cache is the only thing checkouts should share. Give each its own `target` 
 
 ## Boxed Views in Checks of the Web App
 
-Most of the time in `mchub-web` goes into the very long types that Leptos builds from `view!`. For `check`, `clippy` and `test` of `mchub-web` alone, the script sets `RUSTFLAGS="--cfg erase_components"`, the switch Leptos has for development builds, and views become boxed values with short types. Bundles and `--release` builds never get it, and it is left out when you set `RUSTFLAGS` yourself.
+Most of the time in `mchub-web` goes into the very long types that Leptos builds from `view!`. For `check`, `clippy` and `test` of `mchub-web` alone, the script sets `RUSTFLAGS="--cfg erase_components"`, the switch Leptos has for development builds, and views become boxed values with short types. A `cargo check` after an edit then took 69 instead of 347 seconds of CPU time (measured once). Bundles and `--release` builds never get it, and it is left out when you set `RUSTFLAGS` yourself.
 
 One difference matters: a check through `lean.py` can pass while the release build fails, because two branches of different view types compile with boxed views and not without them. CI catches that, since it also builds the release bundle. To be sure before you push, run `cargo check -p mchub-web --target wasm32-unknown-unknown` without the script.
 
