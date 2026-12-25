@@ -22,7 +22,7 @@ The public GitHub copy of the repository already runs [`ci.yml`](../.github/work
 Installed for the user that runs the jobs:
 
 - `rustup` ([`rust-toolchain.toml`](../rust-toolchain.toml) picks the version), `trunk`, `cargo-deny`, `cargo-audit`
-- `git`, Python 3, `brotli`, a C compiler, Node.js 22.13 or newer
+- `git`, Python 3.11 or newer, `brotli`, a C compiler, Node.js 22.13 or newer
 - Playwright's Chromium for the `browser-smoke` job: `npx playwright install chromium` in `e2e/`, again after each Playwright update
 - `sccache` (optional; the jobs use it when it is there)
 
