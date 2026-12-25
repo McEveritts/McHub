@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable
@@ -49,8 +50,10 @@ ALREADY_PASSED = 42
 RUN_THE_JOB = 1
 
 MAX_AGE_DAYS = 7
-# A job that stops early takes seconds, and the real work takes minutes.
-SHORTEST_REAL_RUN = 60
+# A job that did the work took at least this many seconds; the shortest one on record took 157. A job
+# that stops early takes its checkout (34 s at most so far) plus this script, which .gitlab-ci.yml
+# stops after 45 s.
+SHORTEST_REAL_RUN = 120
 # How far to look: commits in the history, and how many of those to ask GitLab about.
 MAX_COMMITS = 100
 MAX_LOOKUPS = 8
@@ -95,7 +98,8 @@ RUST_TOOLS = ("cargo", "cc", "ld", "python3")
 TOOLS = {
     "lint-and-test": (*RUST_TOOLS, "git", "node", "npm"),
     "wasm-and-dist": (*RUST_TOOLS, "trunk", "brotli"),
-    "browser-smoke": (*RUST_TOOLS, "node", "npm"),
+    # It opens the app that Trunk built, so a new Trunk needs a new browser test.
+    "browser-smoke": (*RUST_TOOLS, "trunk", "brotli", "node", "npm"),
 }
 
 
@@ -207,12 +211,30 @@ def fetch_from_gitlab(path: str, **query: str) -> list[dict]:
         return json.load(response)
 
 
+def refusals(pipeline: int, commit: str) -> list[str]:
+    """What GitLab does not let this job read.
+
+    Asked first, because the search below only reads a job list when it finds an older pipeline.
+    Without this, a missing permission could look like "no earlier pass" for a long time.
+    """
+    problems = []
+    for path, query in (("pipelines", {"sha": commit}), (f"pipelines/{pipeline}/jobs", {})):
+        try:
+            fetch_from_gitlab(path, **query)
+        except urllib.error.HTTPError as err:
+            answer = err.read(300).decode(errors="replace")
+            problems.append(f"{path} gave {err.code} {answer}")
+    return problems
+
+
 def check(job: str) -> dict:
     env = os.environ
     if job not in NOT_READ:
         raise Unproven("this job always runs")
     if not counts({"source": env["CI_PIPELINE_SOURCE"], "ref": env["CI_COMMIT_REF_NAME"]}):
         raise Unproven("this pipeline was started by hand")
+    if problems := refusals(int(env["CI_PIPELINE_ID"]), env["CI_COMMIT_SHA"]):
+        raise Unproven("GitLab refused to answer: " + "; ".join(problems))
     oldest = datetime.now(timezone.utc) - timedelta(days=MAX_AGE_DAYS)
 
     def earlier_pass(name: str) -> dict:
@@ -288,6 +310,12 @@ class FingerprintTest(unittest.TestCase):
             for path in (".gitlab-ci.yml", "scripts/ci_reuse.py", "rust-toolchain.toml"):
                 self.assertTrue(is_read(path, job), f"{job} {path}")
 
+    def test_a_job_that_stops_early_is_never_taken_for_a_real_run(self) -> None:
+        ci = (Path(__file__).resolve().parents[1] / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        limits = re.findall(r"timeout (\d+) python3 scripts/ci_reuse\.py", ci)
+        self.assertEqual(len(limits), 1)
+        self.assertLessEqual(int(limits[0]) + 60, SHORTEST_REAL_RUN)
+
     def test_no_crate_or_browser_test_opens_an_unread_file(self) -> None:
         root = Path(__file__).resolve().parents[1]
         names = "|".join(re.escape(entry) for entry in DOCUMENTS)
@@ -360,6 +388,7 @@ class FindPassTest(unittest.TestCase):
             {"runner": {"id": 6}},
             {"runner": None},
             {"duration": 9.5},  # stopped early itself
+            {"duration": 80},  # the same on a busy machine
             {"duration": None},
             {"started_at": "2026-01-01T00:00:00.000Z"},  # before the tools changed
         ):
@@ -381,6 +410,7 @@ class CommandTest(unittest.TestCase):
         "CI_PIPELINE_SOURCE": "push",
         "CI_COMMIT_REF_NAME": "nightly",
         "CI_PIPELINE_ID": "9",
+        "CI_COMMIT_SHA": "bbb",
         "CI_RUNNER_ID": "5",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_AUTHOR_NAME": "t",
@@ -453,6 +483,16 @@ class CommandTest(unittest.TestCase):
 
     def test_jobs_that_are_not_listed_always_run(self) -> None:
         self.assertEqual(self.run_for("cargo-deny")[0], RUN_THE_JOB)
+
+    def test_a_refusal_runs_the_job_and_names_each_call(self) -> None:
+        def refuse(path: str, **query: str) -> list[dict]:
+            raise urllib.error.HTTPError(path, 403, "Forbidden", {}, io.BytesIO(b"no permission"))
+
+        with mock.patch(f"{__name__}.fetch_from_gitlab", refuse):
+            code, output = self.run_for("lint-and-test")
+        self.assertEqual(code, RUN_THE_JOB)
+        self.assertIn("pipelines gave 403 no permission", output)
+        self.assertIn("pipelines/9/jobs gave 403 no permission", output)
 
     def test_any_error_runs_the_job(self) -> None:
         with mock.patch(f"{__name__}.fetch_from_gitlab", side_effect=OSError("no network")):
