@@ -85,7 +85,7 @@ trunk build --release
 python3 scripts/check_wasm_size.py
 ```
 
-To run only what your change needs, use `scripts/lean.py changed`. It also works in front of a single command, such as `scripts/lean.py cargo test -p mchub-server`: it then shares compiled crates between your checkouts and waits its turn when other builds already fill the machine. [`docs/BUILDING.md`](docs/BUILDING.md) explains it.
+To run only what your change needs, use `scripts/lean.py changed`. It also works in front of a single command, such as `scripts/lean.py cargo test -p mchub-server`: the build then waits its turn when others already fill the machine. [`docs/BUILDING.md`](docs/BUILDING.md) explains it.
 
 The size limits are in [`scripts/wasm-size-limits.json`](scripts/wasm-size-limits.json). If your change makes the web app bigger on purpose, raise them in the same pull request and say what the extra size is for.
 

@@ -7,18 +7,14 @@
     scripts/lean.py slots                        # who is building now, and who waits
     scripts/lean.py --self-test                  # tests this script, no build needed
 
-It needs only Python and the usual toolchain. When they are there, it also uses:
-
-- sccache: compiled crates are shared between checkouts and git worktrees.
-- a build budget: every build started this way, in any checkout of the same user, takes a part of
-  the machine's CPUs and memory, and waits when there is none left. A build that ends or is killed
-  gives its part back. docs/BUILDING.md describes the files.
+It needs only Python and the usual toolchain. Every build started this way, in any checkout of the
+same user, takes a part of the machine's CPUs and memory, and waits when there is none left. A build
+that ends or is killed gives its part back. docs/BUILDING.md explains this and describes the files.
 
 Settings (environment):
   BUILD_SLOTS_DIR   folder of the budget; "off" turns the budget off
   BUILD_SLOTS_WAIT  longest wait for a place, in seconds (default 1200)
   CARGO_BUILD_JOBS  compile jobs at once; without it the script chooses
-  LEAN_SCCACHE      0 turns sccache off
 
 The exit code is the one of the command, 75 when there was not enough memory for it in time, or
 2 for wrong use.
@@ -31,7 +27,6 @@ import contextlib
 import os
 import re
 import shlex
-import shutil
 import signal
 import subprocess
 import sys
@@ -408,55 +403,6 @@ def check_commands(crates: set[str], files: list[str] | None) -> list[list[str]]
 # --- Running it ----------------------------------------------------------------------------------
 
 
-def sccache_env(environ) -> dict[str, str]:
-    """Settings that let every checkout share compiled crates. Empty when sccache is not usable."""
-    if environ.get("LEAN_SCCACHE") == "0" or "RUSTC_WRAPPER" in environ:
-        return {}
-    program = shutil.which("sccache", path=environ.get("PATH"))
-    if not program:
-        return {}
-    env = {
-        "RUSTC_WRAPPER": program,
-        # Two checkouts at different paths get the same key ...
-        "SCCACHE_BASEDIRS_GIT_ROOT": "true",
-        # ... except crates that keep their own path in the result.
-        "SCCACHE_BASEDIRS_VERBATIM_ENV_DEPS": "CARGO_MANIFEST_DIR,CARGO_MANIFEST_PATH",
-        "SCCACHE_CACHE_PROC_MACROS": "1",
-        "SCCACHE_ALLOW_INCREMENTAL": "1",
-        # Compile in this process tree, not in the server, so that our priority and limits apply.
-        "SCCACHE_CLIENT_SIDE": "1",
-        "SCCACHE_IGNORE_SERVER_IO_ERROR": "1",
-    }
-    config = Path(environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "sccache" / "config"
-    if not any(name.startswith("SCCACHE_") for name in environ) and not config.exists():
-        # An sccache server keeps the folder and size of whoever started it. So use a server of our
-        # own, which everybody starts with the same settings. It ends by itself when idle.
-        cache = Path(environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "mchub-build"
-        with contextlib.suppress(OSError):
-            cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-        env["SCCACHE_DIR"] = str(cache / "sccache")
-        env["SCCACHE_CACHE_SIZE"] = "20G"
-        env["SCCACHE_SERVER_UDS"] = str(cache / "sccache.sock")
-    try:
-        start = subprocess.run(
-            [program, "--start-server"],
-            env={**environ, **env},
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        # "Address in use": it already runs.
-        usable = start.returncode == 0 or "in use" in start.stdout + start.stderr
-    except (OSError, subprocess.TimeoutExpired):
-        usable = False
-    if not usable:
-        say("sccache does not answer; building without it")
-        return {}
-    return env
-
-
 ENDING = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if os.name == "posix"]
 
 
@@ -599,7 +545,7 @@ def execute(commands: list[list[str]], loud: bool = False) -> int:
                     return EXIT_NO_ROOM
                 except OSError as err:
                     say(f"no build budget: {err}")
-            env = {**os.environ, **sccache_env(os.environ), "BUILD_SLOTS_HELD": "1"}
+            env = {**os.environ, "BUILD_SLOTS_HELD": "1"}
             env.setdefault("CARGO_BUILD_JOBS", str(jobs))
             env.setdefault("RUST_TEST_THREADS", str(jobs))
             first = 0
@@ -906,7 +852,6 @@ class RunTest(unittest.TestCase):
             **os.environ,
             "BUILD_SLOTS_DIR": str(self.folder / "slots"),
             "XDG_CONFIG_HOME": str(self.folder),
-            "LEAN_SCCACHE": "0",
             **environ,
         }
         env.pop("BUILD_SLOTS_HELD", None)
@@ -984,27 +929,6 @@ class RunTest(unittest.TestCase):
                 return
             time.sleep(0.05)
         self.fail(f"process {pid} still runs")
-
-    def test_builds_without_a_usable_sccache(self) -> None:
-        with contextlib.redirect_stderr(None):
-            self.assertEqual(sccache_env({"PATH": str(self.folder)}), {})
-            self.script("sccache", "exit 1")
-            environ = {"PATH": str(self.folder), "XDG_CACHE_HOME": str(self.folder)}
-            self.assertEqual(sccache_env(environ), {})
-
-    def test_every_checkout_uses_one_sccache_server(self) -> None:
-        self.script("sccache", "exit 0")
-        environ = {
-            "PATH": str(self.folder),
-            "XDG_CACHE_HOME": str(self.folder / "cache"),
-            "XDG_CONFIG_HOME": str(self.folder),
-        }
-        env = sccache_env(environ)
-        self.assertEqual(env["SCCACHE_DIR"], str(self.folder / "cache/mchub-build/sccache"))
-        self.assertEqual(env["SCCACHE_SERVER_UDS"], str(self.folder / "cache/mchub-build/sccache.sock"))
-        # Whoever has their own sccache settings keeps them.
-        self.assertNotIn("SCCACHE_DIR", sccache_env({**environ, "SCCACHE_BUCKET": "mine"}))
-        self.assertEqual(sccache_env({**environ, "RUSTC_WRAPPER": "other"}), {})
 
 
 def self_test() -> int:

@@ -1,6 +1,6 @@
 # Building with Less Work
 
-`scripts/lean.py` runs a build or test command so that it repeats less work and leaves room for other builds on the same machine. It is optional: every command in [`CONTRIBUTING.md`](../CONTRIBUTING.md) also works without it, and it works on a machine that has only the usual toolchain.
+`scripts/lean.py` runs a build or test command with cheaper settings where that is safe, and leaves room for other builds on the same machine. It is optional: every command in [`CONTRIBUTING.md`](../CONTRIBUTING.md) also works without it, and it works on a machine that has only the usual toolchain.
 
 ```bash
 scripts/lean.py cargo test -p mchub-server   # put it in front of any cargo or trunk command
@@ -8,13 +8,9 @@ scripts/lean.py changed                      # format, Clippy and tests for the 
 scripts/lean.py slots                        # who is building now, and who waits
 ```
 
-## The Shared Cache
+## One Target Folder per Checkout
 
-With [sccache](https://github.com/mozilla/sccache) 0.23 or newer on the `PATH`, compiled crates are kept in `~/.cache/mchub-build` and used by every checkout and git worktree, whatever its path. The script starts its own sccache server there, because a server keeps the folder and size of whoever started it. The server ends when it has been idle for ten minutes.
-
-If you already set `RUSTC_WRAPPER`, any `SCCACHE_*` variable, or an sccache configuration file, your settings stay as they are. `LEAN_SCCACHE=0` turns the cache off, and deleting the folder is always safe.
-
-This cache is the only thing checkouts should share. Give each its own `target` folder: Cargo decides by path inside the repository and file time what is up to date, so with a shared folder it can run a program that was built from the other checkout.
+Never point two checkouts at the same `target` folder. Cargo decides by path inside the repository and by file time what is up to date, so it can run a program that was built from the other checkout. `sccache` does not replace a shared folder here: for debug builds it saved less than a tenth of the CPU time, because it runs the compiler once for every hit to list the sources.
 
 ## Boxed Views in Checks of the Web App
 
