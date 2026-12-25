@@ -50,6 +50,7 @@ SQLite upgrades automatically from schema v15 to v18 (`MIN_READER_SCHEMA_VERSION
 - **Lists no longer wait for DeArrow**: With community titles on, feeds, search and channel pages appear at once and the titles follow a moment later. Reopening a search, channel, playlist or comment page within a few minutes does not ask YouTube again.
 - **Smaller and sharper**: Lists are compressed, thumbnails are sent as WebP where the browser supports it, and large cards use a sharper picture on high-density screens.
 - **Tested releases**: Releases are now published only after the built containers have been started and answered a health check.
+- **Cheaper checks for contributors**: CI no longer repeats a job that already passed on the same files, and the design contract, the web app checks and the server tests need far less computing time. `scripts/lean.py` runs only the checks a change needs and keeps several builds on one machine from overloading it. See `docs/BUILDING.md`, and `docs/BUILD_CAPACITY.md` for adding a CI runner.
 - **Operations guide**: It now matches the current settings, database upgrades, backups and `systemd` install.
 - **Docker image**: The image built from `Dockerfile` uses the current Debian base.
 - **Browser tests**: Sign-in, the main pages, playback, the TV guide, Discuss and admin-only pages are now tested in a real browser on every merge request.

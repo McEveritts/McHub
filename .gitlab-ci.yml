@@ -25,6 +25,15 @@ variables:
   CARGO_TERM_COLOR: "always"
   CARGO_INCREMENTAL: "0"
 
+# First step of the long jobs. Ends the job as passed when GitLab's records show that the same job
+# already passed on the same files, for example in the merge request that was just merged. Any
+# other outcome, including an error in the script, runs the job. "Run pipeline" always runs it all.
+.skip_if_already_passed: &skip_if_already_passed
+  - |
+    status=0
+    timeout 45 python3 scripts/ci_reuse.py "$CI_JOB_NAME" || status=$?
+    if [ "$status" -eq 42 ]; then exit 0; fi
+
 .rust_env: &rust_env
   before_script:
     - ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
@@ -52,25 +61,36 @@ nightly-tag:
   script:
     - python3 scripts/ci/nightly_tag.py
 
+# On a busy runner the long jobs can take more than the usual hour. Ending them there throws the work
+# away and starts it again.
 lint-and-test:
   stage: verify
+  timeout: 2h
   <<: *rust_env
   script:
+    - *skip_if_already_passed
+    - python3 scripts/ci_reuse.py --self-test
+    - python3 scripts/lean.py --self-test
     - cargo fmt --all -- --check
     - cargo clippy --locked --all-targets -- -D warnings
     - scripts/build_pot_helper.sh target/pot-provider
     - MCHUB_TEST_POT_HELPER_DIR="${CI_PROJECT_DIR}/target/pot-provider" cargo test --locked
-    - cargo test --locked -p mchub-web --test design_contract
-    - cargo test --locked -p mchub-web --lib
+    # `cargo test` above also ran the design contract (crate mchub-design). The switch is explained
+    # in wasm-and-dist, which builds the web app without it.
+    - RUSTFLAGS="--cfg erase_components" cargo test --locked -p mchub-web --lib
 
 wasm-and-dist:
   stage: verify
+  timeout: 2h
   <<: *rust_env
   script:
+    - *skip_if_already_passed
     - python3 scripts/check_wasm_size.py --self-test
     - python3 scripts/ci/nightly_tag.py --self-test
-    - cargo check --locked -p mchub-web --target wasm32-unknown-unknown
-    - cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+    # No separate `cargo check`: Clippy reports the same errors, and Trunk compiles the app again.
+    # `erase_components` makes Leptos use simpler view types, which halves the work of this step. It
+    # can hide a mismatch between view types, so Trunk has to build without it, as it does below.
+    - RUSTFLAGS="--cfg erase_components" cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
     - trunk build --release
     - test -f dist/index.html
     - python3 scripts/check_wasm_size.py
@@ -80,13 +100,17 @@ wasm-and-dist:
       - dist/
     expire_in: 7 days
 
+# The two audits take seconds and need nothing from the other jobs, so they do not wait for them.
+# They always run: new advisories appear without any change here.
 cargo-deny:
   stage: audit
+  needs: []
   script:
     - cargo deny check advisories bans licenses sources
 
 security-audit:
   stage: audit
+  needs: []
   allow_failure: true
   script:
     - cargo audit
@@ -94,10 +118,17 @@ security-audit:
 # Opens the built app in a real browser against a demo-mode server. See e2e/README.md.
 browser-smoke:
   stage: verify
+  timeout: 2h
   <<: *rust_env
   needs:
     - wasm-and-dist
   script:
+    - *skip_if_already_passed
+    # Also here, because lint-and-test skips when only the browser tests changed.
+    - python3 scripts/ci_reuse.py --self-test
+    # A wasm-and-dist that stopped early leaves no app. This job then normally stops early too, but
+    # not when GitLab fails to answer it.
+    - test -f dist/index.html || trunk build --release
     - cargo build --locked -p mchub-server
     - cd e2e
     - npm ci --ignore-scripts --no-audit --no-fund

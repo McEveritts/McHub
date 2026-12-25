@@ -184,10 +184,11 @@ For the full security model, trusted-proxy handling, rate limits, and private vu
 - [`crates/mchub-models`](crates/mchub-models) — Shared `serde` DTOs, validation bounds, and canonical enums for native and `wasm32-unknown-unknown`.
 - [`crates/mchub-server`](crates/mchub-server) — Axum 0.8 backend, bundled SQLite (`rusqlite` WAL), AES-256-GCM vault, Jellyfin & Seerr v3+ clients, native player proxy, SyncPlay rooms, WebSocket broker, backup/S3 engine, and internal updater.
 - [`crates/mchub-web`](crates/mchub-web) — Leptos 0.8 CSR WebAssembly SPA styled via [`styles/mchub.css`](styles/mchub.css).
+- [`crates/mchub-design`](crates/mchub-design) — Runs the design-contract tests of `mchub-web` without compiling it.
 - [`site/`](site) — Static AetherFlow UI v2 GitHub Pages project site deployed by [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
 - [`deploy/`](deploy) — Hardened `systemd` unit and Caddy/Nginx reverse-proxy examples.
 - [`helpers/pot-provider/`](helpers/pot-provider) — Build recipe for the PO-token helper shipped in the Linux release archives.
-- [`scripts/`](scripts) — `build.sh`, `dev.sh`, `build_pot_helper.sh`, `finalize_dist.py`, `stage_pages.sh`, and reproducible player vendor scripts.
+- [`scripts/`](scripts) — `build.sh`, `dev.sh`, `lean.py` (builds with less work, see [`docs/BUILDING.md`](docs/BUILDING.md)), `build_pot_helper.sh`, `finalize_dist.py`, `stage_pages.sh`, and reproducible player vendor scripts.
 
 ### Local Checks
 
@@ -197,8 +198,8 @@ Run the workspace test, lint, and design-contract suite before opening a pull re
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo test -p mchub-web --test design_contract
-cargo check -p mchub-web --target wasm32-unknown-unknown
+cargo test -p mchub-web --lib
+cargo clippy -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
 ```
 
 See [Contributing Guide](CONTRIBUTING.md) for toolchain setup and the mechanically enforced AetherFlow UI v2 design contract.

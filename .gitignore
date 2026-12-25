@@ -13,3 +13,6 @@ master.key
 *.sqlite-wal
 *.sqlite-shm
 .DS_Store
+
+# Python
+__pycache__/

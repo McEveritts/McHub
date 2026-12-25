@@ -5,11 +5,13 @@ members = [
     "crates/mchub-youtube",
     "crates/mchub-server",
     "crates/mchub-web",
+    "crates/mchub-design",
 ]
 default-members = [
     "crates/mchub-models",
     "crates/mchub-youtube",
     "crates/mchub-server",
+    "crates/mchub-design",
 ]
 
 [workspace.package]
@@ -145,6 +147,13 @@ web-sys = { version = "0.3", features = [
     "DomRectReadOnly",
     "console",
 ] }
+
+# The key derivation is slow on purpose, and more than ten times slower when it is not optimised.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
 
 [profile.release]
 opt-level = 3
