@@ -14,6 +14,12 @@ With [sccache](https://github.com/mozilla/sccache) 0.23 or newer on the `PATH`, 
 
 If you already set `RUSTC_WRAPPER`, any `SCCACHE_*` variable, or an sccache configuration file, your settings stay as they are. `LEAN_SCCACHE=0` turns the cache off, and deleting the folder is always safe.
 
+## Boxed Views in Checks of the Web App
+
+Most of the time in `mchub-web` goes into the very long types that Leptos builds from `view!`. For `check`, `clippy` and `test` of `mchub-web` alone, the script sets `RUSTFLAGS="--cfg erase_components"`, the switch Leptos has for development builds, and views become boxed values with short types. Bundles and `--release` builds never get it, and it is left out when you set `RUSTFLAGS` yourself.
+
+One difference matters: a check through `lean.py` can pass while the release build fails, because two branches of different view types compile with boxed views and not without them. CI catches that, since it also builds the release bundle. To be sure before you push, run `cargo check -p mchub-web --target wasm32-unknown-unknown` without the script.
+
 ## The Build Budget
 
 Builds started through the script, in any checkout of the same user, share the machine's CPUs and memory. A build takes up to a third of the CPUs (all of them on a machine with eight or fewer). When too little is left, it waits in line, at most 20 minutes (`BUILD_SLOTS_WAIT`, in seconds). After that it starts with few jobs if only CPUs are missing, and stops with exit code 75 if memory is missing. A build that ends, fails or is killed gives its part back by itself. `BUILD_SLOTS_DIR=off` turns the budget off.

@@ -460,6 +460,26 @@ def sccache_env(environ) -> dict[str, str]:
 ENDING = [getattr(signal, name) for name in ("SIGINT", "SIGTERM", "SIGHUP") if os.name == "posix"]
 
 
+def web_env(command: list[str], environ) -> dict[str, str]:
+    """Faster checks and unit tests of the web app: `view!` then builds boxed instead of nested types.
+
+    Leptos made this switch for development builds. Never for a bundle, so not for trunk or --release.
+    """
+    text = f" {shlex.join(command)} "
+    packages = set(re.findall(r" (?:-p|--package)[ =]?([\w-]+)", text.partition(" -- ")[0]))
+    action = next((word for word in command[1:] if not word.startswith(("-", "+"))), "")
+    if (
+        Path(command[0]).stem != "cargo"
+        or action not in ("check", "c", "clippy", "test", "t", "nextest")
+        or packages != {"mchub-web"}
+        or re.search(r" (-r|--release|--profile)[ =]", text)
+        or "RUSTFLAGS" in environ
+        or "CARGO_ENCODED_RUSTFLAGS" in environ
+    ):
+        return {}
+    return {"RUSTFLAGS": "--cfg erase_components"}
+
+
 class Runner:
     """Runs commands one after another and passes signals on to all of their processes."""
 
@@ -587,7 +607,7 @@ def execute(commands: list[list[str]], loud: bool = False) -> int:
             for command in commands:
                 if loud:
                     say(f"$ {shlex.join(command)}")
-                code = runner.run(command, env)
+                code = runner.run(command, {**env, **web_env(command, env)})
                 if code:
                     first = first or code
                     failed.append(command)
@@ -912,6 +932,19 @@ class RunTest(unittest.TestCase):
             self.assertIsNone(memory_need(text.split(), 4), text)
         for text in ("cargo +stable test", "/usr/bin/cargo build", "trunk build --release", "npx playwright"):
             self.assertGreater(memory_need(text.split(), 4), 0, text)
+
+    def test_only_checks_and_tests_of_the_web_app_use_boxed_views(self) -> None:
+        for text in ("cargo test --locked -p mchub-web --lib", "cargo clippy --package=mchub-web -- -D warnings"):
+            self.assertEqual(web_env(text.split(), {}), {"RUSTFLAGS": "--cfg erase_components"}, text)
+            self.assertEqual(web_env(text.split(), {"RUSTFLAGS": ""}), {}, text)
+        for text in (
+            "trunk build --release",
+            "cargo build -p mchub-web",
+            "cargo test -p mchub-web --release",
+            "cargo test -p mchub-web -p mchub-server",
+            "cargo test",
+        ):
+            self.assertEqual(web_env(text.split(), {}), {}, text)
 
     def test_the_number_of_jobs_can_be_chosen(self) -> None:
         for text in ("cargo test -j 3", "cargo test -j3", "cargo test --jobs=3 -- --test-threads 9"):
