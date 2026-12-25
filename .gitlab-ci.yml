@@ -20,6 +20,15 @@ variables:
   CARGO_TERM_COLOR: "always"
   CARGO_INCREMENTAL: "0"
 
+# First step of the long jobs. Ends the job as passed when GitLab's records show that the same job
+# already passed on the same files, for example in the merge request that was just merged. Any
+# other outcome, including an error in the script, runs the job. "Run pipeline" always runs it all.
+.skip_if_already_passed: &skip_if_already_passed
+  - |
+    status=0
+    timeout 90 python3 scripts/ci_reuse.py "$CI_JOB_NAME" || status=$?
+    if [ "$status" -eq 42 ]; then exit 0; fi
+
 .rust_env: &rust_env
   before_script:
     - ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
@@ -32,6 +41,8 @@ lint-and-test:
   stage: verify
   <<: *rust_env
   script:
+    - *skip_if_already_passed
+    - python3 scripts/ci_reuse.py --self-test
     - cargo fmt --all -- --check
     - cargo clippy --locked --all-targets -- -D warnings
     - scripts/build_pot_helper.sh target/pot-provider
@@ -43,6 +54,7 @@ wasm-and-dist:
   stage: verify
   <<: *rust_env
   script:
+    - *skip_if_already_passed
     - python3 scripts/check_wasm_size.py --self-test
     # No separate `cargo check`: Clippy reports the same errors, and Trunk compiles the app again.
     - cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
@@ -77,6 +89,7 @@ browser-smoke:
   needs:
     - wasm-and-dist
   script:
+    - *skip_if_already_passed
     - cargo build --locked -p mchub-server
     - cd e2e
     - npm ci --ignore-scripts --no-audit --no-fund
