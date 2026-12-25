@@ -17,6 +17,8 @@ A pass counts only when all of this holds:
 - It ran for a merge request, or for a push to a protected branch. Runs started by hand never count
   and never skip: use "Run pipeline" to get a full run.
 - It ran on this runner, after the newest change to the tools it uses, in the last MAX_AGE_DAYS.
+- It did the work itself. A job that stopped early because of an older pass does not count, or such
+  jobs could vouch for each other for ever.
 
 GitLab cannot see a change to the runner's settings or to the project's CI/CD variables. After one
 of those, use "Run pipeline" as well.
@@ -47,6 +49,8 @@ ALREADY_PASSED = 42
 RUN_THE_JOB = 1
 
 MAX_AGE_DAYS = 7
+# A job that stops early takes seconds, and the real work takes minutes.
+SHORTEST_REAL_RUN = 60
 # How far to look: commits in the history, and how many of those to ask GitLab about.
 MAX_COMMITS = 100
 MAX_LOOKUPS = 8
@@ -165,6 +169,7 @@ def passed(entry: dict, job: str, runner: int, not_before: datetime) -> bool:
     return (
         entry["name"] == job
         and entry["status"] == "success"
+        and (entry["duration"] or 0) >= SHORTEST_REAL_RUN
         and (entry["runner"] or {}).get("id") == runner
         and datetime.fromisoformat(entry["started_at"]) > not_before
     )
@@ -313,6 +318,7 @@ class FindPassTest(unittest.TestCase):
         "name": "lint-and-test",
         "status": "success",
         "started_at": "2026-01-03T00:00:00.000Z",
+        "duration": 600.5,
         "runner": {"id": 5},
         "web_url": "https://gitlab.example/job",
     }
@@ -353,6 +359,8 @@ class FindPassTest(unittest.TestCase):
             {"status": "running"},
             {"runner": {"id": 6}},
             {"runner": None},
+            {"duration": 9.5},  # stopped early itself
+            {"duration": None},
             {"started_at": "2026-01-01T00:00:00.000Z"},  # before the tools changed
         ):
             self.assertFalse(self.proven(job=job), job)

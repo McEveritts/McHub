@@ -37,8 +37,11 @@ variables:
         export RUSTC_WRAPPER="$(command -v sccache)"
       fi
 
+# On a busy runner the two long jobs can take more than the usual hour. Ending them there throws the
+# work away and starts it again.
 lint-and-test:
   stage: verify
+  timeout: 2h
   <<: *rust_env
   script:
     - *skip_if_already_passed
@@ -54,6 +57,7 @@ lint-and-test:
 
 wasm-and-dist:
   stage: verify
+  timeout: 2h
   <<: *rust_env
   script:
     - *skip_if_already_passed
