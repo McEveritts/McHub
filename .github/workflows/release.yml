@@ -41,7 +41,7 @@ jobs:
   resolve:
     name: Resolve release metadata
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 195
     outputs:
       publish: ${{ steps.meta.outputs.publish }}
       channel: ${{ steps.meta.outputs.channel }}
@@ -86,7 +86,7 @@ jobs:
 
           STABLE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
           NIGHTLY_RELEASE_RE = re.compile(STABLE_TAG_RE.pattern[:-1] + r"-nightly\.([1-9][0-9]*)\.([1-9][0-9]*)$")
-          NIGHTLY_TAG_WAIT_SECONDS = 3600
+          NIGHTLY_TAG_WAIT_SECONDS = 10800
           STABLE_VER_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
           NIGHTLY_TAG_RE = re.compile(r"^v.*-nightly\.")
 
