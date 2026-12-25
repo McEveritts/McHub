@@ -87,6 +87,11 @@ wasm-and-dist:
     - *skip_if_already_passed
     - python3 scripts/check_wasm_size.py --self-test
     - python3 scripts/ci/nightly_tag.py --self-test
+    - python3 scripts/web_dist.py --self-test
+    - python3 scripts/finalize_dist.py --self-test
+    # Fails when a check in this file is no step of scripts/gate.py. This job reads every file that it
+    # looks at; lint-and-test would skip it after a change in e2e/.
+    - python3 scripts/gate.py --self-test table
     # No separate `cargo check`: Clippy reports the same errors, and Trunk compiles the app again.
     # `erase_components` makes Leptos use simpler view types, which halves the work of this step. It
     # can hide a mismatch between view types, so Trunk has to build without it, as it does below.
