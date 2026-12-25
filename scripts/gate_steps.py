@@ -28,6 +28,7 @@ STEPS = [
     dict(name="reuse-selftest", run="python3 scripts/ci_reuse.py --self-test",
          reads=["server", "web", "web tests", "browser tests"], tools=["python"]),
     dict(name="tag-selftest", run="python3 scripts/ci/nightly_tag.py --self-test", tools=["python"]),
+    dict(name="hook-selftest", run="python3 .claude/hooks/endless_wait.py --self-test", reads=["hooks"], tools=["python"]),
     # These two also read the public list of known problems, which changes without us: ask every day.
     dict(name="deny", run="cargo deny check advisories bans licenses sources", tools=["rust", "cargo-deny"], valid_days=1),
     dict(name="audit", run="cargo audit", tools=["rust", "cargo-audit"], valid_days=1, only_warns=True),
@@ -84,6 +85,7 @@ AREAS = {
     "web tests": ["crates/mchub-web/tests/"],
     "browser tests": ["e2e/"],
     "ci": [".gitlab-ci.yml"],
+    "hooks": [".claude/hooks/"],
     "read by no step": [
         "*.md", "*.log", "*.txt", "*.out", "*.png", "*.patch", "*.diff",  # at the top: often new and only notes
         "LICENSE", "docs/", "site/", "assets/", "deploy/", ".gitlab/", ".github/", ".claude/",
@@ -95,7 +97,7 @@ AREAS = {
 
 # The environment variables of this project that count, as the start of a pattern: the settings that the
 # server reads in CONFIG_FILE, and what its crates ask for when they are compiled.
-VARIABLES = ("MCHUB_|JELLYFIN_|JELLYSEERR_|SONARR_|RADARR_|TUBE_|SPONSORBLOCK_|DEARROW_|GITHUB_TOKEN|"
+VARIABLES = ("MCHUB_|MUSIC_|JELLYFIN_|JELLYSEERR_|SONARR_|RADARR_|TUBE_|SPONSORBLOCK_|DEARROW_|GITHUB_TOKEN|"
              "LEPTOS_|SERVER_FN_|DISABLE_SERVER_FN_|LIBSQLITE3_|SQLITE_|RING_|ICU4X_")
 CONFIG_FILE = "crates/mchub-server/src/config.rs"
 

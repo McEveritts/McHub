@@ -49,6 +49,8 @@ Demo accounts:
 
 Runs `trunk build --release` (producing `./dist/`) and `cargo build --release -p mchub-server` (producing `./target/release/mchub-server`).
 
+If you have not changed the web app, `python3 scripts/web_dist.py` puts the bundle that CI built into `dist/` in seconds. It needs `glab`, logged in to GitLab, and builds when CI has none.
+
 ### Iterating on Frontend Code
 
 When editing `crates/mchub-web/` or `styles/mchub.css`, use either:
@@ -85,11 +87,13 @@ trunk build --release
 python3 scripts/check_wasm_size.py
 ```
 
+`scripts/gate.py` runs all of these and the other checks of CI with one command. It shows the first failure at once and does not repeat what has passed on the same files.
+
 To run only what your change needs, use `scripts/lean.py changed`. It also works in front of a single command, such as `scripts/lean.py cargo test -p mchub-server`: the build then waits its turn when others already fill the machine. [`docs/BUILDING.md`](docs/BUILDING.md) explains it.
 
 The size limits are in [`scripts/wasm-size-limits.json`](scripts/wasm-size-limits.json). If your change makes the web app bigger on purpose, raise them in the same pull request and say what the extra size is for.
 
-CI also runs a short browser suite against a demo-mode server. It needs Node.js; [`e2e/README.md`](e2e/README.md) explains how to run it.
+CI also runs a short browser suite against a demo-mode server. It needs Node.js; [`e2e/README.md`](e2e/README.md) explains how to run it, how to check something once, and how to take pictures.
 
 To run these checks on another machine, see [`docs/BUILD_CAPACITY.md`](docs/BUILD_CAPACITY.md).
 

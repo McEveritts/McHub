@@ -15,7 +15,7 @@ They need Node.js 20.11 or newer. Nothing outside this folder depends on it.
 
 ```bash
 # From the repository root: build what the browser opens.
-trunk build --release                     # or unpack the dist/ artifact of a CI run
+python3 scripts/web_dist.py               # CI's web app if you have not changed it, else a build
 cargo build --locked -p mchub-server
 
 cd e2e

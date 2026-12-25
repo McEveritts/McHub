@@ -14,8 +14,8 @@ if [[ "${1:-}" == "--demo" ]]; then
 fi
 
 if [[ ! -f "${ROOT_DIR}/dist/index.html" ]]; then
-  echo "[mchub] ./dist/index.html missing — running trunk build first..."
-  trunk build --release
+  echo "[mchub] ./dist/index.html missing — getting the web app first..."
+  python3 scripts/web_dist.py
 fi
 
 exec cargo run --release -p mchub-server
