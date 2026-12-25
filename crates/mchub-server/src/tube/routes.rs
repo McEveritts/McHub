@@ -6,16 +6,22 @@
 //! manifest route, caption / HLS proxies and signed image URLs.
 
 use super::archive::{spawn_archive_job, ArchiveRunOptions};
-use super::dearrow::apply_branding_to_videos;
+use super::dearrow::{
+    apply_branding_to_videos, BrandingGaps, DeArrowBranding, DEARROW_MAX_LOOKUPS,
+};
+use super::extras::{self, Extras, EXTRAS_BUDGET};
 use super::filters::{annotate_watched, filter_search_items, filter_videos, CompiledTubeFilters};
+use super::pages::{self, page_key};
 use super::party::{normalize_party_code, TubePartyHub};
+use super::prefetch::prefetch_handler;
 use super::proxy::{
-    self, caption_proxy_url, format_stream_url, hls_proxy_url, load_prefs_or_default, map_yt_error,
+    self, caption_proxy_url, format_stream_url, load_prefs_or_default, map_yt_error,
 };
 use super::service::{blocking, TubeAuthUser};
 use super::signals::is_learning;
 use super::sponsorblock::{filter_segments, validate_submission};
-use super::{demo, feed, for_you, import_review};
+use super::warm::warm_start;
+use super::{demo, feed, for_you, images, import_review};
 use super::{now_unix, proxied_img_url, unix_to_iso, video_thumbnail_url};
 use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
@@ -27,27 +33,32 @@ use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use mchub_models::{
     is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_playlist_id, is_valid_yt_video_id,
-    SponsorSubmitRequest, SponsorVoteRequest, TubeArchiveJob, TubeArchiveRequest,
-    TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
-    TubeCommentsResponse, TubeCreatePlaylistRequest, TubeDeleteAllSubscriptionsResult,
-    TubeExportPayload, TubeFeedHealth, TubeFeedResponse, TubeHistoryResponse,
-    TubeImportHistoryRequest, TubeImportResult, TubeImportSubscriptionsRequest,
-    TubePartyControlRequest, TubePartyCreateRequest, TubePartyRoomState, TubePlaylistDetail,
-    TubePlaylistItemAddRequest, TubePlaylistItemReorderRequest, TubePlaylistKind,
-    TubePlaylistSummary, TubePrefs, TubePrefsEnvelope, TubeProgressRequest,
-    TubeRemotePlaylistDetail, TubeRemotePlaylistSummary, TubeResolveResponse, TubeSearchItem,
-    TubeSearchResponse, TubeSubscribeRequest, TubeSubscriptionBulkRequest,
-    TubeSubscriptionBulkResult, TubeSubscriptionItem, TubeSubscriptionRestoreRequest,
-    TubeSubscriptionRestoreResult, TubeSubscriptionSnapshot, TubeSuggestionsResponse,
-    TubeUpdatePlaylistRequest, TubeVideoKind, TubeVideoSummary, TubeWatchResponse, WsServerEvent,
-    TUBE_MAX_PREFS_BYTES, TUBE_MAX_SUBSCRIPTIONS,
+    SponsorSubmitRequest, SponsorVoteRequest, TubeArchiveJob, TubeArchiveRequest, TubeBranding,
+    TubeBrandingResponse, TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest,
+    TubeChannelSummary, TubeCommentsResponse, TubeCreatePlaylistRequest,
+    TubeDeleteAllSubscriptionsResult, TubeExportPayload, TubeFeedHealth, TubeFeedResponse,
+    TubeHistoryResponse, TubeImportHistoryRequest, TubeImportResult,
+    TubeImportSubscriptionsRequest, TubePartyControlRequest, TubePartyCreateRequest,
+    TubePartyRoomState, TubePlaylistDetail, TubePlaylistItemAddRequest,
+    TubePlaylistItemReorderRequest, TubePlaylistKind, TubePlaylistSummary, TubePrefs,
+    TubePrefsEnvelope, TubeProgressRequest, TubeRemotePlaylistDetail, TubeRemotePlaylistSummary,
+    TubeResolveResponse, TubeSearchItem, TubeSearchResponse, TubeSegmentsResponse,
+    TubeSubscribeRequest, TubeSubscriptionBulkRequest, TubeSubscriptionBulkResult,
+    TubeSubscriptionItem, TubeSubscriptionRestoreRequest, TubeSubscriptionRestoreResult,
+    TubeSubscriptionSnapshot, TubeSuggestionsResponse, TubeUpdatePlaylistRequest, TubeVideoKind,
+    TubeVideoSummary, TubeWatchHistoryItem, TubeWatchResponse, WsServerEvent, TUBE_MAX_PREFS_BYTES,
+    TUBE_MAX_SUBSCRIPTIONS,
 };
 use mchub_youtube::innertube::browse::{resolve_url_locally, LocalResolve};
-use mchub_youtube::MpdTextTrack;
+use mchub_youtube::{ExtractedWatch, Lane, MpdTextTrack, YouTubeError};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
+use tower_http::compression::predicate::SizeAbove;
+use tower_http::compression::CompressionLayer;
+use tower_http::CompressionLevel;
 
 type AppStateRef = State<Arc<AppState>>;
 
@@ -61,21 +72,34 @@ pub const MAX_PROGRESS_BODY_BYTES: usize = 16 * 1024;
 const MAX_QUERY_CHARS: usize = 200;
 const MAX_CURSOR_CHARS: usize = 8 * 1024;
 const MAX_URL_CHARS: usize = 2_048;
+const COMPRESS_FROM_BYTES: u64 = 1_024;
+/// How long `GET /branding` waits for lookups that are still running.
+const BRANDING_WAIT: Duration = Duration::from_secs(8);
 
 /// Builds the `/api/hub/tube` router (nested under `/api/hub`).
 pub fn api_router() -> Router<Arc<AppState>> {
     Router::new()
+        .merge(super::live::router())
+        .merge(super::hls::router())
         .route("/watch/{video_id}", get(watch_handler))
+        .route("/play/{video_id}", get(play_handler))
+        .route("/prefetch/{video_id}", post(prefetch_handler))
         .route("/watch/{video_id}/manifest.mpd", get(manifest_handler))
         .route("/s/{sealed}", get(proxy::stream_format_handler))
-        .route("/hls/{sealed}", get(proxy::hls_handler))
         .route("/captions/{video_id}/{lang}", get(proxy::captions_handler))
-        .route("/img/{kind}/{id}", get(proxy::image_handler))
+        .route("/img/{kind}/{id}", get(images::image_handler))
         .route("/demo-media/{video_id}", get(proxy::demo_media_handler))
         .route(
             "/demo-media/{video_id}/{asset}",
             get(proxy::demo_media_asset_handler),
         )
+        .merge(page_router())
+}
+
+/// What the pages around the video are made of. All of it is JSON, and lists shrink to a fifth.
+fn page_router() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/branding", get(branding_handler))
         .route("/comments/{video_id}", get(comments_handler))
         .route("/search", get(search_handler))
         .route("/suggestions", get(suggestions_handler))
@@ -189,13 +213,18 @@ pub fn api_router() -> Router<Arc<AppState>> {
             get(list_archive_handler).post(create_archive_handler),
         )
         .route("/archive/{job_id}", get(get_archive_handler))
+        .layer(
+            CompressionLayer::new()
+                .quality(CompressionLevel::Fastest)
+                .compress_when(SizeAbove::new(COMPRESS_FROM_BYTES)),
+        )
 }
 
 // =============================================================================================
 // Shared helpers
 // =============================================================================================
 
-fn require_video_id(video_id: &str) -> ApiResult<()> {
+pub(super) fn require_video_id(video_id: &str) -> ApiResult<()> {
     if is_valid_yt_video_id(video_id) {
         Ok(())
     } else {
@@ -317,19 +346,20 @@ fn sign_local_playlist_detail(crypto: &crate::crypto::Crypto, detail: &mut TubeP
     }
 }
 
-/// Fetches DeArrow branding for videos not yet cached (only when the viewer enabled it).
-async fn prefetch_branding(state: &Arc<AppState>, prefs: &TubePrefs, ids: &[String]) {
-    if state.config.demo_mode
-        || ids.is_empty()
-        || !(prefs.dearrow.titles || prefs.dearrow.thumbnails)
-    {
-        return;
+/// Has the community titles a list lacks looked up in the background. Returns the videos the page
+/// may ask `GET /branding` for in a moment.
+fn look_up_branding(state: &AppState, gaps: BrandingGaps) -> HashSet<String> {
+    if state.config.demo_mode || gaps.is_empty() {
+        return HashSet::new();
     }
-    state
-        .tube
-        .branding
-        .prefetch_dearrow(ids, &state.tube.cache)
-        .await;
+    let mut ids = gaps.missing;
+    ids.truncate(DEARROW_MAX_LOOKUPS);
+    let pending = ids.iter().cloned().collect();
+    ids.extend(gaps.stale);
+    match state.tube.branding.look_up(ids, &state.tube.cache) {
+        Some(_running) => pending,
+        None => HashSet::new(),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -352,31 +382,36 @@ pub(super) async fn postprocess_videos(
         return Ok((videos, 0));
     }
     let ids: Vec<String> = videos.iter().map(|v| v.video_id.clone()).collect();
-    prefetch_branding(state, prefs, &ids).await;
     let st = Arc::clone(state);
     let uid = user_id.to_string();
     let prefs = prefs.clone();
-    blocking(move || {
+    let ((mut videos, removed), gaps) = blocking(move || {
         let mut videos = videos;
         let watched = st.tube.account.get_watched_map(&uid, &ids)?;
-        apply_branding_to_videos(&mut videos, &prefs.dearrow, &st.tube.cache)?;
+        let gaps = apply_branding_to_videos(&mut videos, &prefs.dearrow, &st.tube.cache)?;
         for v in &mut videos {
             v.dearrow_thumbnail_url = v
                 .dearrow_thumbnail_url
                 .as_deref()
                 .and_then(|u| proxied_img_url(&st.crypto, u));
         }
-        match mode {
-            ListMode::Filter => Ok(filter_videos(videos, &watched, &compiled_filters(&prefs))),
+        let list = match mode {
+            ListMode::Filter => filter_videos(videos, &watched, &compiled_filters(&prefs)),
             ListMode::AnnotateOnly => {
                 for v in &mut videos {
                     annotate_watched(v, watched.get(&v.video_id));
                 }
-                Ok((videos, 0))
+                (videos, 0)
             }
-        }
+        };
+        Ok((list, gaps))
     })
-    .await
+    .await?;
+    let pending = look_up_branding(state, gaps);
+    for v in &mut videos {
+        v.branding_pending = pending.contains(&v.video_id);
+    }
+    Ok((videos, removed))
 }
 
 /// Branding, watched marks and filters for search results.
@@ -396,11 +431,10 @@ async fn postprocess_search_items(
             _ => None,
         })
         .collect();
-    prefetch_branding(state, prefs, &ids).await;
     let st = Arc::clone(state);
     let uid = user_id.to_string();
     let prefs = prefs.clone();
-    blocking(move || {
+    let ((mut items, removed), gaps) = blocking(move || {
         let mut items = items;
         let watched = st.tube.account.get_watched_map(&uid, &ids)?;
         if items
@@ -426,27 +460,96 @@ async fn postprocess_search_items(
                 _ => None,
             })
             .collect();
-        if apply_branding_to_videos(&mut videos, &prefs.dearrow, &st.tube.cache)? > 0 {
-            let mut branded = videos.into_iter();
-            for item in &mut items {
-                if let TubeSearchItem::Video(v) = item {
-                    if let Some(b) = branded.next() {
-                        v.dearrow_title = b.dearrow_title;
-                        v.dearrow_thumbnail_url = b
-                            .dearrow_thumbnail_url
-                            .as_deref()
-                            .and_then(|u| proxied_img_url(&st.crypto, u));
-                    }
+        let gaps = apply_branding_to_videos(&mut videos, &prefs.dearrow, &st.tube.cache)?;
+        let mut branded = videos.into_iter();
+        for item in &mut items {
+            if let TubeSearchItem::Video(v) = item {
+                if let Some(b) = branded.next() {
+                    v.dearrow_title = b.dearrow_title;
+                    v.dearrow_thumbnail_url = b
+                        .dearrow_thumbnail_url
+                        .as_deref()
+                        .and_then(|u| proxied_img_url(&st.crypto, u));
                 }
             }
         }
-        Ok(filter_search_items(
-            items,
-            &watched,
-            &compiled_filters(&prefs),
-        ))
+        let list = filter_search_items(items, &watched, &compiled_filters(&prefs));
+        Ok((list, gaps))
     })
-    .await
+    .await?;
+    let pending = look_up_branding(state, gaps);
+    for item in &mut items {
+        if let TubeSearchItem::Video(v) = item {
+            v.branding_pending = pending.contains(&v.video_id);
+        }
+    }
+    Ok((items, removed))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BrandingQuery {
+    #[serde(default)]
+    ids: Option<String>,
+}
+
+/// `GET /branding?ids=a,b,c`: community titles and thumbnails of videos a list called pending.
+/// Answers once their lookups are through, or with what is there after [`BRANDING_WAIT`].
+async fn branding_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Query(query): Query<BrandingQuery>,
+) -> ApiResult<Json<TubeBrandingResponse>> {
+    let mut videos = Vec::new();
+    for id in query.ids.as_deref().unwrap_or_default().split(',') {
+        require_video_id(id)?;
+        if videos.len() == DEARROW_MAX_LOOKUPS {
+            return Err(ApiError::BadRequest("Too many videos".into()));
+        }
+        videos.push(TubeVideoSummary {
+            video_id: id.to_string(),
+            ..Default::default()
+        });
+    }
+    if let Err(retry) = state.tube.branding_limiter.check_and_record(&auth.user_id) {
+        return Err(ApiError::TooManyRequests(format!(
+            "Too many lookups; try again in {retry}s"
+        )));
+    }
+    let prefs = load_prefs_or_default(&state, &auth.user_id).await;
+    let known = |mut videos: Vec<TubeVideoSummary>| {
+        let st = Arc::clone(&state);
+        let wanted = prefs.dearrow.clone();
+        blocking(move || {
+            let gaps = apply_branding_to_videos(&mut videos, &wanted, &st.tube.cache)?;
+            Ok((videos, gaps.missing))
+        })
+    };
+    let (mut videos, missing) = known(videos).await?;
+    if !missing.is_empty() && !state.config.demo_mode {
+        if let Some(lookup) = state.tube.branding.look_up(missing, &state.tube.cache) {
+            // Too late or not, whatever has been stored by then is worth showing.
+            let _ = tokio::time::timeout(BRANDING_WAIT, lookup).await;
+            videos = known(videos).await?.0;
+        }
+    }
+    let filters = compiled_filters(&prefs);
+    let items = videos
+        .into_iter()
+        .filter(|v| v.dearrow_title.is_some() || v.dearrow_thumbnail_url.is_some())
+        .map(|v| TubeBranding {
+            filtered: v
+                .dearrow_title
+                .as_deref()
+                .is_some_and(|title| filters.hides_title(title)),
+            thumbnail_url: v
+                .dearrow_thumbnail_url
+                .as_deref()
+                .and_then(|u| proxied_img_url(&state.crypto, u)),
+            title: v.dearrow_title,
+            video_id: v.video_id,
+        })
+        .collect();
+    Ok(Json(TubeBrandingResponse { items }))
 }
 
 // =============================================================================================
@@ -467,6 +570,25 @@ pub fn manifest_url(video_id: &str) -> String {
     format!("/api/hub/tube/watch/{video_id}/manifest.mpd")
 }
 
+/// Counts a video that has to be extracted against what one person may have extracted. Without
+/// it somebody could queue up so many that everybody else waits behind them.
+pub(super) fn admit_extraction(
+    state: &AppState,
+    user_id: &str,
+    video_id: &str,
+    refresh: bool,
+) -> ApiResult<()> {
+    let tube = &state.tube;
+    if !refresh && !tube.engine.needs_extraction(video_id) {
+        return Ok(());
+    }
+    let counted = tube.extraction_limiter.check_and_record(user_id);
+    counted.map_err(|secs| ApiError::RetryAfter {
+        secs,
+        message: format!("Too many videos; try again in {secs}s"),
+    })
+}
+
 async fn watch_handler(
     State(state): AppStateRef,
     auth: TubeAuthUser,
@@ -480,54 +602,110 @@ async fn watch_handler(
         chosen: !is_truthy(query.auto.as_deref()),
         forgets: state.tube.for_you.forgets(&auth.user_id),
     };
-    let (mut resp, tags) = if state.config.demo_mode {
-        (demo_watch_response(&state, &prefs, &video_id)?, Vec::new())
+    let (mut resp, tags, lookups) = if state.config.demo_mode {
+        (
+            demo_watch_response(&state, &prefs, &video_id)?,
+            Vec::new(),
+            None,
+        )
     } else {
-        live_watch_response(&state, &auth, &prefs, &video_id, refresh).await?
+        admit_extraction(&state, &auth.user_id, &video_id, refresh)?;
+        // Begun together with the extraction, so usually through by the time it is.
+        let lookups = extras::look_up(&state, &video_id, &prefs);
+        let engine = &state.tube.engine;
+        let watch = engine
+            .extract_watch(&video_id, refresh)
+            .await
+            .map_err(map_yt_error)?;
+        (
+            same_origin_response(&state, &auth.user_id, &watch),
+            watch.player.keywords.clone(),
+            Some((lookups, watch.player.duration_secs())),
+        )
     };
     // A refresh renews expired stream links for a video that is already open.
     if is_learning(&prefs) && !refresh {
         for_you::remember_opened(&state, &auth.user_id, opened, &resp, tags);
     }
 
-    // Related videos: same-origin images, DeArrow, watched marks, filters.
     let related = std::mem::take(&mut resp.related);
-    let (related, _) =
-        postprocess_videos(&state, &auth.user_id, &prefs, related, ListMode::Filter).await?;
-    (resp.related, resp.up_next_id) = if prefs.personalize {
-        for_you::personalize_related(&state, &auth.user_id, related).await
+    let extras = async {
+        match lookups {
+            Some((lookups, duration)) => Some((lookups.within(EXTRAS_BUDGET).await, duration)),
+            None => None,
+        }
+    };
+    let (related, page, extras) = tokio::join!(
+        related_for(&state, &auth.user_id, &prefs, related),
+        page_state(&state, &auth.user_id, &video_id, &resp.video.channel_id),
+        extras,
+    );
+    (resp.related, resp.up_next_id) = related?;
+    let page = page?;
+    resp.resume_secs = resume_secs(&prefs, page.watch_state.as_ref());
+    resp.subscribed = page.subscribed;
+    (resp.in_watch_later, resp.liked, resp.playlist_ids) = page.membership;
+    if let Some((extras, duration)) = extras {
+        let sponsor = extras.sponsor_lookup(&prefs, duration);
+        resp.sponsor_segments = sponsor.segments;
+        resp.ssai_suspected = sponsor.ssai_suspected;
+        resp.dislike_count = extras.dislikes;
+        resp.extras_pending = extras.pending;
+        if let Some(branding) = extras.branding {
+            extras::brand(&mut resp.video, branding, &prefs, &state.crypto);
+        }
+    }
+    Ok(Json(resp))
+}
+
+/// Related videos with same-origin images, DeArrow, watched marks, filters and this viewer's
+/// order, and the one to autoplay next.
+async fn related_for(
+    state: &Arc<AppState>,
+    user_id: &str,
+    prefs: &TubePrefs,
+    related: Vec<TubeVideoSummary>,
+) -> ApiResult<(Vec<TubeVideoSummary>, Option<String>)> {
+    let (related, _) = postprocess_videos(state, user_id, prefs, related, ListMode::Filter).await?;
+    Ok(if prefs.personalize {
+        for_you::personalize_related(state, user_id, related).await
     } else {
         (related, None)
-    };
-
-    // Viewer-specific state.
-    let st = Arc::clone(&state);
-    let uid = auth.user_id.clone();
-    let vid = video_id.clone();
-    let channel_id = resp.video.channel_id.clone();
-    let (watch_state, subscribed, membership) = blocking(move || {
-        let account = &st.tube.account;
-        let watch_state = account.get_watch_state(&uid, &vid)?;
-        let subscribed = if is_valid_yt_channel_id(&channel_id) {
-            account.is_subscribed(&uid, &channel_id)?
-        } else {
-            false
-        };
-        let membership = account.video_membership(&uid, &vid)?;
-        Ok((watch_state, subscribed, membership))
     })
-    .await?;
-    if prefs.resume_enabled {
-        resp.resume_secs = watch_state
-            .filter(|w| !w.completed && w.position_secs >= 5.0)
-            .map(|w| w.position_secs);
-    }
-    resp.subscribed = subscribed;
-    let (in_watch_later, liked, playlist_ids) = membership;
-    resp.in_watch_later = in_watch_later;
-    resp.liked = liked;
-    resp.playlist_ids = playlist_ids;
-    Ok(Json(resp))
+}
+
+/// What a viewer has to do with a video.
+struct PageState {
+    watch_state: Option<TubeWatchHistoryItem>,
+    subscribed: bool,
+    /// In "Watch later", liked, and the playlists it is in.
+    membership: (bool, bool, Vec<String>),
+}
+
+async fn page_state(
+    state: &Arc<AppState>,
+    user_id: &str,
+    video_id: &str,
+    channel_id: &str,
+) -> ApiResult<PageState> {
+    let st = Arc::clone(state);
+    let [uid, vid, channel_id] = [user_id, video_id, channel_id].map(str::to_string);
+    blocking(move || {
+        let account = &st.tube.account;
+        Ok(PageState {
+            watch_state: account.get_watch_state(&uid, &vid)?,
+            subscribed: is_valid_yt_channel_id(&channel_id)
+                && account.is_subscribed(&uid, &channel_id)?,
+            membership: account.video_membership(&uid, &vid)?,
+        })
+    })
+    .await
+}
+
+fn resume_secs(prefs: &TubePrefs, watch_state: Option<&TubeWatchHistoryItem>) -> Option<f64> {
+    watch_state
+        .filter(|w| prefs.resume_enabled && !w.completed && w.position_secs >= 5.0)
+        .map(|w| w.position_secs)
 }
 
 fn demo_watch_response(
@@ -557,65 +735,33 @@ fn demo_watch_response(
     Ok(resp)
 }
 
-/// The response and the tags its uploader gave the video.
-async fn live_watch_response(
-    state: &Arc<AppState>,
-    auth: &TubeAuthUser,
-    prefs: &TubePrefs,
-    video_id: &str,
-    force_refresh: bool,
-) -> ApiResult<(TubeWatchResponse, Vec<String>)> {
-    let tube = &state.tube;
-    let want_branding = prefs.dearrow.titles || prefs.dearrow.thumbnails;
-    let (extracted, segments, branding, dislikes) = tokio::join!(
-        tube.engine.extract_watch(video_id, force_refresh),
-        async {
-            if prefs.sponsorblock.enabled {
-                tube.sponsorblock.fetch_segments(video_id).await.ok()
-            } else {
-                None
-            }
-        },
-        async {
-            if want_branding {
-                tube.branding.dearrow_for(video_id, &tube.cache).await
-            } else {
-                None
-            }
-        },
-        async {
-            if prefs.dearrow.return_dislikes {
-                tube.branding.dislikes_for(video_id, &tube.cache).await
-            } else {
-                None
-            }
-        },
-    );
-    let watch = extracted.map_err(map_yt_error)?;
+/// The extraction as a response whose every URL (media, captions, images) is ours.
+fn same_origin_response(
+    state: &AppState,
+    user_id: &str,
+    watch: &ExtractedWatch,
+) -> TubeWatchResponse {
     let crypto = &state.crypto;
-    let uid = auth.user_id.as_str();
-    let client = watch.client_profile.key.clone();
+    let video_id = watch.video_id();
+    let client = watch.client_profile.key.as_str();
     let mut resp = watch.to_watch_response();
 
-    // Same-origin media URLs.
-    if watch.selection.supports_dash() && !watch.player.is_live {
-        resp.mpd_url = Some(manifest_url(video_id));
-    }
+    resp.mpd_url = if watch.selection.supports_dash() && !watch.player.is_live {
+        Some(manifest_url(video_id))
+    } else {
+        super::live::manifest_url(state, user_id, watch)
+    };
+    resp.live = super::live::live_info(state, watch);
     if let Some(hls) = watch.player.hls_manifest_url.as_deref() {
-        resp.hls_url = hls_proxy_url(crypto, uid, hls, Some(&client), true);
+        resp.hls_url = super::hls::master_url(crypto, user_id, video_id, hls);
     }
-    resp.progressive_url = watch
-        .selection
-        .progressive
-        .as_ref()
-        .and_then(|f| format_stream_url(crypto, uid, video_id, &client, f));
-    resp.audio_only_url = watch
-        .selection
-        .audio_only_m4a
-        .as_ref()
-        .and_then(|f| format_stream_url(crypto, uid, video_id, &client, f));
+    let sealed = |f: &Option<mchub_youtube::MediaFormat>| {
+        f.as_ref()
+            .and_then(|f| format_stream_url(crypto, user_id, video_id, client, f))
+    };
+    resp.progressive_url = sealed(&watch.selection.progressive);
+    resp.audio_only_url = sealed(&watch.selection.audio_only_m4a);
 
-    // Captions, storyboard, chapter thumbnails, cards.
     for track in &mut resp.captions {
         track.vtt_url = caption_proxy_url(video_id, &track.lang, track.is_auto);
     }
@@ -636,26 +782,111 @@ async fn live_watch_response(
     for v in &mut resp.related {
         sign_video(crypto, v);
     }
+    resp
+}
 
-    // SponsorBlock (filtered against the real duration), DeArrow, dislikes.
-    if let Some(raw) = segments {
-        let lookup = filter_segments(&raw, &prefs.sponsorblock, watch.player.duration_secs());
-        resp.sponsor_segments = lookup.segments;
-        resp.ssai_suspected = lookup.ssai_suspected;
+/// Where playback will begin, if the client knows better than the viewer's history.
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct StartQuery {
+    /// Seconds; `0` is the beginning.
+    #[serde(default)]
+    t: Option<String>,
+}
+
+/// What starting a video takes to know about a viewer.
+#[derive(Default)]
+pub(super) struct Viewer {
+    pub prefs: TubePrefs,
+    resume_secs: Option<f64>,
+    branding: Option<DeArrowBranding>,
+}
+
+/// Reads it in one go. Playback does not depend on it, so failures mean defaults.
+pub(super) async fn viewer_for(state: &Arc<AppState>, user_id: &str, video_id: &str) -> Viewer {
+    let st = Arc::clone(state);
+    let [uid, vid] = [user_id, video_id].map(str::to_string);
+    blocking(move || {
+        let tube = &st.tube;
+        let prefs = tube.account.get_prefs(&uid)?.prefs;
+        let watch_state = tube.account.get_watch_state(&uid, &vid)?;
+        let branding = tube.cache.get_branding(&vid)?;
+        Ok(Viewer {
+            resume_secs: resume_secs(&prefs, watch_state.as_ref()),
+            branding: branding.map(|row| DeArrowBranding {
+                title: row.dearrow_title,
+                thumbnail_url: row.dearrow_thumbnail_url,
+            }),
+            prefs,
+        })
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Points this close to either end are not worth resuming at. The web client agrees.
+const RESUME_EDGE_SECS: f64 = 10.0;
+
+/// Where the player will start.
+pub(super) fn start_position(query: &StartQuery, viewer: &Viewer, duration_secs: f64) -> f64 {
+    let known = duration_secs.is_finite() && duration_secs > 0.0;
+    let asked = query
+        .t
+        .as_deref()
+        .and_then(|t| t.trim().parse::<f64>().ok());
+    if let Some(t) = asked.filter(|t| t.is_finite() && *t >= 0.0) {
+        return if known && t >= duration_secs { 0.0 } else { t };
     }
-    if let Some(b) = branding {
-        if prefs.dearrow.titles {
-            resp.video.dearrow_title = b.title;
+    viewer
+        .resume_secs
+        .filter(|r| *r > RESUME_EDGE_SECS && !(known && *r >= duration_secs - RESUME_EDGE_SECS))
+        .unwrap_or(0.0)
+}
+
+/// `GET /play/{video_id}`: what the player needs to start, without the rest of the page. Leaves
+/// no trace in the viewer's history: opening a video is recorded by `/watch`.
+async fn play_handler(
+    State(state): AppStateRef,
+    auth: TubeAuthUser,
+    Path(video_id): Path<String>,
+    Query(query): Query<StartQuery>,
+) -> ApiResult<Json<TubeWatchResponse>> {
+    require_video_id(&video_id)?;
+    let viewer = async {
+        let viewer = viewer_for(&state, &auth.user_id, &video_id).await;
+        let demo = state.config.demo_mode;
+        let lookups = (!demo).then(|| extras::look_up(&state, &video_id, &viewer.prefs));
+        (viewer, lookups)
+    };
+    let mut resp;
+    let viewer = if state.config.demo_mode {
+        let (viewer, _) = viewer.await;
+        resp = demo_watch_response(&state, &viewer.prefs, &video_id)?;
+        viewer
+    } else {
+        admit_extraction(&state, &auth.user_id, &video_id, false)?;
+        let extraction = state.tube.engine.extract_play(&video_id, Lane::Playback);
+        let ((viewer, lookups), watch) = tokio::join!(viewer, extraction);
+        let watch = watch.map_err(map_yt_error)?;
+        let duration = watch.player.duration_secs();
+        let start = start_position(&query, &viewer, duration);
+        warm_start(&state, &watch, &viewer.prefs, start);
+        resp = same_origin_response(&state, &auth.user_id, &watch);
+        if let Some(lookups) = lookups {
+            let extras = lookups.within(Duration::ZERO).await;
+            let sponsor = extras.sponsor_lookup(&viewer.prefs, duration);
+            resp.sponsor_segments = sponsor.segments;
+            resp.ssai_suspected = sponsor.ssai_suspected;
+            resp.extras_pending = extras.pending;
         }
-        if prefs.dearrow.thumbnails {
-            resp.video.dearrow_thumbnail_url = b
-                .thumbnail_url
-                .as_deref()
-                .and_then(|u| proxied_img_url(crypto, u));
+        if let Some(branding) = viewer.branding.clone() {
+            extras::brand(&mut resp.video, branding, &viewer.prefs, &state.crypto);
         }
-    }
-    resp.dislike_count = dislikes;
-    Ok((resp, watch.player.keywords.clone()))
+        viewer
+    };
+    resp.resume_secs = viewer.resume_secs;
+    resp.related = Vec::new();
+    resp.partial = true;
+    Ok(Json(resp))
 }
 
 async fn manifest_handler(
@@ -669,10 +900,11 @@ async fn manifest_handler(
             "Demo videos play progressively; no DASH manifest".into(),
         ));
     }
+    admit_extraction(&state, &auth.user_id, &video_id, false)?;
     let mut watch = state
         .tube
         .engine
-        .extract_watch(&video_id, false)
+        .extract_play(&video_id, Lane::Playback)
         .await
         .map_err(map_yt_error)?;
     let crypto = &state.crypto;
@@ -689,8 +921,13 @@ async fn manifest_handler(
         }
     }
     let sealable = |f: &mchub_youtube::MediaFormat| sealed.contains_key(&(f.itag, f.xtags_hash()));
-    watch.selection.video.retain(sealable);
-    watch.selection.audio.retain(sealable);
+    let selection = &watch.selection;
+    if !selection.video.iter().chain(&selection.audio).all(sealable) {
+        // Copies the shared watch, which is why it is not done for the usual case.
+        let selection = &mut Arc::make_mut(&mut watch).selection;
+        selection.video.retain(sealable);
+        selection.audio.retain(sealable);
+    }
     let prefs = load_prefs_or_default(&state, &auth.user_id).await;
     let filtered_captions: Vec<_> = watch
         .player
@@ -751,12 +988,15 @@ async fn comments_handler(
         }
         return Ok(Json(page));
     }
-    let mut page = state
-        .tube
-        .engine
-        .comments(&video_id, cursor.as_deref())
+    let key = page_key(&[&video_id, cursor.as_deref().unwrap_or_default()]);
+    let engine = state.tube.engine.clone();
+    let load = async move { engine.comments(&video_id, cursor.as_deref()).await };
+    let comments = &state.tube.pages.comments;
+    let mut page = (*comments
+        .get(&key, pages::COMMENTS_FRESH, load)
         .await
-        .map_err(map_yt_error)?;
+        .map_err(map_yt_error)?)
+    .clone();
     for c in &mut page.comments {
         c.author_avatar_url = c
             .author_avatar_url
@@ -794,10 +1034,16 @@ async fn search_handler(
         .trim()
         .to_string();
     let cursor = clean_cursor(query.cursor)?;
-    if let Err(retry) = state.tube.search_limiter.check_and_record(&auth.user_id) {
-        return Err(ApiError::TooManyRequests(format!(
-            "Too many searches; try again in {retry}s"
-        )));
+    let key =
+        |cursor: Option<&str>| page_key(&[&auth.user_id, &filter, cursor.unwrap_or_default(), &q]);
+    // Going back to a search asks YouTube nothing, so it does not count.
+    let search = &state.tube.pages.search;
+    if !search.has(&key(cursor.as_deref()), pages::SEARCH_FRESH) {
+        if let Err(retry) = state.tube.search_limiter.check_and_record(&auth.user_id) {
+            return Err(ApiError::TooManyRequests(format!(
+                "Too many searches; try again in {retry}s"
+            )));
+        }
     }
     let prefs = load_prefs_or_default(&state, &auth.user_id).await;
     if state.config.demo_mode {
@@ -813,11 +1059,17 @@ async fn search_handler(
         return Ok(Json(resp));
     }
 
-    let engine = &state.tube.engine;
-    let mut resp = engine
-        .search(&q, &filter, cursor.as_deref())
-        .await
-        .map_err(map_yt_error)?;
+    let page = |cursor: Option<String>| {
+        let engine = state.tube.engine.clone();
+        let (q, filter) = (q.clone(), filter.clone());
+        let key = key(cursor.as_deref());
+        async move {
+            let load = async move { engine.search(&q, &filter, cursor.as_deref()).await };
+            let found = search.get(&key, pages::SEARCH_FRESH, load).await?;
+            Ok::<TubeSearchResponse, YouTubeError>((*found).clone())
+        }
+    };
+    let mut resp = page(cursor).await.map_err(map_yt_error)?;
     for item in &mut resp.items {
         sign_search_item(&state.crypto, item);
     }
@@ -835,7 +1087,7 @@ async fn search_handler(
             break;
         };
         continuations += 1;
-        let Ok(mut more) = engine.search(&q, &filter, Some(&next)).await else {
+        let Ok(mut more) = page(Some(next)).await else {
             break;
         };
         for item in &mut more.items {
@@ -872,7 +1124,7 @@ struct SuggestionsQuery {
 
 async fn suggestions_handler(
     State(state): AppStateRef,
-    _auth: TubeAuthUser,
+    auth: TubeAuthUser,
     Query(query): Query<SuggestionsQuery>,
 ) -> ApiResult<Json<TubeSuggestionsResponse>> {
     let q = query.q.as_deref().unwrap_or_default().trim().to_string();
@@ -885,12 +1137,23 @@ async fn suggestions_handler(
     if state.config.demo_mode {
         return Ok(Json(demo::demo_suggestions(&q)));
     }
-    let suggestions = state
-        .tube
-        .engine
-        .suggestions(&q)
-        .await
-        .map_err(map_yt_error)?;
+    let key = page_key(&[&auth.user_id, &q]);
+    let engine = state.tube.engine.clone();
+    let text = q.clone();
+    let load = async move {
+        let found = engine.suggestions(&text).await?;
+        // The engine also answers with nothing when it is busy: not worth remembering.
+        if found.is_empty() {
+            return Err(YouTubeError::NotFound("no suggestions".into()));
+        }
+        Ok(found)
+    };
+    let suggestions = &state.tube.pages.suggestions;
+    let suggestions = match suggestions.get(&key, pages::SUGGESTIONS_FRESH, load).await {
+        Ok(found) => (*found).clone(),
+        Err(YouTubeError::NotFound(_)) => Vec::new(),
+        Err(err) => return Err(map_yt_error(err)),
+    };
     Ok(Json(TubeSuggestionsResponse {
         query: q,
         suggestions,
@@ -952,36 +1215,24 @@ async fn channel_handler(
         } else {
             handle.clone()
         };
-        let mut detail = state
-            .tube
-            .engine
-            .channel(&lookup, &tab, cursor.as_deref())
-            .await
-            .map_err(map_yt_error)?;
+        let key = page_key(&[&lookup, &tab, cursor.as_deref().unwrap_or_default()]);
+        let fresh = match tab.as_str() {
+            "streams" => pages::CHANNEL_LIVE_FRESH,
+            _ => pages::CHANNEL_FRESH,
+        };
+        let st = Arc::clone(&state);
+        let load = async move {
+            let engine = &st.tube.engine;
+            let detail = engine.channel(&lookup, &tab, cursor.as_deref()).await?;
+            if cursor.is_none() {
+                keep_channel_meta(&st, &detail.channel);
+            }
+            Ok(detail)
+        };
+        let channels = &state.tube.pages.channels;
+        let found = channels.get(&key, fresh, load).await;
+        let mut detail = (*found.map_err(map_yt_error)?).clone();
         let crypto = &state.crypto;
-        // Keep the feed cache's channel metadata fresh.
-        if cursor.is_none() && is_valid_yt_channel_id(&detail.channel.channel_id) {
-            let st = Arc::clone(&state);
-            let meta = detail.channel.clone();
-            let _ = blocking(move || {
-                st.tube.cache.upsert_channel(
-                    &super::cache::ChannelMetaUpdate {
-                        channel_id: meta.channel_id.clone(),
-                        name: Some(meta.name.clone()).filter(|n| !n.trim().is_empty()),
-                        handle: meta.handle.clone(),
-                        avatar_url: meta
-                            .avatar_url
-                            .as_deref()
-                            .and_then(super::normalize_stored_img_url),
-                        verified: Some(meta.verified),
-                        subscriber_count_text: meta.subscriber_count_text.clone(),
-                        enriched: true,
-                    },
-                    now_unix(),
-                )
-            })
-            .await;
-        }
         sign_channel(crypto, &mut detail.channel);
         detail.banner_url = detail
             .banner_url
@@ -1020,6 +1271,31 @@ async fn channel_handler(
     Ok(Json(detail))
 }
 
+/// Keeps the feed cache's channel metadata fresh, without anybody waiting for it.
+fn keep_channel_meta(state: &Arc<AppState>, channel: &TubeChannelSummary) {
+    if !is_valid_yt_channel_id(&channel.channel_id) {
+        return;
+    }
+    let meta = super::cache::ChannelMetaUpdate {
+        channel_id: channel.channel_id.clone(),
+        name: Some(channel.name.clone()).filter(|n| !n.trim().is_empty()),
+        handle: channel.handle.clone(),
+        avatar_url: channel
+            .avatar_url
+            .as_deref()
+            .and_then(super::normalize_stored_img_url),
+        verified: Some(channel.verified),
+        subscriber_count_text: channel.subscriber_count_text.clone(),
+        enriched: true,
+    };
+    let st = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        if let Err(err) = st.tube.cache.upsert_channel(&meta, now_unix()) {
+            tracing::debug!(error = %err, "Failed to cache channel metadata");
+        }
+    });
+}
+
 async fn remote_playlist_handler(
     State(state): AppStateRef,
     auth: TubeAuthUser,
@@ -1038,12 +1314,13 @@ async fn remote_playlist_handler(
         }
         detail
     } else {
-        let mut detail = state
-            .tube
-            .engine
-            .playlist(&playlist_id, cursor.as_deref())
-            .await
-            .map_err(map_yt_error)?;
+        let key = page_key(&[&playlist_id, cursor.as_deref().unwrap_or_default()]);
+        let engine = state.tube.engine.clone();
+        let id = playlist_id.clone();
+        let load = async move { engine.playlist(&id, cursor.as_deref()).await };
+        let playlists = &state.tube.pages.playlists;
+        let found = playlists.get(&key, pages::PLAYLIST_FRESH, load).await;
+        let mut detail = (*found.map_err(map_yt_error)?).clone();
         sign_remote_playlist(&state.crypto, &mut detail.playlist);
         for v in &mut detail.items {
             sign_video(&state.crypto, v);
@@ -1208,7 +1485,9 @@ async fn feed_handler(
             if ids.is_empty() {
                 return Ok((Default::default(), Default::default()));
             }
-            cache.ensure_channels(&ids, now)?;
+            if parsed_cursor.is_none() {
+                cache.ensure_channels(&ids, now)?;
+            }
             let page = cache.feed_page_filtered(
                 &ids,
                 kinds_filter.as_deref(),
@@ -2111,39 +2390,51 @@ struct SegmentsQuery {
     duration: Option<f64>,
 }
 
+/// Community data about a video. Joins the lookups `/watch` did not wait for.
 async fn segments_handler(
     State(state): AppStateRef,
     auth: TubeAuthUser,
     Path(video_id): Path<String>,
     Query(query): Query<SegmentsQuery>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Json<TubeSegmentsResponse>> {
     require_video_id(&video_id)?;
     let prefs = load_prefs_or_default(&state, &auth.user_id).await;
-    if !prefs.sponsorblock.enabled {
-        return Ok(Json(
-            json!({ "video_id": video_id, "segments": [], "ssai_suspected": false }),
-        ));
-    }
-    let (raw, duration) = if state.config.demo_mode {
-        (
-            demo::demo_sponsor_segments(&video_id),
-            demo::DEMO_MEDIA_DURATION_SECS,
-        )
+    let (extras, duration) = if state.config.demo_mode {
+        let segments = demo::demo_sponsor_segments(&video_id);
+        let extras = Extras {
+            segments: Some(Ok(segments)),
+            ..Default::default()
+        };
+        (extras, demo::DEMO_MEDIA_DURATION_SECS)
     } else {
-        (
-            state.tube.sponsorblock.fetch_segments(&video_id).await?,
-            query
-                .duration
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .unwrap_or(0.0),
-        )
+        let duration = query.duration.filter(|d| d.is_finite() && *d > 0.0);
+        let lookups = extras::look_up(&state, &video_id, &prefs);
+        (lookups.finish().await, duration.unwrap_or(0.0))
     };
-    let lookup = filter_segments(&raw, &prefs.sponsorblock, duration);
-    Ok(Json(json!({
-        "video_id": video_id,
-        "segments": lookup.segments,
-        "ssai_suspected": lookup.ssai_suspected,
-    })))
+    let segments_missing = matches!(extras.segments, Some(Err(_)));
+    if let Extras {
+        segments: Some(Err(message)),
+        branding: None,
+        dislikes: None,
+        ..
+    } = &extras
+    {
+        return Err(ApiError::BadGateway(message.clone()));
+    }
+    let sponsor = extras.sponsor_lookup(&prefs, duration);
+    let mut video = TubeVideoSummary::default();
+    if let Some(branding) = extras.branding {
+        extras::brand(&mut video, branding, &prefs, &state.crypto);
+    }
+    Ok(Json(TubeSegmentsResponse {
+        video_id,
+        segments: sponsor.segments,
+        segments_missing,
+        ssai_suspected: sponsor.ssai_suspected,
+        dislike_count: extras.dislikes,
+        dearrow_title: video.dearrow_title,
+        dearrow_thumbnail_url: video.dearrow_thumbnail_url,
+    }))
 }
 
 async fn sponsorblock_vote_handler(
@@ -2358,6 +2649,39 @@ async fn get_archive_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_starts_where_the_client_says_or_where_the_viewer_left_off() {
+        let start = |t: Option<&str>, resume_secs: Option<f64>| {
+            let query = StartQuery {
+                t: t.map(str::to_string),
+            };
+            let viewer = Viewer {
+                resume_secs,
+                ..Default::default()
+            };
+            start_position(&query, &viewer, 213.0)
+        };
+        assert_eq!(start(None, None), 0.0);
+        assert_eq!(start(None, Some(61.5)), 61.5);
+        assert_eq!(start(None, Some(8.0)), 0.0, "barely begun");
+        assert_eq!(start(None, Some(205.0)), 0.0, "all but over");
+        assert_eq!(start(Some("90"), Some(61.5)), 90.0);
+        assert_eq!(start(Some("0"), Some(61.5)), 0.0, "from the beginning");
+        assert_eq!(start(Some("900"), Some(61.5)), 0.0, "past the end");
+        for nonsense in ["", "abc", "-5", "NaN", "inf"] {
+            assert_eq!(start(Some(nonsense), Some(61.5)), 61.5, "{nonsense}");
+        }
+        // Broadcasts have no known length.
+        let viewer = Viewer {
+            resume_secs: Some(9_000.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            start_position(&StartQuery::default(), &viewer, 0.0),
+            9_000.0
+        );
+    }
 
     #[test]
     fn canonicalizes_resolve_targets() {

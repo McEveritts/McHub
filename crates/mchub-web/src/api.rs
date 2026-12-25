@@ -187,6 +187,24 @@ async fn request_json_with_signal<T: DeserializeOwned>(
     signal: Option<&AbortSignal>,
     canceler: Option<(&RequestCanceler, u64)>,
 ) -> Option<Result<T, ApiErr>> {
+    let answer = request_text_with_signal(method, path, body_json, signal, canceler).await?;
+    Some(answer.and_then(|(status, text)| {
+        serde_json::from_str::<T>(&text).map_err(|err| ApiErr {
+            status,
+            code: "decode_error".to_string(),
+            message: format!("Failed to parse server response: {err}"),
+        })
+    }))
+}
+
+/// HTTP status and body of a successful answer.
+async fn request_text_with_signal(
+    method: &str,
+    path: &str,
+    body_json: Option<String>,
+    signal: Option<&AbortSignal>,
+    canceler: Option<(&RequestCanceler, u64)>,
+) -> Option<Result<(u16, String), ApiErr>> {
     let is_stale = move || canceler.is_some_and(|(c, seq)| !c.is_current(seq));
     let Some(window) = web_sys::window() else {
         return Some(Err(ApiErr::network("Browser window unavailable")));
@@ -286,11 +304,7 @@ async fn request_json_with_signal<T: DeserializeOwned>(
         return Some(Err(err));
     }
 
-    Some(serde_json::from_str::<T>(&text).map_err(|err| ApiErr {
-        status,
-        code: "decode_error".to_string(),
-        message: format!("Failed to parse server response: {err}"),
-    }))
+    Some(Ok((status, text)))
 }
 
 async fn request_json<T: DeserializeOwned>(
@@ -305,6 +319,19 @@ async fn request_json<T: DeserializeOwned>(
 
 pub async fn api_get<T: DeserializeOwned>(path: &str) -> Result<T, ApiErr> {
     request_json("GET", path, None).await
+}
+
+/// `GET` for a body that need not be JSON. Given up after `timeout_ms`, because a connection that
+/// went away silently may otherwise never answer.
+pub async fn api_get_text(path: &str, timeout_ms: u32) -> Result<String, ApiErr> {
+    let controller = AbortController::new().ok();
+    let signal = controller.as_ref().map(AbortController::signal);
+    let _timeout =
+        controller.map(|c| gloo_timers::callback::Timeout::new(timeout_ms, move || c.abort()));
+    request_text_with_signal("GET", path, None, signal.as_ref(), None)
+        .await
+        .unwrap_or_else(|| Err(ApiErr::network("The request took too long.")))
+        .map(|(_, text)| text)
 }
 
 /// Perform a `GET` request linked to `canceler`, aborting any prior in-flight

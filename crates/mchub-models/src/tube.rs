@@ -157,6 +157,30 @@ pub struct TubeVideoSummary {
     pub watched_secs: Option<f64>,
     #[serde(default)]
     pub completed: bool,
+    /// The community title and thumbnail are still being looked up. Ask
+    /// `GET /api/hub/tube/branding` for them once.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub branding_pending: bool,
+}
+
+/// `GET /api/hub/tube/branding?ids=`: what was still pending when a list was sent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeBrandingResponse {
+    /// Only videos the community changed something about.
+    #[serde(default)]
+    pub items: Vec<TubeBranding>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TubeBranding {
+    pub video_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+    /// `title` matches one of the viewer's keyword or regex filters.
+    #[serde(default)]
+    pub filtered: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -296,6 +320,29 @@ fn default_skip_action_type() -> String {
     "skip".to_string()
 }
 
+/// What the player needs to know about a broadcast.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeLiveInfo {
+    /// Still being broadcast. `false`: it ended and its recording is being served.
+    #[serde(default)]
+    pub on_air: bool,
+    /// The viewer may rewind.
+    #[serde(default)]
+    pub dvr: bool,
+    /// How far back the viewer may rewind, in seconds.
+    #[serde(default)]
+    pub window_secs: f64,
+    /// Length of one upstream segment, in seconds.
+    #[serde(default)]
+    pub segment_secs: f64,
+    /// How far behind the broadcast playback normally sits, in seconds.
+    #[serde(default)]
+    pub latency_secs: f64,
+    /// When the broadcast started (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct TubeWatchResponse {
     pub video: TubeVideoSummary,
@@ -355,6 +402,38 @@ pub struct TubeWatchResponse {
     /// then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub up_next_id: Option<String>,
+    /// Set for broadcasts that are on air or just ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<TubeLiveInfo>,
+    /// Only what playback needs. The rest of the page (related videos, counts, playlists)
+    /// follows from `GET /watch/{id}`. Always set by `GET /play/{id}`; set by `/watch` when
+    /// YouTube did not deliver the rest, in which case asking again later tries again.
+    #[serde(default)]
+    pub partial: bool,
+    /// What the community has to say about this video (sponsor segments, title and thumbnail,
+    /// dislikes) was still being looked up. `GET /segments/{id}` has it a moment later.
+    #[serde(default)]
+    pub extras_pending: bool,
+}
+
+/// `GET /segments/{id}`: what the community has to say about a video, as far as the viewer's
+/// preferences ask for it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct TubeSegmentsResponse {
+    pub video_id: String,
+    #[serde(default)]
+    pub segments: Vec<SponsorSegment>,
+    /// SponsorBlock did not answer, so `segments` says nothing. Asking again later may help.
+    #[serde(default)]
+    pub segments_missing: bool,
+    #[serde(default)]
+    pub ssai_suspected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dislike_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dearrow_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dearrow_thumbnail_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

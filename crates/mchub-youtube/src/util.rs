@@ -1,11 +1,15 @@
-//! Small shared helpers: bounded body reads and a TTL cache.
+//! Small shared helpers: bounded body reads, JSON parsing off the async workers and a TTL cache.
 
 use crate::error::YouTubeError;
 use bytes::{Bytes, BytesMut};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
+
+/// JSON up to this size is parsed right away: a trip to the blocking pool would take longer.
+const PARSE_INLINE_MAX: usize = 32 * 1024;
 
 /// Read a response body, failing once it exceeds `limit` bytes.
 pub async fn read_body_limited(
@@ -36,9 +40,30 @@ pub async fn read_text_limited(
     resp: reqwest::Response,
     limit: usize,
 ) -> Result<String, YouTubeError> {
-    let bytes = read_body_limited(resp, limit).await?;
-    String::from_utf8(bytes.to_vec())
+    into_text(read_body_limited(resp, limit).await?)
+}
+
+/// A body as UTF-8 text, without copying it when nobody else holds it.
+pub fn into_text(body: Bytes) -> Result<String, YouTubeError> {
+    String::from_utf8(body.into())
         .map_err(|_| YouTubeError::Parse("upstream body is not utf-8".into()))
+}
+
+/// Parses `body` and turns the document into `T` with `read`. A `/next` answer is around a
+/// megabyte of JSON; reading it on an async worker would hold up every stream that worker serves.
+pub async fn read_json<T, F>(body: Bytes, read: F) -> Result<T, YouTubeError>
+where
+    T: Send + 'static,
+    F: FnOnce(serde_json::Value) -> Result<T, YouTubeError> + Send + 'static,
+{
+    let small = body.len() <= PARSE_INLINE_MAX;
+    let work = move || read(serde_json::from_slice(&body)?);
+    if small {
+        return work();
+    }
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| YouTubeError::Parse(format!("reading the answer failed: {e}")))?
 }
 
 /// Set (or replace) one query parameter while preserving the raw encoding of
@@ -94,9 +119,15 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
     }
 
     pub fn get(&self, key: &K) -> Option<V> {
+        self.get_with_left(key).map(|(value, _)| value)
+    }
+
+    /// The value and how long it is still good for.
+    pub fn get_with_left(&self, key: &K) -> Option<(V, Duration)> {
+        let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         match map.get(key) {
-            Some((expiry, value)) if *expiry > Instant::now() => Some(value.clone()),
+            Some((expiry, value)) if *expiry > now => Some((value.clone(), *expiry - now)),
             Some(_) => {
                 map.remove(key);
                 None
@@ -106,8 +137,12 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
     }
 
     pub fn insert(&self, key: K, value: V, ttl: Duration) {
-        let now = Instant::now();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.insert_locked(&mut map, key, value, ttl);
+    }
+
+    fn insert_locked(&self, map: &mut HashMap<K, (Instant, V)>, key: K, value: V, ttl: Duration) {
+        let now = Instant::now();
         if !map.contains_key(&key) && map.len() >= self.capacity {
             map.retain(|_, (expiry, _)| *expiry > now);
             if map.len() >= self.capacity {
@@ -123,11 +158,37 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
         map.insert(key, (now + ttl, value));
     }
 
-    pub fn remove(&self, key: &K) {
-        self.inner
+    /// Inserts unless there is a live value already. Returns whether it did.
+    pub fn insert_new(&self, key: K, value: V, ttl: Duration) -> bool {
+        let now = Instant::now();
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&key).is_some_and(|(expiry, _)| *expiry > now) {
+            return false;
+        }
+        self.insert_locked(&mut map, key, value, ttl);
+        true
+    }
+
+    /// Replaces a live value without changing when it expires. `change` returns `None` to leave
+    /// it alone. Returns the new value.
+    pub fn update(&self, key: &K, change: impl FnOnce(&V) -> Option<V>) -> Option<V> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, value) = map
+            .get_mut(key)
+            .filter(|(expiry, _)| *expiry > Instant::now())?;
+        let new = change(value)?;
+        *value = new.clone();
+        Some(new)
+    }
+
+    /// Takes the value out (`None` when there was none, or only an expired one).
+    pub fn remove(&self, key: &K) -> Option<V> {
+        let (expiry, value) = self
+            .inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(key);
+            .remove(key)?;
+        (expiry > Instant::now()).then_some(value)
     }
 
     /// Number of live (unexpired) entries.
@@ -182,5 +243,39 @@ mod tests {
         assert_eq!(cache.get(&"d"), None);
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ttl_cache_updates_keep_the_expiry() {
+        let cache: TtlCache<&str, u32> = TtlCache::new(2);
+        cache.insert("a", 1, Duration::from_secs(60));
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(cache.update(&"a", |_| None), None);
+        assert_eq!(cache.update(&"a", |v| Some(v + 1)), Some(2));
+        assert_eq!(
+            cache.get_with_left(&"a"),
+            Some((2, Duration::from_secs(40)))
+        );
+        tokio::time::advance(Duration::from_secs(40)).await;
+        assert_eq!(cache.update(&"a", |v| Some(v + 1)), None, "expired");
+        assert_eq!(cache.remove(&"a"), None, "expired");
+        cache.insert("b", 7, Duration::from_secs(60));
+        assert_eq!(cache.remove(&"b"), Some(7));
+        assert!(cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reads_json_of_any_size_and_reports_bad_documents() {
+        let long = "x".repeat(PARSE_INLINE_MAX);
+        for text in ["short", long.as_str()] {
+            let body = Bytes::from(serde_json::json!({ "text": text }).to_string());
+            let read = |v: serde_json::Value| Ok(v["text"].as_str().map(str::len));
+            assert_eq!(read_json(body, read).await, Ok(Some(text.len())));
+            let broken = Bytes::from(format!("{{{text}"));
+            assert!(matches!(
+                read_json(broken, |_| Ok(())).await,
+                Err(YouTubeError::Parse(_))
+            ));
+        }
     }
 }

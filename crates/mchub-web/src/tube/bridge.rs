@@ -13,11 +13,15 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use web_sys::{HtmlElement, HtmlVideoElement};
 
+use crate::tube::prefetch::LinkHints;
+
 /// Must match `API_VERSION` exported by `js/tube-bridge.js`.
-pub const TUBE_BRIDGE_API_VERSION: u32 = 2;
+pub const TUBE_BRIDGE_API_VERSION: u32 = 3;
 
 /// Shaka `shaka.util.Error.Severity.CRITICAL`.
 pub const SHAKA_SEVERITY_CRITICAL: u8 = 2;
+/// Shaka `shaka.util.Error.Code.LOAD_INTERRUPTED`.
+const SHAKA_LOAD_INTERRUPTED: u32 = 7000;
 
 // ---------------------------------------------------------------------------
 // Pure DTOs returned by the bridge (host-testable)
@@ -116,37 +120,107 @@ impl ShakaTextTrackInfo {
     }
 }
 
-/// A Shaka `error` event as delivered to `onError(code, severity, detail)`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A Shaka error, from its `error` event or a failed load.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
 pub struct ShakaErrorInfo {
     pub code: u32,
+    /// `shaka.util.Error.Category`: 1 network, 3 media, 4 manifest.
+    pub category: u16,
     /// `1` = recoverable, `2` = critical.
     pub severity: u8,
+    /// HTTP status of a failed request, or the `MediaError` code of a failed element.
+    pub status: u16,
+    /// The body of the failed request is one of McHub's own error messages.
+    pub answered: bool,
     pub detail: String,
+    /// Only a caption file is missing. Picture and sound go on.
+    pub captions: bool,
+}
+
+impl Default for ShakaErrorInfo {
+    fn default() -> Self {
+        Self {
+            code: 0,
+            category: 0,
+            severity: SHAKA_SEVERITY_CRITICAL,
+            status: 0,
+            answered: false,
+            detail: String::new(),
+            captions: false,
+        }
+    }
 }
 
 impl ShakaErrorInfo {
-    pub fn from_js(code: f64, severity: f64, detail: String) -> Self {
-        let code = if code.is_finite() && code >= 0.0 {
-            code.min(u32::MAX as f64) as u32
-        } else {
-            0
-        };
-        let severity = if severity.is_finite() && (1.0..=2.0).contains(&severity) {
-            severity as u8
-        } else {
-            SHAKA_SEVERITY_CRITICAL
-        };
-        Self {
-            code,
-            severity,
-            detail,
-        }
+    /// Anything unreadable counts as critical, so a failure is never overlooked.
+    pub fn parse(raw: &str) -> Self {
+        serde_json::from_str(raw).unwrap_or_default()
     }
 
+    /// Playback can't go on without a repair.
     pub fn is_critical(&self) -> bool {
-        self.severity >= SHAKA_SEVERITY_CRITICAL
+        self.severity >= SHAKA_SEVERITY_CRITICAL && !self.captions
     }
+
+    /// A newer load or an unload took over; nothing is wrong.
+    pub fn is_superseded(&self) -> bool {
+        self.code == SHAKA_LOAD_INTERRUPTED
+    }
+}
+
+/// What to load and how (`loadShaka` / `preloadShaka`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShakaLoad {
+    pub url: String,
+    /// Saves Shaka a `HEAD` request to find out.
+    pub mime: &'static str,
+    /// Media time to start at; `0` = beginning, or the edge of a broadcast.
+    pub start: f64,
+    /// `0` = uncapped.
+    pub max_height: u16,
+    pub codec: &'static str,
+    /// Empty: English when available, else the manifest's `main` track.
+    pub audio_lang: String,
+    pub audio_label: String,
+    pub live: bool,
+}
+
+impl ShakaLoad {
+    /// Equal for loads that need the same data. Where playback starts is left out: a video that
+    /// was loaded ahead can start anywhere.
+    fn key(&self) -> String {
+        let Self {
+            url,
+            mime,
+            start: _,
+            max_height,
+            codec,
+            audio_lang,
+            audio_label,
+            live,
+        } = self;
+        format!("{url} {mime} {max_height} {codec} {audio_lang:?} {audio_label:?} {live}")
+    }
+
+    /// What the bridge reads.
+    pub fn to_json(&self) -> String {
+        let mut options = serde_json::to_value(self).unwrap_or_default();
+        options["key"] = self.key().into();
+        options.to_string()
+    }
+}
+
+/// The seekable window of the loaded stream.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+pub struct ShakaWindow {
+    /// Still growing.
+    pub live: bool,
+    pub start: f64,
+    pub end: f64,
+    /// The browser plays the address itself (`src=`), without MediaSource.
+    pub native: bool,
 }
 
 /// Why `onExpired` fired: the stream URL answered HTTP 410, or the server asked for a fresh
@@ -272,17 +346,17 @@ pub struct ShakaCallbacks {
     pub on_expired: Box<dyn FnMut(ShakaExpiryReason)>,
 }
 
-/// Media Session action handlers. `on_prev` / `on_next` = `None` hides those OS buttons.
+/// Media Session action handlers. `None` hides the matching OS button.
 pub struct TubeMediaSessionHandlers {
     pub on_play: Box<dyn FnMut()>,
     pub on_pause: Box<dyn FnMut()>,
     /// Receives the requested offset in seconds (defaults to 10).
-    pub on_seek_backward: Box<dyn FnMut(f64)>,
-    pub on_seek_forward: Box<dyn FnMut(f64)>,
+    pub on_seek_backward: Option<Box<dyn FnMut(f64)>>,
+    pub on_seek_forward: Option<Box<dyn FnMut(f64)>>,
     pub on_prev: Option<Box<dyn FnMut()>>,
     pub on_next: Option<Box<dyn FnMut()>>,
     /// Receives the absolute target time in seconds.
-    pub on_seek_to: Box<dyn FnMut(f64)>,
+    pub on_seek_to: Option<Box<dyn FnMut(f64)>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -313,15 +387,31 @@ mod ffi {
         ) -> Promise;
 
         #[wasm_bindgen(js_name = loadShaka)]
-        pub fn load_shaka(
-            player: &JsValue,
-            manifest_url: &str,
-            start_sec: f64,
-            max_height: u32,
-            preferred_codec: &str,
-            preferred_audio_lang: &str,
-            preferred_audio_label: &str,
-        ) -> Promise;
+        pub fn load_shaka(player: &JsValue, options_json: &str) -> Promise;
+
+        #[wasm_bindgen(js_name = preloadShaka)]
+        pub fn preload_shaka(player: &JsValue, options_json: &str);
+
+        #[wasm_bindgen(js_name = dropShakaPreload)]
+        pub fn drop_shaka_preload(player: &JsValue);
+
+        #[wasm_bindgen(js_name = resumeShaka)]
+        pub fn resume_shaka(player: &JsValue) -> bool;
+
+        #[wasm_bindgen(js_name = setShakaBuffer)]
+        pub fn set_shaka_buffer(player: &JsValue, goal_secs: f64, behind_secs: f64);
+
+        #[wasm_bindgen(js_name = shakaWindowJson)]
+        pub fn shaka_window_json(player: &JsValue) -> String;
+
+        #[wasm_bindgen(js_name = rememberBandwidth)]
+        pub fn remember_bandwidth(player: &JsValue);
+
+        #[wasm_bindgen(js_name = linkHintsJson)]
+        pub fn link_hints_json() -> String;
+
+        #[wasm_bindgen(js_name = whenIdle)]
+        pub fn when_idle(callback: &JsValue);
 
         #[wasm_bindgen(js_name = unloadShaka)]
         pub fn unload_shaka(player: &JsValue) -> Promise;
@@ -378,15 +468,18 @@ mod ffi {
             artwork_url: &str,
             on_play: &Function,
             on_pause: &Function,
-            on_seek_backward: &Function,
-            on_seek_forward: &Function,
+            on_seek_backward: &JsValue,
+            on_seek_forward: &JsValue,
             on_prev: &JsValue,
             on_next: &JsValue,
-            on_seek_to: &Function,
+            on_seek_to: &JsValue,
         );
 
         #[wasm_bindgen(js_name = updateTubePositionState)]
         pub fn update_tube_position_state(duration: f64, playback_rate: f64, position: f64);
+
+        #[wasm_bindgen(js_name = setLivePositionState)]
+        pub fn set_live_position_state();
 
         #[wasm_bindgen(js_name = clearTubeMediaSession)]
         pub fn clear_tube_media_session();
@@ -432,7 +525,7 @@ mod glue {
 
 #[cfg(target_arch = "wasm32")]
 struct ShakaClosures {
-    _on_error: wasm_bindgen::closure::Closure<dyn FnMut(f64, f64, String)>,
+    _on_error: wasm_bindgen::closure::Closure<dyn FnMut(String)>,
     _on_buffering: wasm_bindgen::closure::Closure<dyn FnMut(bool)>,
     _on_variant_changed: wasm_bindgen::closure::Closure<dyn FnMut(String)>,
     _on_expired: wasm_bindgen::closure::Closure<dyn FnMut(String)>,
@@ -470,8 +563,8 @@ impl ShakaPlayer {
                 mut on_expired,
             } = callbacks;
             let closures = ShakaClosures {
-                _on_error: Closure::new(move |code: f64, severity: f64, detail: String| {
-                    on_error(ShakaErrorInfo::from_js(code, severity, detail));
+                _on_error: Closure::new(move |json: String| {
+                    on_error(ShakaErrorInfo::parse(&json));
                 }),
                 _on_buffering: Closure::new(move |buffering: bool| on_buffering(buffering)),
                 _on_variant_changed: Closure::new(move |json: String| {
@@ -503,41 +596,95 @@ impl ShakaPlayer {
         }
     }
 
-    /// Loads a manifest (unloading the previous one first). `max_height == 0` means uncapped;
-    /// `preferred_audio_lang == None` defaults to English when available, else the manifest's `main` track.
-    pub async fn load(
-        &self,
-        manifest_url: &str,
-        start_secs: f64,
-        max_height: u16,
-        preferred_codec: TubeCodecPref,
-        preferred_audio_lang: Option<&str>,
-        preferred_audio_label: Option<&str>,
-    ) -> Result<(), String> {
+    /// Loads a stream (unloading the previous one first), using what [`ShakaPlayer::preload`]
+    /// already fetched for the same address and settings.
+    pub async fn load(&self, options: &ShakaLoad) -> Result<(), ShakaErrorInfo> {
         #[cfg(target_arch = "wasm32")]
         {
-            glue::await_unit(ffi::load_shaka(
-                &self.handle,
-                manifest_url,
-                start_secs,
-                u32::from(max_height),
-                codec_pref_token(preferred_codec),
-                preferred_audio_lang.unwrap_or(""),
-                preferred_audio_label.unwrap_or(""),
-            ))
-            .await
+            let promise = ffi::load_shaka(&self.handle, &options.to_json());
+            match wasm_bindgen_futures::JsFuture::from(promise).await {
+                Ok(answer) => match answer.as_string().as_deref() {
+                    Some("") => Ok(()),
+                    Some(raw) => Err(ShakaErrorInfo::parse(raw)),
+                    None => Err(ShakaErrorInfo::default()),
+                },
+                Err(err) => Err(ShakaErrorInfo {
+                    detail: glue::js_error_text(err),
+                    ..ShakaErrorInfo::default()
+                }),
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let _ = (
-                manifest_url,
-                start_secs,
-                max_height,
-                preferred_codec,
-                preferred_audio_lang,
-                preferred_audio_label,
-            );
-            Err("Shaka Player is only available in the browser".to_string())
+            let _ = options;
+            Err(ShakaErrorInfo {
+                detail: "Shaka Player is only available in the browser".to_string(),
+                ..ShakaErrorInfo::default()
+            })
+        }
+    }
+
+    /// Fetches the start of the video expected next while the current one plays. One at a time;
+    /// a new one or a load of something else drops it.
+    pub fn preload(&self, options: &ShakaLoad) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::preload_shaka(&self.handle, &options.to_json());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = options;
+        }
+    }
+
+    pub fn drop_preload(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::drop_shaka_preload(&self.handle);
+        }
+    }
+
+    /// Continues streaming after an error. `false` when nothing is loaded to continue.
+    pub fn resume(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::resume_shaka(&self.handle)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            false
+        }
+    }
+
+    /// Seconds to keep buffered ahead of and behind the playhead.
+    pub fn set_buffer(&self, goal_secs: f64, behind_secs: f64) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::set_shaka_buffer(&self.handle, goal_secs, behind_secs);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = (goal_secs, behind_secs);
+        }
+    }
+
+    /// `None` while nothing is loaded.
+    pub fn window(&self) -> Option<ShakaWindow> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            serde_json::from_str(&ffi::shaka_window_json(&self.handle)).ok()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            None
+        }
+    }
+
+    /// Stores the measured bandwidth on this device for the next visit.
+    pub fn remember_bandwidth(&self) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            ffi::remember_bandwidth(&self.handle);
         }
     }
 
@@ -660,11 +807,11 @@ impl ShakaPlayer {
 struct MediaSessionClosures {
     _on_play: wasm_bindgen::closure::Closure<dyn FnMut()>,
     _on_pause: wasm_bindgen::closure::Closure<dyn FnMut()>,
-    _on_seek_backward: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
-    _on_seek_forward: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
+    _on_seek_backward: Option<wasm_bindgen::closure::Closure<dyn FnMut(f64)>>,
+    _on_seek_forward: Option<wasm_bindgen::closure::Closure<dyn FnMut(f64)>>,
     _on_prev: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
     _on_next: Option<wasm_bindgen::closure::Closure<dyn FnMut()>>,
-    _on_seek_to: wasm_bindgen::closure::Closure<dyn FnMut(f64)>,
+    _on_seek_to: Option<wasm_bindgen::closure::Closure<dyn FnMut(f64)>>,
 }
 
 /// Keeps the Media Session handlers alive. Replace by installing a new one; call
@@ -700,28 +847,28 @@ impl TubeMediaSession {
             let closures = MediaSessionClosures {
                 _on_play: Closure::wrap(on_play),
                 _on_pause: Closure::wrap(on_pause),
-                _on_seek_backward: Closure::wrap(on_seek_backward),
-                _on_seek_forward: Closure::wrap(on_seek_forward),
+                _on_seek_backward: on_seek_backward.map(Closure::wrap),
+                _on_seek_forward: on_seek_forward.map(Closure::wrap),
                 _on_prev: on_prev.map(Closure::wrap),
                 _on_next: on_next.map(Closure::wrap),
-                _on_seek_to: Closure::wrap(on_seek_to),
+                _on_seek_to: on_seek_to.map(Closure::wrap),
             };
-            let optional = |c: &Option<Closure<dyn FnMut()>>| -> JsValue {
+            fn optional<T: ?Sized>(c: &Option<Closure<T>>) -> JsValue {
                 c.as_ref()
                     .map(|c| JsValue::from(glue::function_of(c).clone()))
                     .unwrap_or(JsValue::UNDEFINED)
-            };
+            }
             ffi::set_tube_media_session(
                 title,
                 artist,
                 artwork_url,
                 glue::function_of(&closures._on_play),
                 glue::function_of(&closures._on_pause),
-                glue::function_of(&closures._on_seek_backward),
-                glue::function_of(&closures._on_seek_forward),
+                &optional(&closures._on_seek_backward),
+                &optional(&closures._on_seek_forward),
                 &optional(&closures._on_prev),
                 &optional(&closures._on_next),
-                glue::function_of(&closures._on_seek_to),
+                &optional(&closures._on_seek_to),
             );
             Self {
                 _closures: closures,
@@ -748,6 +895,14 @@ pub fn update_tube_position_state(duration: f64, playback_rate: f64, position: f
     #[cfg(not(target_arch = "wasm32"))]
     {
         let _ = (duration, playback_rate, position);
+    }
+}
+
+/// Tells the system player that this is a broadcast without a length.
+pub fn set_live_position_state() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ffi::set_live_position_state();
     }
 }
 
@@ -788,6 +943,46 @@ pub async fn is_shaka_supported() -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
         false
+    }
+}
+
+/// Whether pages can feed media to the player themselves. Older iPhones can't: they only play
+/// addresses, and among manifests only HLS.
+pub fn has_media_source() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ["MediaSource", "ManagedMediaSource"].iter().any(|name| {
+            js_sys::Reflect::get(&js_sys::global(), &(*name).into())
+                .is_ok_and(|api| api.is_truthy())
+        })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        false
+    }
+}
+
+/// What the browser says about the connection.
+pub fn link_hints() -> LinkHints {
+    #[cfg(target_arch = "wasm32")]
+    {
+        serde_json::from_str(&ffi::link_hints_json()).unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        LinkHints::default()
+    }
+}
+
+/// Runs `task` once the browser has nothing better to do.
+pub fn when_idle(task: impl FnOnce() + 'static) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        ffi::when_idle(&wasm_bindgen::closure::Closure::once_into_js(task));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = task;
     }
 }
 
@@ -986,10 +1181,14 @@ mod tests {
 
     #[test]
     fn error_info_and_expiry_reason_are_defensive() {
-        let e = ShakaErrorInfo::from_js(1001.0, 1.0, "net".into());
-        assert_eq!(e.code, 1001);
+        let e = ShakaErrorInfo::parse(
+            r#"{"code":1001,"category":1,"severity":1,"status":503,"detail":"net"}"#,
+        );
+        assert_eq!((e.code, e.category, e.status), (1001, 1, 503));
         assert!(!e.is_critical());
-        let e = ShakaErrorInfo::from_js(f64::NAN, f64::NAN, String::new());
+        assert!(!e.is_superseded());
+        assert!(ShakaErrorInfo::parse(r#"{"code":7000,"severity":2}"#).is_superseded());
+        let e = ShakaErrorInfo::parse("not json");
         assert_eq!(e.code, 0);
         assert!(e.is_critical());
         assert_eq!(
@@ -998,6 +1197,94 @@ mod tests {
         );
         assert_eq!(ShakaExpiryReason::parse("gone"), ShakaExpiryReason::Gone);
         assert_eq!(ShakaExpiryReason::parse("???"), ShakaExpiryReason::Gone);
+    }
+
+    fn load() -> ShakaLoad {
+        ShakaLoad {
+            url: "/m.mpd".into(),
+            mime: "application/dash+xml",
+            start: 12.5,
+            max_height: 1080,
+            codec: "vp9",
+            audio_lang: "en".into(),
+            audio_label: "English".into(),
+            live: true,
+        }
+    }
+
+    #[test]
+    fn load_options_use_the_names_the_bridge_reads() {
+        let json: serde_json::Value = serde_json::from_str(&load().to_json()).unwrap();
+        for key in [
+            "url",
+            "mime",
+            "start",
+            "maxHeight",
+            "codec",
+            "audioLang",
+            "audioLabel",
+            "live",
+            "key",
+        ] {
+            assert!(json.get(key).is_some(), "{key}");
+            assert!(
+                include_str!("../../js/tube-bridge.js").contains(&format!("options.{key}")),
+                "{key} is not read by the bridge"
+            );
+        }
+    }
+
+    #[test]
+    fn a_video_loaded_ahead_is_only_used_with_the_same_settings() {
+        let ahead = load();
+        let elsewhere = ShakaLoad {
+            start: 0.0,
+            ..load()
+        };
+        assert_eq!(elsewhere.key(), ahead.key(), "it can start anywhere");
+        for changed in [
+            ShakaLoad {
+                url: "/other.mpd".into(),
+                ..load()
+            },
+            ShakaLoad {
+                codec: "h264",
+                ..load()
+            },
+            ShakaLoad {
+                audio_lang: "de".into(),
+                ..load()
+            },
+            ShakaLoad {
+                audio_label: "Commentary".into(),
+                ..load()
+            },
+            ShakaLoad {
+                max_height: 480,
+                ..load()
+            },
+            ShakaLoad {
+                live: false,
+                ..load()
+            },
+        ] {
+            assert_ne!(changed.key(), ahead.key(), "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_missing_caption_file_does_not_break_playback() {
+        let error = |raw: &str| ShakaErrorInfo::parse(raw);
+        assert!(error(r#"{"code":1001,"category":1,"severity":2,"status":503}"#).is_critical());
+        assert!(
+            !error(r#"{"code":1001,"category":1,"severity":2,"status":503,"captions":true}"#)
+                .is_critical()
+        );
+        let bridge = include_str!("../../js/tube-bridge.js");
+        assert!(
+            bridge.contains("ignoreTextStreamFailures: true"),
+            "Shaka stops the whole stream otherwise"
+        );
     }
 
     #[test]

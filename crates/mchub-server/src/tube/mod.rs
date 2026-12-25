@@ -5,6 +5,7 @@
 //! - [`account`]: per-user state in `mchub.sqlite` (subscriptions, groups, history, playlists, prefs).
 //! - [`sponsorblock`]: privacy-preserving SponsorBlock lookups, votes and submissions.
 //! - [`dearrow`]: DeArrow titles/thumbnails and Return YouTube Dislike counts.
+//! - [`extras`]: the two above for a page that waits for them only a moment.
 //! - [`import_review`]: pending subscription import review (storage + handlers).
 //! - [`channel_kinds`] / [`classify`]: official-artist lookup results and their background worker.
 //! - [`filters`]: server-side clutter / content filter engine.
@@ -15,9 +16,22 @@
 //! - [`archive`]: "Save to Jellyfin" archival jobs.
 //! - [`pot_helper`]: starts and supervises the PO-token helper shipped with releases.
 //! - [`demo`]: deterministic `MCHUB_DEMO_MODE` fixtures.
+//! - [`demo_live`]: the demo broadcast.
 //! - [`service`]: `TubeService` (engine + stores), auth cache, stream guard, RSS breaker.
-//! - [`proxy`]: sealed same-origin media / HLS / caption / image proxies.
+//! - [`proxy`]: sealed same-origin media / caption / image proxies.
+//! - [`hls`]: broadcasts as HLS: shared compact playlists, segments through [`media_cache`].
+//! - [`media_cache`]: media shared between viewers, readable while it is still arriving.
+//! - [`prefetch`]: gets a video ready that somebody is about to open.
+//! - [`ranges`]: one byte range from googlevideo, kept going when upstream breaks or refuses.
+//! - [`segments`]: where the segments of a file are, read from its index.
+//! - [`relay`]: serves ranges through the cache and fetches what each viewer asks for next.
+//! - [`warm`]: fetches the start of a video before the player asks for it.
+//! - [`live`]: broadcasts as DASH, with one upstream poll per broadcast.
 //! - [`feed`]: background RSS feed scheduler and on-demand refresh.
+//! - [`upkeep`]: renews the visitor session before a viewer has to wait for it.
+//! - [`pages`]: YouTube's answers for search, channel, playlist and comment pages, kept briefly.
+//! - [`images`]: signed image proxy with one download per image.
+//! - [`flights`]: one task per key, however many people ask.
 //! - [`routes`]: the `/api/hub/tube/*` Axum router.
 
 pub mod account;
@@ -27,18 +41,32 @@ pub mod channel_kinds;
 pub mod classify;
 pub mod dearrow;
 pub mod demo;
+pub mod demo_live;
+pub mod extras;
 pub mod feed;
 pub mod filters;
+pub mod flights;
 pub mod for_you;
+pub mod hls;
+pub mod images;
 pub mod import_review;
+pub mod live;
+pub mod media_cache;
+pub mod pages;
 pub mod party;
 pub mod pot_helper;
+pub mod prefetch;
 pub mod proxy;
+pub mod ranges;
+pub mod relay;
 pub mod routes;
+pub mod segments;
 pub mod service;
 pub mod signals;
 pub mod sponsorblock;
 pub mod taste;
+pub mod upkeep;
+pub mod warm;
 
 use crate::crypto::Crypto;
 use crate::error::{ApiError, ApiResult};
@@ -48,6 +76,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rand::rngs::SysRng;
 use rand::TryRng;
 use sha2::{Digest, Sha256};
+use std::sync::{Mutex, MutexGuard};
 
 /// Signature domain for `/api/hub/tube/img/{kind}/{id}?sig=...` proxy URLs.
 pub const IMG_SIG_DOMAIN: &str = "mchub-tube-img-v1";
@@ -84,6 +113,12 @@ pub struct TubeWatchedMark {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub completed: bool,
+}
+
+/// Locks `m`, also after a holder panicked: these locks guard caches and bookkeeping that are never
+/// left half changed.
+pub(crate) fn lock<T: ?Sized>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) fn now_iso() -> String {

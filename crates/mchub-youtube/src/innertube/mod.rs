@@ -5,14 +5,18 @@ pub mod comments;
 pub mod parse;
 pub mod player;
 pub mod search;
+pub mod transport;
 
 use crate::clients::ClientProfile;
 use crate::error::YouTubeError;
+use crate::hedge::AttemptClock;
 use crate::limits::{Lane, PolitenessGate};
-use crate::session::VisitorSessionManager;
-use crate::util::read_text_limited;
+use crate::session::{VisitorSessionManager, VisitorSnapshot};
+use crate::util::{into_text, read_json};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::sync::Arc;
+use transport::{HttpReply, HttpRequest, Transport};
 
 /// Base URL of the InnerTube v1 API.
 pub const YOUTUBEI_BASE: &str = "https://www.youtube.com/youtubei/v1/";
@@ -77,10 +81,31 @@ pub fn json_error(json: &Value, endpoint: &str) -> Option<YouTubeError> {
     })
 }
 
+/// One InnerTube request.
+pub struct ApiCall<'a> {
+    pub endpoint: &'a str,
+    /// Who asks.
+    pub profile: &'a ClientProfile,
+    /// Who fetches the visitor session if there is none.
+    pub metadata_profile: &'a ClientProfile,
+    /// Must be an object; its `context` is filled in from `profile`.
+    pub body: Value,
+    pub lane: Lane,
+    /// Started when the request goes out.
+    pub clock: Option<&'a AttemptClock>,
+}
+
+/// What an InnerTube request brought back.
+pub struct ApiAnswer<T> {
+    pub value: T,
+    /// When the visitor session it belongs to was minted. The session may have been replaced
+    /// since the request went out.
+    pub session_at: Option<DateTime<Utc>>,
+}
+
 /// Shared InnerTube caller: politeness gate, visitor session, headers, limits.
-#[derive(Debug)]
 pub struct InnerTubeApi {
-    http: reqwest::Client,
+    transport: Arc<dyn Transport>,
     gate: Arc<PolitenessGate>,
     visitor: Arc<VisitorSessionManager>,
     hl: String,
@@ -89,7 +114,7 @@ pub struct InnerTubeApi {
 
 impl InnerTubeApi {
     pub fn new(
-        http: reqwest::Client,
+        transport: Arc<dyn Transport>,
         gate: Arc<PolitenessGate>,
         visitor: Arc<VisitorSessionManager>,
         hl: &str,
@@ -105,16 +130,12 @@ impl InnerTubeApi {
             }
         };
         Self {
-            http,
+            transport,
             gate,
             visitor,
             hl: sanitize(hl, "en"),
             gl: sanitize(gl, "US"),
         }
-    }
-
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
     }
 
     pub fn gate(&self) -> &Arc<PolitenessGate> {
@@ -139,24 +160,41 @@ impl InnerTubeApi {
         })
     }
 
-    /// Current (or freshly bootstrapped) visitor data; failures degrade to none.
-    pub async fn visitor_data(&self, metadata_profile: &ClientProfile) -> Option<String> {
+    /// Current (or freshly bootstrapped) visitor session; failures degrade to none.
+    pub async fn visitor_session(
+        &self,
+        metadata_profile: &ClientProfile,
+    ) -> Option<VisitorSnapshot> {
         self.visitor
-            .ensure(&self.http, metadata_profile, &self.hl, &self.gl)
+            .ensure(&*self.transport, metadata_profile, &self.hl, &self.gl)
             .await
             .ok()
     }
 
-    /// POST `youtubei/v1/{endpoint}` as `profile`. `body` must be an object;
-    /// its `context` is filled in here.
-    pub async fn call(
-        &self,
-        endpoint: &str,
-        profile: &ClientProfile,
-        metadata_profile: &ClientProfile,
-        mut body: Value,
-        lane: Lane,
-    ) -> Result<Value, YouTubeError> {
+    /// Replaces the visitor session when it is missing or about to be due, so that no viewer's
+    /// request has to. Requests made meanwhile keep using the old one.
+    pub async fn renew_visitor_ahead(&self, metadata_profile: &ClientProfile) {
+        self.visitor
+            .renew_ahead(&*self.transport, metadata_profile, &self.hl, &self.gl)
+            .await;
+    }
+
+    /// POST `youtubei/v1/{endpoint}` and turn the answer into `T` with `read`, which runs on the
+    /// blocking pool when the answer is large. An `Err` is a failure of the call itself; what
+    /// `read` makes of the document is up to `T`.
+    pub async fn call<T, F>(&self, call: ApiCall<'_>, read: F) -> Result<ApiAnswer<T>, YouTubeError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Value) -> T + Send + 'static,
+    {
+        let ApiCall {
+            endpoint,
+            profile,
+            metadata_profile,
+            mut body,
+            lane,
+            clock,
+        } = call;
         if !ALLOWED_ENDPOINTS.contains(&endpoint) {
             return Err(YouTubeError::InvalidInput(format!(
                 "endpoint {endpoint} is not allowed"
@@ -167,20 +205,26 @@ impl InnerTubeApi {
                 "innertube body must be a JSON object".into(),
             ));
         }
-        let _permit = self.permit(lane).await?;
-        let visitor = self.visitor_data(metadata_profile).await;
-        body["context"] = profile.context_json(&self.hl, &self.gl, visitor.as_deref());
-        let url = format!("{YOUTUBEI_BASE}{endpoint}?prettyPrint=false");
-        let mut req = self.http.post(&url).json(&body);
-        for (k, v) in profile.headers(visitor.as_deref()) {
-            req = req.header(k, v);
-        }
-        let resp = req.send().await?;
-        let status = resp.status().as_u16();
-        let text = read_text_limited(resp, MAX_JSON_BODY).await?;
+        let (reply, asked_with) = {
+            let _permit = self.permit(lane).await?;
+            let session = self.visitor_session(metadata_profile).await;
+            let visitor = session.as_ref().map(|s| s.visitor_data.as_str());
+            body["context"] = profile.context_json(&self.hl, &self.gl, visitor);
+            if let Some(clock) = clock {
+                clock.start();
+            }
+            let request = HttpRequest {
+                url: format!("{YOUTUBEI_BASE}{endpoint}?prettyPrint=false"),
+                headers: profile.headers(visitor),
+                body: Some(body),
+                limit: MAX_JSON_BODY,
+            };
+            (self.transport.send(request).await?, session)
+        };
+        let HttpReply { status, body } = reply;
         if let Some(err) = status_error(status, endpoint) {
             // Prefer the upstream message when the error body is JSON.
-            if let Ok(json) = serde_json::from_str::<Value>(&text) {
+            if let Ok(json) = serde_json::from_slice::<Value>(&body) {
                 if let Some(detailed) = json_error(&json, endpoint) {
                     if detailed.kind() == err.kind() {
                         return Err(detailed);
@@ -192,18 +236,27 @@ impl InnerTubeApi {
             }
             return Err(err);
         }
-        let json: Value = serde_json::from_str(&text)
-            .map_err(|e| YouTubeError::Parse(format!("{endpoint}: invalid json: {e}")))?;
-        if let Some(err) = json_error(&json, endpoint) {
-            return Err(err);
+        let name = endpoint.to_string();
+        let (visitor, value) = read_json(body, move |json| {
+            if let Some(err) = json_error(&json, &name) {
+                return Err(err);
+            }
+            let visitor = json
+                .pointer("/responseContext/visitorData")
+                .and_then(Value::as_str)
+                .map(String::from);
+            Ok((visitor, read(json)))
+        })
+        .await?;
+        if let Some(visitor) = visitor {
+            self.visitor.observe_response_visitor_data(&visitor);
         }
-        if let Some(vd) = json
-            .pointer("/responseContext/visitorData")
-            .and_then(Value::as_str)
-        {
-            self.visitor.observe_response_visitor_data(vd);
-        }
-        Ok(json)
+        // Whoever asks without a session is given one with the answer.
+        let session = asked_with.or_else(|| self.visitor.snapshot());
+        Ok(ApiAnswer {
+            value,
+            session_at: session.map(|s| s.updated_at),
+        })
     }
 
     /// GET a text resource on a YouTube host (player JS, iframe API, RSS,
@@ -234,18 +287,22 @@ impl InnerTubeApi {
             )));
         }
         let _permit = self.permit(lane).await?;
-        let resp = self
-            .http
-            .get(parsed)
-            .header("User-Agent", user_agent)
-            .header("Accept-Language", "en-US,en;q=0.9")
-            .send()
+        let reply = self
+            .transport
+            .send(HttpRequest {
+                url: parsed.into(),
+                headers: vec![
+                    ("User-Agent", user_agent.to_string()),
+                    ("Accept-Language", "en-US,en;q=0.9".to_string()),
+                ],
+                body: None,
+                limit,
+            })
             .await?;
-        let status = resp.status().as_u16();
-        if let Some(err) = status_error(status, "get") {
+        if let Some(err) = status_error(reply.status, "get") {
             return Err(err);
         }
-        read_text_limited(resp, limit).await
+        into_text(reply.body)
     }
 }
 

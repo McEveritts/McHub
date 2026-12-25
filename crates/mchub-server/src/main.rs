@@ -148,6 +148,12 @@ async fn run_server() -> anyhow::Result<()> {
             mchub_server::tube::classify::run_import_classifier,
         ),
         spawn_worker(
+            "Tube upkeep",
+            &state,
+            &shutdown_rx,
+            mchub_server::tube::upkeep::run_upkeep,
+        ),
+        spawn_worker(
             "PO-token helper",
             &state,
             &shutdown_rx,

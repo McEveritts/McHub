@@ -1,4 +1,10 @@
 //! Upstream politeness: rate lanes, per-client circuit breakers, single-flight.
+//!
+//! What gets an address limited is how much it asks for per hour, not how close together a
+//! handful of requests are: a browser opening one YouTube page sends dozens at once. So the
+//! foreground lane has a low sustained rate and a burst large enough that somebody opening
+//! several videos in a row never waits for a token. When there is a queue anyway, whoever
+//! pressed play goes first.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures::future::{BoxFuture, FutureExt, Shared};
@@ -7,20 +13,30 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::hash::Hash;
 use std::panic::{resume_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-/// Foreground lane burst size.
-pub const FOREGROUND_BURST: f64 = 6.0;
-/// Foreground lane concurrency.
-pub const FOREGROUND_CONCURRENCY: usize = 4;
+/// Foreground burst size. Opening a video takes two requests, so eight videos in a row.
+pub const FOREGROUND_BURST: f64 = 16.0;
+/// Foreground requests at a time, playback aside.
+pub const FOREGROUND_CONCURRENCY: usize = 6;
+/// Slots on top of [`FOREGROUND_CONCURRENCY`] that only playback may use.
+pub const PLAYBACK_EXTRA_SLOTS: usize = 2;
+/// Tokens the other foreground requests leave for playback.
+pub const PLAYBACK_RESERVE: f64 = 4.0;
 /// Background lane burst size.
 pub const BACKGROUND_BURST: f64 = 2.0;
 /// Background lane concurrency.
 pub const BACKGROUND_CONCURRENCY: usize = 1;
+/// Wrong guesses that may be made in a row (see [`Lane::Likely`]).
+pub const LIKELY_BURST: f64 = 8.0;
+/// Share of the foreground rate that wrong guesses may use up: one every 15 s at the default
+/// 2 requests per second.
+pub const LIKELY_SHARE: f64 = 1.0 / 30.0;
+/// Foreground tokens that must be left for a guess to be made.
+pub const LIKELY_MIN_TOKENS: f64 = FOREGROUND_BURST / 2.0;
 /// Breaker backoff ladder base (doubles per trip, capped at 64 minutes).
 pub const BREAKER_BASE: Duration = Duration::from_secs(120);
 pub const BREAKER_MAX: Duration = Duration::from_secs(64 * 60);
@@ -30,13 +46,20 @@ pub const BREAKER_FAILURE_THRESHOLD: u32 = 3;
 /// Which lane an upstream call travels in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum Lane {
+    /// Somebody pressed play and sees nothing yet. Same budget as `Foreground`, first in line.
+    Playback,
     /// User-facing requests (watch page, search, channel browse).
     #[default]
     Foreground,
-    /// Prefetch / feed polling; yields to any waiting foreground request.
+    /// Feed polling and other work nobody waits for; yields to any waiting foreground request.
     Background,
     /// Best-effort: proceed only if a foreground slot is free right now.
     Opportunistic,
+    /// Somebody will probably ask for this in a moment. Never waits, and proceeds only while
+    /// there is plenty to spare. The request comes out of the foreground budget, so guessing
+    /// never raises the total. A second, small budget pays for wrong guesses only: a guess that
+    /// comes true is given back, because the viewer would have made the request anyway.
+    Likely,
 }
 
 /// Classic token bucket (tokens refill continuously at `rate` per second).
@@ -62,53 +85,166 @@ impl TokenBucket {
         }
     }
 
-    fn refill(&self, state: &mut (f64, Instant)) {
+    /// The bucket, refilled up to now.
+    fn refilled(&self) -> MutexGuard<'_, (f64, Instant)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(state.1).as_secs_f64();
         state.0 = (state.0 + elapsed * self.rate).min(self.burst);
         state.1 = now;
+        state
+    }
+
+    /// Takes a token when that leaves at least `reserve`, or says how long until it would.
+    fn take_above(&self, reserve: f64) -> Result<(), Duration> {
+        let mut state = self.refilled();
+        let missing = 1.0 + reserve - state.0;
+        if missing <= 0.0 {
+            state.0 -= 1.0;
+            Ok(())
+        } else {
+            Err(Duration::from_secs_f64((missing / self.rate).max(0.001)))
+        }
     }
 
     /// Take a token if one is available right now.
     pub fn try_acquire(&self) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.refill(&mut state);
-        if state.0 >= 1.0 {
-            state.0 -= 1.0;
-            true
-        } else {
-            false
-        }
+        self.take_above(0.0).is_ok()
     }
 
     /// Wait until a token is available, then take it.
     pub async fn acquire(&self) {
-        loop {
-            let wait = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                self.refill(&mut state);
-                if state.0 >= 1.0 {
-                    state.0 -= 1.0;
-                    return;
-                }
-                Duration::from_secs_f64(((1.0 - state.0) / self.rate).max(0.001))
-            };
+        while let Err(wait) = self.take_above(0.0) {
             tokio::time::sleep(wait).await;
         }
     }
 
-    pub fn available(&self) -> f64 {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.refill(&mut state);
-        state.0
+    /// Gives a token back.
+    pub fn refund(&self) {
+        let mut state = self.refilled();
+        state.0 = (state.0 + 1.0).min(self.burst);
     }
+
+    pub fn available(&self) -> f64 {
+        self.refilled().0
+    }
+}
+
+/// Place in the foreground queue: playback before the rest, then first come, first served.
+type Place = (u8, u64);
+
+#[derive(Debug, Default)]
+struct ForegroundState {
+    running: usize,
+    arrivals: u64,
+    waiting: BTreeMap<Place, Arc<Notify>>,
+}
+
+/// The foreground lanes: one budget, one queue.
+#[derive(Debug)]
+struct Foreground {
+    bucket: TokenBucket,
+    state: Mutex<ForegroundState>,
+    /// Signalled when the queue empties.
+    idle: Notify,
+}
+
+/// Why a foreground request cannot start yet.
+enum Hold {
+    /// Not its turn, or every slot is taken: somebody will wake it.
+    Turn,
+    Token(Duration),
+}
+
+impl Foreground {
+    fn lock(&self) -> MutexGuard<'_, ForegroundState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn waiters(&self) -> usize {
+        self.lock().waiting.len()
+    }
+
+    /// Starts a request at `place` in the queue if nobody is before it.
+    fn try_start(&self, place: Place) -> Result<(), Hold> {
+        let mut state = self.lock();
+        let playback = place.0 == rank(Lane::Playback);
+        let (slots, reserve) = if playback {
+            (FOREGROUND_CONCURRENCY + PLAYBACK_EXTRA_SLOTS, 0.0)
+        } else {
+            (FOREGROUND_CONCURRENCY, PLAYBACK_RESERVE)
+        };
+        let first = state.waiting.keys().next().is_none_or(|k| *k >= place);
+        if !first || state.running >= slots {
+            return Err(Hold::Turn);
+        }
+        self.bucket.take_above(reserve).map_err(Hold::Token)?;
+        state.running += 1;
+        Ok(())
+    }
+
+    /// Lets the first in line look again.
+    fn wake_first(&self, state: &ForegroundState) {
+        match state.waiting.values().next() {
+            Some(first) => first.notify_one(),
+            None => self.idle.notify_waiters(),
+        }
+    }
+}
+
+fn rank(lane: Lane) -> u8 {
+    u8::from(lane != Lane::Playback)
+}
+
+/// A place in the queue, given up when dropped.
+struct Ticket<'a> {
+    lane: &'a Foreground,
+    place: Place,
+    wake: Arc<Notify>,
+}
+
+impl<'a> Ticket<'a> {
+    fn draw(lane: &'a Foreground, rank: u8) -> Self {
+        let wake = Arc::new(Notify::new());
+        let mut state = lane.lock();
+        state.arrivals += 1;
+        let place = (rank, state.arrivals);
+        state.waiting.insert(place, Arc::clone(&wake));
+        Self { lane, place, wake }
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        let mut state = self.lane.lock();
+        state.waiting.remove(&self.place);
+        self.lane.wake_first(&state);
+    }
+}
+
+/// Gives a foreground slot back when dropped.
+#[derive(Debug)]
+struct ForegroundSlot(Arc<Foreground>);
+
+impl Drop for ForegroundSlot {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.running -= 1;
+        self.0.wake_first(&state);
+    }
+}
+
+#[derive(Debug)]
+enum Slot {
+    Foreground { _slot: ForegroundSlot },
+    Background { _permit: OwnedSemaphorePermit },
 }
 
 /// RAII permit for one upstream request.
 #[derive(Debug)]
 pub struct GatePermit {
     lane: Lane,
-    _permit: OwnedSemaphorePermit,
+    _slot: Slot,
 }
 
 impl GatePermit {
@@ -127,66 +263,67 @@ struct BreakerState {
     last_error: Option<String>,
 }
 
-struct WaiterGuard<'a> {
-    count: &'a AtomicUsize,
-    notify: &'a Notify,
-}
-
-impl Drop for WaiterGuard<'_> {
-    fn drop(&mut self) {
-        if self.count.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.notify.notify_waiters();
-        }
-    }
-}
-
 /// Global politeness gate shared by every InnerTube call.
 #[derive(Debug)]
 pub struct PolitenessGate {
-    fg_bucket: TokenBucket,
-    fg_sem: Arc<Semaphore>,
+    fg: Arc<Foreground>,
+    likely_bucket: TokenBucket,
     bg_bucket: TokenBucket,
     bg_sem: Arc<Semaphore>,
-    fg_waiters: AtomicUsize,
-    fg_idle: Notify,
     breakers: Mutex<BTreeMap<String, BreakerState>>,
 }
 
 impl PolitenessGate {
     pub fn new(innertube_rps: f64, background_rps: f64) -> Self {
         Self {
-            fg_bucket: TokenBucket::new(innertube_rps, FOREGROUND_BURST),
-            fg_sem: Arc::new(Semaphore::new(FOREGROUND_CONCURRENCY)),
+            fg: Arc::new(Foreground {
+                bucket: TokenBucket::new(innertube_rps, FOREGROUND_BURST),
+                state: Mutex::default(),
+                idle: Notify::new(),
+            }),
+            likely_bucket: TokenBucket::new(innertube_rps * LIKELY_SHARE, LIKELY_BURST),
             bg_bucket: TokenBucket::new(background_rps, BACKGROUND_BURST),
             bg_sem: Arc::new(Semaphore::new(BACKGROUND_CONCURRENCY)),
-            fg_waiters: AtomicUsize::new(0),
-            fg_idle: Notify::new(),
             breakers: Mutex::new(BTreeMap::new()),
         }
     }
 
     /// Number of foreground requests currently waiting for a slot or token.
     pub fn foreground_waiters(&self) -> usize {
-        self.fg_waiters.load(Ordering::SeqCst)
+        self.fg.waiters()
     }
 
-    /// Acquire a foreground slot (semaphore first, then a rate token).
-    pub async fn foreground(&self) -> GatePermit {
-        self.fg_waiters.fetch_add(1, Ordering::SeqCst);
-        let _guard = WaiterGuard {
-            count: &self.fg_waiters,
-            notify: &self.fg_idle,
-        };
-        let permit = self
-            .fg_sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("politeness semaphore is never closed");
-        self.fg_bucket.acquire().await;
+    fn started(&self, lane: Lane) -> GatePermit {
         GatePermit {
-            lane: Lane::Foreground,
-            _permit: permit,
+            lane,
+            _slot: Slot::Foreground {
+                _slot: ForegroundSlot(Arc::clone(&self.fg)),
+            },
+        }
+    }
+
+    /// Acquire a foreground slot and a rate token.
+    #[cfg(test)]
+    async fn foreground(&self) -> GatePermit {
+        self.queued(Lane::Foreground).await
+    }
+
+    async fn queued(&self, lane: Lane) -> GatePermit {
+        // Behind everybody already waiting in this rank, so a free slot is only taken at once
+        // when nobody else wants it.
+        if self.fg.try_start((rank(lane), u64::MAX)).is_ok() {
+            return self.started(lane);
+        }
+        let ticket = Ticket::draw(&self.fg, rank(lane));
+        loop {
+            match self.fg.try_start(ticket.place) {
+                Ok(()) => return self.started(lane),
+                Err(Hold::Turn) => ticket.wake.notified().await,
+                Err(Hold::Token(wait)) => {
+                    // Somebody more urgent may arrive meanwhile; the next look finds out.
+                    tokio::time::sleep(wait).await;
+                }
+            }
         }
     }
 
@@ -213,14 +350,14 @@ impl PolitenessGate {
             }
             return GatePermit {
                 lane: Lane::Background,
-                _permit: permit,
+                _slot: Slot::Background { _permit: permit },
             };
         }
     }
 
     async fn wait_foreground_idle(&self) {
         while self.foreground_waiters() > 0 {
-            let notified = self.fg_idle.notified();
+            let notified = self.fg.idle.notified();
             if self.foreground_waiters() == 0 {
                 break;
             }
@@ -231,25 +368,37 @@ impl PolitenessGate {
 
     /// Opportunistic lane: a foreground slot right now, or `None`.
     pub fn opportunistic(&self) -> Option<GatePermit> {
-        if self.foreground_waiters() > 0 {
-            return None;
-        }
-        let permit = self.fg_sem.clone().try_acquire_owned().ok()?;
-        if !self.fg_bucket.try_acquire() {
-            return None;
-        }
-        Some(GatePermit {
-            lane: Lane::Opportunistic,
-            _permit: permit,
-        })
+        self.right_now(Lane::Opportunistic)
     }
 
-    /// Acquire a permit for `lane` (`None` only for a busy opportunistic lane).
+    fn right_now(&self, lane: Lane) -> Option<GatePermit> {
+        // Last in every queue: anybody waiting goes first.
+        self.fg.try_start((u8::MAX, u64::MAX)).ok()?;
+        Some(self.started(lane))
+    }
+
+    /// Whether a guess may be made now (see [`Lane::Likely`]). Pays for it out of the budget for
+    /// wrong guesses; the request itself still has to go through the gate.
+    pub fn admit_likely(&self) -> bool {
+        let busy = {
+            let state = self.fg.lock();
+            !state.waiting.is_empty() || state.running > FOREGROUND_CONCURRENCY / 2
+        };
+        !busy && self.fg.bucket.available() >= LIKELY_MIN_TOKENS && self.likely_bucket.try_acquire()
+    }
+
+    /// A guess came true.
+    pub fn refund_likely(&self) {
+        self.likely_bucket.refund();
+    }
+
+    /// Acquire a permit for `lane` (`None` only for a busy opportunistic or likely lane).
     pub async fn acquire(&self, lane: Lane) -> Option<GatePermit> {
         match lane {
-            Lane::Foreground => Some(self.foreground().await),
+            Lane::Playback | Lane::Foreground => Some(self.queued(lane).await),
             Lane::Background => Some(self.background().await),
             Lane::Opportunistic => self.opportunistic(),
+            Lane::Likely => self.admit_likely().then(|| self.right_now(lane)).flatten(),
         }
     }
 
@@ -429,18 +578,27 @@ fn truncate(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
-/// Deduplicates concurrent work for the same key: the first caller runs the
-/// future, every concurrent caller awaits the same shared result.
+/// Work under way for one key; resolves for everybody who holds one.
+pub type Flight<V> = Shared<BoxFuture<'static, V>>;
+
+type Inflight<K, V> = Arc<Mutex<HashMap<K, Flight<V>>>>;
+
+/// Deduplicates concurrent work for the same key: the first caller starts it, everybody else
+/// who asks meanwhile gets the same result.
+///
+/// The work runs on a task of its own, so it always finishes. A browser that goes away drops its
+/// request, and work that lived inside that request would stop half way, keep its place at the
+/// politeness gate and make the next caller for the same key inherit a dead transfer.
 pub struct SingleFlight<K, V>
 where
     V: Clone,
 {
-    inflight: Mutex<HashMap<K, Shared<BoxFuture<'static, V>>>>,
+    inflight: Inflight<K, V>,
 }
 
 impl<K, V> Default for SingleFlight<K, V>
 where
-    K: Eq + Hash + Clone,
+    K: Eq + Hash + Clone + Send + 'static,
     V: Clone + Send + Sync + 'static,
 {
     fn default() -> Self {
@@ -448,60 +606,115 @@ where
     }
 }
 
+/// Forgets a flight when its work ends, also when it panics.
+struct Landing<K: Eq + Hash, V: Clone> {
+    inflight: Inflight<K, V>,
+    key: K,
+}
+
+impl<K: Eq + Hash, V: Clone> Drop for Landing<K, V> {
+    fn drop(&mut self) {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+    }
+}
+
 impl<K, V> SingleFlight<K, V>
 where
-    K: Eq + Hash + Clone,
+    K: Eq + Hash + Clone + Send + 'static,
     V: Clone + Send + Sync + 'static,
 {
     pub fn new() -> Self {
         Self {
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     /// Number of keys with work in flight.
-    pub fn in_flight(&self) -> usize {
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
         self.inflight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
     }
 
-    /// Run `make()` unless a call for `key` is already in flight, in which
-    /// case await that call's result instead.
+    /// Whether work for `key` is under way.
+    pub fn is_running(&self, key: &K) -> bool {
+        let map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+        map.contains_key(key)
+    }
+
+    /// Joins the work for `key` or starts it with `make()`, without waiting for it. Needs a
+    /// Tokio runtime.
+    pub fn start<F, Fut>(&self, key: K, make: F) -> Flight<V>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = V> + Send + 'static,
+    {
+        let (done, result) = oneshot::channel();
+        let flight = {
+            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key) {
+                return existing.clone();
+            }
+            let flight = result
+                .map(|value| value.expect("the shared work panicked"))
+                .boxed()
+                .shared();
+            map.insert(key.clone(), flight.clone());
+            flight
+        };
+        let landing = Landing {
+            inflight: Arc::clone(&self.inflight),
+            key,
+        };
+        let work = make();
+        tokio::spawn(async move {
+            let value = AssertUnwindSafe(work).catch_unwind().await;
+            // Whoever comes from here on finds the outcome in the caches, or starts again after
+            // a panic, which ends only those who were waiting for it.
+            drop(landing);
+            match value {
+                Ok(value) => {
+                    let _ = done.send(value);
+                }
+                Err(payload) => {
+                    drop(done);
+                    resume_unwind(payload);
+                }
+            }
+        });
+        flight
+    }
+
+    /// [`Self::start`] and wait for the result.
     pub async fn run<F, Fut>(&self, key: K, make: F) -> V
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = V> + Send + 'static,
     {
-        let shared = {
-            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            match map.get(&key) {
-                Some(existing) => existing.clone(),
-                None => {
-                    let fut: BoxFuture<'static, V> = make().boxed();
-                    let shared = fut.shared();
-                    map.insert(key.clone(), shared.clone());
-                    shared
-                }
-            }
-        };
-        let result = AssertUnwindSafe(shared.clone()).catch_unwind().await;
-        {
-            // Also after a panic: the shared future would panic again for every later caller.
-            let mut map = self.inflight.lock().unwrap_or_else(|e| e.into_inner());
-            if map.get(&key).is_some_and(|current| current.ptr_eq(&shared)) {
-                map.remove(&key);
-            }
-        }
-        result.unwrap_or_else(|payload| resume_unwind(payload))
+        self.start(key, make).await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicU32;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// Lets every spawned task run until it waits for something.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
 
     #[test]
     fn backoff_ladder() {
@@ -690,5 +903,168 @@ mod tests {
         assert!(crashed.await.unwrap_err().is_panic());
         assert_eq!(sf.in_flight(), 0);
         assert_eq!(sf.run("dQw4w9WgXcQ".to_string(), || async { 7 }).await, 7);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn abandoned_work_finishes_and_leaves_nothing_behind() {
+        let gate = Arc::new(PolitenessGate::new(2.0, 0.2));
+        let sf: SingleFlight<u8, u32> = SingleFlight::new();
+        let landed = Arc::new(AtomicU32::new(0));
+        let work = |answer: u32| {
+            let (gate, landed) = (gate.clone(), landed.clone());
+            move || async move {
+                let _permit = gate.foreground().await;
+                tokio::time::sleep(ms(200)).await;
+                landed.store(answer, Ordering::SeqCst);
+                answer
+            }
+        };
+        // A browser that goes away in the middle.
+        let gone = tokio::time::timeout(ms(50), sf.run(1, work(7))).await;
+        assert!(gone.is_err());
+        assert_eq!(sf.in_flight(), 1);
+        // Whoever asks next gets the work already under way, at the pace it was going.
+        let asked = Instant::now();
+        assert_eq!(sf.run(1, work(8)).await, 7);
+        assert_eq!(asked.elapsed(), ms(150));
+
+        let gone = tokio::time::timeout(ms(50), sf.run(2, work(9))).await;
+        assert!(gone.is_err());
+        tokio::time::sleep(ms(200)).await;
+        assert_eq!(landed.load(Ordering::SeqCst), 9, "finished all the same");
+        assert_eq!(sf.in_flight(), 0);
+        assert_eq!(gate.fg.lock().running, 0, "no slot is lost");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn eight_videos_in_a_row_start_without_waiting() {
+        let gate = PolitenessGate::new(2.0, 0.2);
+        let begun = Instant::now();
+        for _ in 0..8 {
+            // `/player` and `/next`.
+            drop(gate.acquire(Lane::Playback).await);
+            drop(gate.acquire(Lane::Foreground).await);
+        }
+        assert!(begun.elapsed() < ms(2100), "{:?}", begun.elapsed());
+
+        let gate = PolitenessGate::new(2.0, 0.2);
+        let begun = Instant::now();
+        for _ in 0..8 {
+            drop(gate.acquire(Lane::Playback).await);
+        }
+        assert_eq!(begun.elapsed(), Duration::ZERO);
+        // The sustained rate is what it always was.
+        for _ in 0..100 {
+            drop(gate.acquire(Lane::Playback).await);
+        }
+        let took = begun.elapsed();
+        assert!(took >= Duration::from_secs(45), "{took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_goes_first_and_has_tokens_of_its_own() {
+        let gate = Arc::new(PolitenessGate::new(2.0, 0.2));
+        // Browsing uses up everything but the reserve.
+        let ordinary = (FOREGROUND_BURST - PLAYBACK_RESERVE) as usize;
+        for _ in 0..ordinary {
+            drop(gate.foreground().await);
+        }
+        let begun = Instant::now();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let ask = |lane: Lane| {
+            let (gate, order) = (gate.clone(), order.clone());
+            tokio::spawn(async move {
+                let _permit = gate.acquire(lane).await;
+                order.lock().unwrap().push((lane, begun.elapsed()));
+            })
+        };
+        let browsing = [ask(Lane::Foreground), ask(Lane::Foreground)];
+        settle().await;
+        assert_eq!(gate.foreground_waiters(), 2);
+        ask(Lane::Playback).await.unwrap();
+        for waiting in browsing {
+            waiting.await.unwrap();
+        }
+        let order = order.lock().unwrap().clone();
+        assert_eq!(order[0], (Lane::Playback, Duration::ZERO));
+        assert_eq!(order[1].0, Lane::Foreground);
+        // The token playback took has to come back as well.
+        assert!(order[1].1 >= ms(990), "{order:?}");
+        assert!(order[2].1 >= ms(1490), "{order:?}");
+        assert_eq!(gate.foreground_waiters(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_has_slots_of_its_own() {
+        let gate = Arc::new(PolitenessGate::new(100.0, 1.0));
+        let mut held = Vec::new();
+        for _ in 0..FOREGROUND_CONCURRENCY {
+            held.push(gate.foreground().await);
+        }
+        let mut playing = Vec::new();
+        for _ in 0..PLAYBACK_EXTRA_SLOTS {
+            playing.push(gate.acquire(Lane::Playback).await);
+        }
+        let ask = |lane: Lane| {
+            let gate = gate.clone();
+            tokio::spawn(async move { gate.acquire(lane).await })
+        };
+        let browse = ask(Lane::Foreground);
+        settle().await;
+        let play = ask(Lane::Playback);
+        settle().await;
+        assert!(!play.is_finished() && !browse.is_finished());
+        held.pop();
+        settle().await;
+        assert!(play.is_finished(), "first in line although it came last");
+        assert!(!browse.is_finished());
+
+        // Somebody who gives up does not block those behind.
+        let impatient = ask(Lane::Playback);
+        settle().await;
+        impatient.abort();
+        held.pop();
+        held.pop();
+        held.pop();
+        settle().await;
+        assert!(browse.is_finished());
+        assert_eq!(gate.foreground_waiters(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn guesses_never_wait_and_only_wrong_ones_cost() {
+        let gate = PolitenessGate::new(2.0, 0.2);
+        let guess = || gate.admit_likely();
+        // Right every time: only the ordinary budget limits it.
+        for _ in 0..20 {
+            assert!(guess());
+            gate.refund_likely();
+        }
+        // Wrong every time: the burst, then one per 15 seconds.
+        let right_away = (0..20).filter(|_| guess()).count();
+        assert_eq!(right_away, LIKELY_BURST as usize);
+        tokio::time::sleep(ms(15_100)).await;
+        assert!(guess());
+        assert!(!guess());
+
+        // Never at the expense of somebody else.
+        let gate = PolitenessGate::new(2.0, 0.2);
+        for _ in 0..=(FOREGROUND_BURST - LIKELY_MIN_TOKENS) as usize {
+            drop(gate.foreground().await);
+        }
+        assert!(!gate.admit_likely(), "tokens are running low");
+        assert!(gate.acquire(Lane::Likely).await.is_none());
+
+        let gate = PolitenessGate::new(2.0, 0.2);
+        let mut held = Vec::new();
+        for _ in 0..=FOREGROUND_CONCURRENCY / 2 {
+            held.push(gate.foreground().await);
+        }
+        assert!(!gate.admit_likely(), "slots are busy");
+        held.clear();
+        assert_eq!(
+            gate.acquire(Lane::Likely).await.map(|p| p.lane()),
+            Some(Lane::Likely)
+        );
     }
 }

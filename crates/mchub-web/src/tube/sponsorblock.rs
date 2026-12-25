@@ -94,6 +94,18 @@ fn is_valid_segment(seg: &SponsorSegment) -> bool {
     }
 }
 
+/// Well-formed segments, each once, by start.
+fn usable_segments(segments: Vec<SponsorSegment>) -> Vec<SponsorSegment> {
+    let mut seen = HashSet::new();
+    let mut segments: Vec<SponsorSegment> = segments
+        .into_iter()
+        .filter(is_valid_segment)
+        .filter(|s| seen.insert(s.uuid.clone()))
+        .collect();
+    segments.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
+    segments
+}
+
 fn inside(seg: &SponsorSegment, t: f64) -> bool {
     t >= seg.start_secs - START_TOLERANCE_SECS && t < seg.end_secs - END_TOLERANCE_SECS
 }
@@ -121,16 +133,21 @@ impl SponsorBlockEngine {
         ssai_suspected: bool,
     ) -> Option<bool> {
         let restore = self.clear();
-        let mut seen = HashSet::new();
-        let mut segments: Vec<SponsorSegment> = segments
-            .into_iter()
-            .filter(is_valid_segment)
-            .filter(|s| seen.insert(s.uuid.clone()))
-            .collect();
-        segments.sort_by(|a, b| a.start_secs.total_cmp(&b.start_secs));
-        self.segments = segments;
+        self.segments = usable_segments(segments);
         self.ssai_suspected = ssai_suspected;
         restore
+    }
+
+    /// Takes over segments that arrived after playback began. What the viewer undid or seeked
+    /// into stays as it is. Returns whether anything changed.
+    pub fn update_segments(&mut self, segments: Vec<SponsorSegment>, ssai_suspected: bool) -> bool {
+        let segments = usable_segments(segments);
+        if segments == self.segments && ssai_suspected == self.ssai_suspected {
+            return false;
+        }
+        self.segments = segments;
+        self.ssai_suspected = ssai_suspected;
+        true
     }
 
     /// Forgets the current video. Returns the mute state to restore, if SponsorBlock muted.
@@ -532,6 +549,34 @@ mod tests {
         // A new video resets the session Undo set.
         e.load_video(vec![seg("a", "sponsor", "skip", 30.0, 60.0)], false);
         assert!(!e.is_unskipped("a"));
+    }
+
+    #[test]
+    fn segments_that_arrive_late_keep_what_the_viewer_did() {
+        let mut e = engine(vec![seg("a", "sponsor", "skip", 30.0, 60.0)]);
+        e.mark_unskipped("a");
+        let late = vec![
+            seg("a", "sponsor", "skip", 30.0, 60.0),
+            seg("m", "sponsor", "mute", 70.0, 80.0),
+            seg("b", "sponsor", "skip", 5.0, 9.0),
+        ];
+        assert!(e.update_segments(late.clone(), false));
+        assert!(!e.update_segments(late, false), "nothing new");
+        assert!(e.is_unskipped("a"));
+        assert!(e.evaluate_at(31.0, 1.0, false, &prefs()).skip_to.is_none());
+        // Playback is already inside a segment nobody knew about: it is skipped from there.
+        let (target, _) = e.evaluate_at(6.0, 1.0, false, &prefs()).skip_to.unwrap();
+        assert_eq!(target, 9.0);
+        // A mute in progress ends when its segment turns out to be gone.
+        assert_eq!(
+            e.evaluate_at(71.0, 1.0, false, &prefs()).should_mute,
+            Some(true)
+        );
+        assert!(e.update_segments(Vec::new(), false));
+        assert_eq!(
+            e.evaluate_at(72.0, 1.0, false, &prefs()).should_mute,
+            Some(false)
+        );
     }
 
     #[test]

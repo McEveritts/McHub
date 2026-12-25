@@ -33,6 +33,8 @@ pub const FEED_RETENTION_DAYS: i64 = 120;
 pub const BRANDING_TTL_SECS: i64 = 24 * 3_600;
 /// Channels not polled within this window count as stale in feed health.
 pub const FEED_STALE_AFTER_SECS: i64 = 6 * 3_600;
+/// From this many channels on, the feed is read by date instead of channel by channel.
+const FEED_BY_DATE_FROM_CHANNELS: usize = 400;
 
 const POLL_HOT_SECS: i64 = 15 * 60;
 const POLL_WARM_SECS: i64 = 60 * 60;
@@ -150,6 +152,9 @@ CREATE TABLE IF NOT EXISTS tube_videos (
 );
 CREATE INDEX IF NOT EXISTS idx_tube_videos_channel_published
     ON tube_videos(channel_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tube_videos_published
+    ON tube_videos(published_at DESC, video_id DESC, channel_id, kind);
+CREATE INDEX IF NOT EXISTS idx_tube_videos_channel_views ON tube_videos(channel_id, views);
 CREATE TABLE IF NOT EXISTS tube_branding_cache (
     video_id TEXT PRIMARY KEY,
     dearrow_title TEXT,
@@ -182,6 +187,8 @@ CREATE TABLE IF NOT EXISTS tube_known_videos (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_tube_known_videos_channel
     ON tube_known_videos(channel_id, published_at DESC);
+CREATE INDEX IF NOT EXISTS idx_tube_known_videos_channel_views
+    ON tube_known_videos(channel_id, views);
 CREATE INDEX IF NOT EXISTS idx_tube_known_videos_updated ON tube_known_videos(updated_at);
 CREATE TABLE IF NOT EXISTS tube_related_sources (
     video_id TEXT PRIMARY KEY,
@@ -376,6 +383,7 @@ impl FeedVideoRow {
             is_members_only: self.is_members_only,
             watched_secs: None,
             completed: false,
+            branding_pending: false,
         }
     }
 }
@@ -639,8 +647,12 @@ impl TubeCache {
 
     // ----- visitor session -------------------------------------------------------------------
 
-    /// Returns the persisted `visitorData` when younger than `max_age_secs`.
-    pub fn get_visitor_data(&self, max_age_secs: i64, now: i64) -> ApiResult<Option<String>> {
+    /// The persisted `visitorData` and when it was minted, if younger than `max_age_secs`.
+    pub fn get_visitor_data(
+        &self,
+        max_age_secs: i64,
+        now: i64,
+    ) -> ApiResult<Option<(String, i64)>> {
         let conn = self.conn()?;
         let row: Option<(String, i64)> = conn
             .query_row(
@@ -649,9 +661,7 @@ impl TubeCache {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok(row
-            .filter(|(_, updated)| now - updated < max_age_secs)
-            .map(|(data, _)| data))
+        Ok(row.filter(|(_, updated)| now - updated < max_age_secs))
     }
 
     pub fn set_visitor_data(&self, visitor_data: &str, now: i64) -> ApiResult<()> {
@@ -1098,11 +1108,23 @@ impl TubeCache {
         if channel_ids.is_empty() {
             return Ok(0);
         }
+        let ids = json_array(channel_ids)?;
         let conn = self.conn()?;
+        // Every feed request asks, and almost none has anything to add: look first, so reading
+        // the feed does not queue behind whoever is writing.
+        let missing: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM json_each(?1)
+                            WHERE value NOT IN (SELECT channel_id FROM tube_channels))",
+            params![ids],
+            |r| r.get(0),
+        )?;
+        if !missing {
+            return Ok(0);
+        }
         Ok(conn.execute(
             "INSERT OR IGNORE INTO tube_channels (channel_id, next_poll_at, updated_at)
              SELECT DISTINCT value, 0, ?2 FROM json_each(?1)",
-            params![json_array(channel_ids)?, now],
+            params![ids, now],
         )?)
     }
 
@@ -1380,21 +1402,15 @@ impl TubeCache {
             }
             None => None,
         };
+        let by_date = channel_ids.len() >= FEED_BY_DATE_FROM_CHANNELS;
         let conn = self.conn()?;
-        let mut stmt = conn.prepare(&format!(
-            "{FEED_SELECT}
-             WHERE v.channel_id IN (SELECT value FROM json_each(?1))
-               AND (?2 IS NULL OR v.published_at < ?2 OR (v.published_at = ?2 AND v.video_id < ?3))
-               AND (?5 IS NULL OR v.kind IN (SELECT value FROM json_each(?5)))
-             ORDER BY v.published_at DESC, v.video_id DESC
-             LIMIT ?4"
-        ))?;
+        let mut stmt = conn.prepare_cached(&feed_sql(by_date))?;
         let fetch = i64::try_from(limit + 1).unwrap_or(i64::MAX);
         let rows = stmt.query_map(
             params![
                 json_array(channel_ids)?,
-                cursor.map(|c| c.published_at),
-                cursor.map(|c| c.video_id.as_str()),
+                cursor.map_or(i64::MAX, |c| c.published_at),
+                cursor.map_or("", |c| c.video_id.as_str()),
                 fetch,
                 kinds_json.as_deref()
             ],
@@ -1735,17 +1751,37 @@ impl TubeCache {
         dearrow_thumbnail_url: Option<&str>,
         now: i64,
     ) -> ApiResult<()> {
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO tube_branding_cache (video_id, dearrow_title, dearrow_thumbnail_url, fetched_at, dearrow_fetched_at)
-             VALUES (?1, ?2, ?3, ?4, ?4)
-             ON CONFLICT(video_id) DO UPDATE SET
-                 dearrow_title = excluded.dearrow_title,
-                 dearrow_thumbnail_url = excluded.dearrow_thumbnail_url,
-                 fetched_at = excluded.fetched_at,
-                 dearrow_fetched_at = excluded.dearrow_fetched_at",
-            params![video_id, non_empty(dearrow_title), non_empty(dearrow_thumbnail_url), now],
-        )?;
+        self.upsert_branding_many([(video_id, dearrow_title, dearrow_thumbnail_url)], now)
+    }
+
+    /// [`Self::upsert_branding`] for several `(video id, title, thumbnail)` at once.
+    pub fn upsert_branding_many<'a>(
+        &self,
+        rows: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<&'a str>)>,
+        now: i64,
+    ) -> ApiResult<()> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO tube_branding_cache (video_id, dearrow_title, dearrow_thumbnail_url, fetched_at, dearrow_fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?4)
+                 ON CONFLICT(video_id) DO UPDATE SET
+                     dearrow_title = excluded.dearrow_title,
+                     dearrow_thumbnail_url = excluded.dearrow_thumbnail_url,
+                     fetched_at = excluded.fetched_at,
+                     dearrow_fetched_at = excluded.dearrow_fetched_at",
+            )?;
+            for (video_id, title, thumbnail_url) in rows {
+                stmt.execute(params![
+                    video_id,
+                    non_empty(title),
+                    non_empty(thumbnail_url),
+                    now
+                ])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1835,6 +1871,22 @@ const FEED_SELECT: &str = "SELECT v.video_id, v.channel_id, v.title, v.published
     COALESCE(c.name, ''), c.avatar_url, COALESCE(c.verified, 0)
     FROM tube_videos v
     LEFT JOIN tube_channels c ON c.channel_id = v.channel_id";
+
+/// One page of the feed. With many channels nearly every recent video qualifies, so `by_date`
+/// walks the videos newest first and stops when the page is full; the `+` keeps SQLite off the
+/// per-channel index, which would read and sort everything those channels ever posted. With few
+/// channels that is the short way round.
+fn feed_sql(by_date: bool) -> String {
+    let plus = if by_date { "+" } else { "" };
+    format!(
+        "{FEED_SELECT}
+         WHERE {plus}v.channel_id IN (SELECT value FROM json_each(?1))
+           AND (v.published_at, v.video_id) < (?2, ?3)
+           AND (?5 IS NULL OR v.kind IN (SELECT value FROM json_each(?5)))
+         ORDER BY v.published_at DESC, v.video_id DESC
+         LIMIT ?4"
+    )
+}
 
 /// Same columns as [`FEED_SELECT`].
 const KNOWN_SELECT: &str = "SELECT video_id, channel_id, title, published_at, duration_secs,
@@ -1946,6 +1998,8 @@ pub const THUMB_CACHE_MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const THUMB_TMP_PREFIX: &str = ".tmp-";
 const THUMB_EXT: &str = "img";
 const THUMB_STALE_TMP_SECS: u64 = 3_600;
+/// How old an image's "last used" date may get before reading it writes a new one.
+const THUMB_TOUCH_AFTER: Duration = Duration::from_secs(3_600);
 
 struct ThumbInner {
     dir: PathBuf,
@@ -2025,10 +2079,21 @@ impl ThumbDiskCache {
     }
 
     pub fn get_blocking(&self, key: &str) -> Option<Bytes> {
+        use std::io::Read as _;
         let path = self.path_for(key);
-        let data = std::fs::read(&path).ok()?;
-        if let Ok(file) = std::fs::File::options().write(true).open(&path) {
-            let _ = file.set_modified(SystemTime::now());
+        let mut file = std::fs::File::open(&path).ok()?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).ok()?;
+        // The date is only there to find what nobody looks at, so it need not be exact: a page
+        // of images seen again must not turn into a page of disk writes.
+        let used_lately = file
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age < THUMB_TOUCH_AFTER));
+        if !used_lately {
+            if let Ok(file) = std::fs::File::options().write(true).open(&path) {
+                let _ = file.set_modified(SystemTime::now());
+            }
         }
         Some(Bytes::from(data))
     }
@@ -2226,6 +2291,76 @@ mod tests {
         }
     }
 
+    /// Every page of the feed, as the ids of its videos.
+    fn feed_pages(
+        cache: &TubeCache,
+        channels: &[String],
+        kinds: Option<&[TubeVideoKind]>,
+    ) -> Vec<Vec<String>> {
+        let mut pages = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = cache
+                .feed_page_filtered(channels, kinds, cursor.as_ref(), 7)
+                .unwrap();
+            pages.push(page.rows.into_iter().map(|r| r.video_id).collect());
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                return pages;
+            }
+        }
+    }
+
+    #[test]
+    fn the_feed_is_the_same_for_few_and_for_many_channels() {
+        let (_dir, cache) = temp_cache();
+        let videos: Vec<CachedVideo> = (0..90)
+            .map(|n| {
+                // Several videos share each date, and every third is from a channel not followed.
+                let mut video = video(n, &chan(n % 6), 1_000 + (n as i64 * 7) % 20);
+                if n % 4 == 0 {
+                    video.kind = TubeVideoKind::Short;
+                }
+                video
+            })
+            .collect();
+        cache.upsert_videos(&videos, 2_000).unwrap();
+
+        let few: Vec<String> = (0..4).map(chan).collect();
+        let mut many = few.clone();
+        many.extend((100..100 + FEED_BY_DATE_FROM_CHANNELS).map(chan));
+        for kinds in [None, Some(&[TubeVideoKind::Short][..])] {
+            let pages = feed_pages(&cache, &few, kinds);
+            assert_eq!(pages, feed_pages(&cache, &many, kinds));
+
+            let mut expected: Vec<&CachedVideo> = videos
+                .iter()
+                .filter(|v| few.contains(&v.channel_id))
+                .filter(|v| kinds.is_none_or(|kinds| kinds.contains(&v.kind)))
+                .collect();
+            expected.sort_by_key(|v| std::cmp::Reverse((v.published_at, v.video_id.clone())));
+            let expected: Vec<String> = expected.iter().map(|v| v.video_id.clone()).collect();
+            assert_eq!(pages.concat(), expected);
+        }
+    }
+
+    #[test]
+    fn a_feed_of_many_channels_does_not_read_them_all() {
+        let (_dir, cache) = temp_cache();
+        let conn = cache.conn().unwrap();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", feed_sql(true)))
+            .unwrap();
+        let steps: Vec<String> = stmt
+            .query_map(params!["[]", 0, "", 31, None::<String>], |row| row.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let steps = steps.join("\n");
+        assert!(steps.contains("idx_tube_videos_published"), "{steps}");
+        assert!(!steps.contains("ORDER BY"), "sorts everything: {steps}");
+    }
+
     #[test]
     fn related_lists_keep_order_refresh_daily_and_age_out() {
         let (_dir, cache) = temp_cache();
@@ -2323,8 +2458,8 @@ mod tests {
         let (_dir, cache) = temp_cache();
         cache.set_visitor_data("CgtWSVM", 100).unwrap();
         assert_eq!(
-            cache.get_visitor_data(50, 120).unwrap().as_deref(),
-            Some("CgtWSVM")
+            cache.get_visitor_data(50, 120).unwrap(),
+            Some(("CgtWSVM".to_string(), 100))
         );
         assert_eq!(cache.get_visitor_data(10, 120).unwrap(), None);
 

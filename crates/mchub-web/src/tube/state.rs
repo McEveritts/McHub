@@ -10,6 +10,8 @@
 //!   `visibilitychange` / `pagehide` / logout),
 //! - the remote-device "Continue here" handoff offer.
 //!
+//! Opening videos, repairs, broadcasts and looking ahead live in [`crate::tube::playback`].
+//!
 //! The persistent `<TubePlayerHost>` binds its ONE `<video>` and ONE `<audio>` element here and
 //! attaches the ONE Shaka player; everything else talks to playback through this context.
 
@@ -19,19 +21,22 @@ use std::rc::Rc;
 use gloo_timers::callback::{Interval, Timeout};
 use leptos::prelude::*;
 use mchub_models::{
-    is_safe_tube_party_code, is_valid_yt_video_id, SponsorSegment, SponsorSubmitRequest,
-    SponsorVoteRequest, TubeAudioTrackOption, TubeCaptionTrack, TubePartyControlAction,
-    TubePartyControlRequest, TubePartyCreateRequest, TubePartyRoomState, TubePrefs,
-    TubePrefsEnvelope, TubeProgressRequest, TubeQualityPref, TubeSignal, TubeSignalKind,
-    TubeSignalsRequest, TubeVideoKind, TubeVideoSummary, TubeWatchResponse, WsClientEvent,
-    WsServerEvent,
+    is_safe_tube_party_code, SponsorSegment, SponsorSubmitRequest, SponsorVoteRequest,
+    TubeAudioTrackOption, TubeCaptionTrack, TubePartyControlAction, TubePartyControlRequest,
+    TubePartyCreateRequest, TubePartyRoomState, TubePrefs, TubePrefsEnvelope, TubeProgressRequest,
+    TubeQualityPref, TubeSignal, TubeSignalKind, TubeSignalsRequest, TubeVideoKind,
+    TubeVideoSummary, TubeWatchResponse, WsClientEvent, WsServerEvent,
 };
 use serde::de::DeserializeOwned;
 use wasm_bindgen_futures::spawn_local;
 use web_sys::{HtmlAudioElement, HtmlMediaElement, HtmlVideoElement};
 
 use crate::api::{api_get, api_post, api_post_empty, api_put, encode_uri_component, ApiErr};
+use crate::tube::branding::LateBranding;
 use crate::tube::bridge::{self, ShakaPlayer, ShakaVariantInfo, TubeMediaSession};
+use crate::tube::live_clock::LiveView;
+use crate::tube::playback::{PlaySession, Primed};
+use crate::tube::prefetch::PrefetchGate;
 use crate::tube::queue::{
     clamp_playback_rate, clamp_volume, StillWatchingGuard, TubeDevicePrefs, TubeQueueItem,
     TubeQueueState,
@@ -89,6 +94,9 @@ pub enum TubeLoadState {
     /// Bundle ready, the host is loading the stream into its element.
     Loading,
     Ready,
+    /// A broadcast or premiere that hasn't started, with YouTube's own words about it. It
+    /// starts by itself.
+    Waiting(String),
     Failed(String),
 }
 
@@ -263,6 +271,20 @@ pub fn party_expected_position(room: &TubePartyRoomState, now_ms: f64) -> f64 {
     };
     let elapsed = ((now_ms - room.updated_at_ms as f64) / 1000.0).clamp(0.0, 6.0 * 3600.0);
     base + elapsed * rate
+}
+
+/// Where to jump once playback has begun: loading took time, and the others went on meanwhile.
+/// A video that begins for everybody is left alone, so nobody misses its first seconds.
+fn party_catch_up(
+    room: &TubePartyRoomState,
+    loaded_at: f64,
+    position: f64,
+    now_ms: f64,
+) -> Option<f64> {
+    let expected = party_expected_position(room, now_ms);
+    let joined_midway = loaded_at > PARTY_DRIFT_TOLERANCE_SECS;
+    (!room.is_paused && joined_midway && expected - position > PARTY_DRIFT_TOLERANCE_SECS)
+        .then_some(expected)
 }
 
 /// Effective quality cap in pixels (`0` = uncapped): account pref, server cap and the device's
@@ -647,8 +669,15 @@ where
     }
 }
 
-fn now_ms() -> f64 {
+#[cfg(target_arch = "wasm32")]
+pub(super) fn now_ms() -> f64 {
     js_sys::Date::now()
+}
+
+/// There is no browser clock where the tests run.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn now_ms() -> f64 {
+    0.0
 }
 
 // ---------------------------------------------------------------------------
@@ -681,6 +710,18 @@ pub struct TubeUiContext {
     pub sb_muting: RwSignal<bool>,
     pub in_pip: RwSignal<bool>,
     pub fullscreen: RwSignal<bool>,
+    /// The clock of a broadcast. `None` for recordings, and until the first measurement.
+    pub live: RwSignal<Option<LiveView>>,
+    /// Playback broke and is being repaired.
+    pub recovering: RwSignal<bool>,
+    /// The device has no connection.
+    pub offline: RwSignal<bool>,
+    /// `/watch` has answered, so [`TubeUiContext::watch`] is enough to fill the page.
+    pub page_known: RwSignal<bool>,
+    /// The page details failed to arrive while the video itself plays.
+    pub details_error: RwSignal<Option<String>>,
+    /// The current video showed its first frame, or won't soon: card images may load now.
+    pub settled: RwSignal<bool>,
 
     // Preferences
     pub device_prefs: RwSignal<TubeDevicePrefs>,
@@ -709,13 +750,15 @@ pub struct TubeUiContext {
     pub still_watching: RwSignal<bool>,
     pub pending_next: RwSignal<Option<TubeQueueItem>>,
     /// The next video to open, when autoplay or a party picks it instead of this viewer.
-    unchosen: StoredValue<Option<String>>,
+    pub(super) unchosen: StoredValue<Option<String>>,
 
     // Watch Party
     pub party: RwSignal<Option<TubePartyRoomState>>,
     pub party_open: RwSignal<bool>,
     pub party_busy: RwSignal<bool>,
     pub open_card_menu: RwSignal<Option<String>>,
+    /// Community titles that arrive after the lists they belong to.
+    pub(super) branding: LateBranding,
     /// Videos marked "Not interested" since this page loaded.
     pub not_interested: RwSignal<HashSet<String>>,
 
@@ -729,23 +772,29 @@ pub struct TubeUiContext {
     /// Last non-watch path (where "minimize" returns to).
     pub return_path: RwSignal<String>,
 
-    app: Option<AppContext>,
-    sb_engine: StoredValue<SponsorBlockEngine>,
-    guard: StoredValue<StillWatchingGuard>,
-    start_secs: StoredValue<f64>,
-    autoplay: StoredValue<bool>,
-    fetch_seq: StoredValue<u64>,
+    pub(super) app: Option<AppContext>,
+    pub(super) sb_engine: StoredValue<SponsorBlockEngine>,
+    pub(super) guard: StoredValue<StillWatchingGuard>,
+    pub(super) play_session: StoredValue<PlaySession>,
+    pub(super) prefetch_gate: StoredValue<PrefetchGate>,
+    pub(super) fetch_seq: StoredValue<u64>,
     prefs_fetching: StoredValue<bool>,
-    reextracts: StoredValue<(String, u32, f64)>,
-    last_flush: StoredValue<Option<(String, i64)>>,
+    pub(super) reextracts: StoredValue<(String, u32, f64)>,
+    pub(super) last_flush: StoredValue<Option<(String, i64)>>,
+    pub(super) last_position: StoredValue<f64>,
     party_revision: StoredValue<u64>,
     elements: StoredValue<Option<(HtmlVideoElement, HtmlAudioElement)>, LocalStorage>,
     pub(crate) shaka: StoredValue<ShakaSlot, LocalStorage>,
     media_session: StoredValue<Option<TubeMediaSession>, LocalStorage>,
+    pub(super) primed: StoredValue<Option<Primed>, LocalStorage>,
     sb_timer: StoredValue<Option<Timeout>, LocalStorage>,
     toast_timer: StoredValue<Option<Timeout>, LocalStorage>,
     seek_flush_timer: StoredValue<Option<Timeout>, LocalStorage>,
     flush_timer: StoredValue<Option<Interval>, LocalStorage>,
+    pub(super) repair_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    pub(super) segments_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    pub(super) settle_timer: StoredValue<Option<Timeout>, LocalStorage>,
+    pub(super) ticker: StoredValue<Option<Interval>, LocalStorage>,
 }
 
 impl TubeUiContext {
@@ -768,6 +817,7 @@ impl TubeUiContext {
             session.clear();
         }
         let _ = self.fetch_seq.try_update_value(|s| *s = s.wrapping_add(1));
+        self.drop_lookahead();
         let _ = self.playing.try_set(false);
         let _ = self.party.try_set(None);
         let _ = self.watch.try_set(None);
@@ -1021,7 +1071,7 @@ impl TubeUiContext {
             .flatten()
     }
 
-    fn each_media(&self, f: impl Fn(&HtmlMediaElement)) {
+    pub(super) fn each_media(&self, f: impl Fn(&HtmlMediaElement)) {
         let _ = self.elements.try_with_value(|e| {
             if let Some((v, a)) = e.as_ref() {
                 f(v.as_ref());
@@ -1056,10 +1106,11 @@ impl TubeUiContext {
     pub(crate) fn apply_device_prefs_to_media(&self) {
         let prefs = self.device_prefs.get_untracked();
         let sb_mute = self.sb_muting.get_untracked();
+        let rate = clamp_playback_rate(self.wanted_rate());
         self.each_media(|m| {
             m.set_volume(clamp_volume(prefs.volume));
             m.set_muted(prefs.muted || sb_mute);
-            m.set_playback_rate(clamp_playback_rate(prefs.playback_rate));
+            m.set_playback_rate(rate);
         });
     }
 
@@ -1080,6 +1131,9 @@ impl TubeUiContext {
         let Some(media) = self.media() else {
             return;
         };
+        if media.paused() {
+            self.return_to_window();
+        }
         if let Ok(promise) = media.play() {
             let ctx = *self;
             spawn_local(async move {
@@ -1097,15 +1151,29 @@ impl TubeUiContext {
     }
 
     pub(crate) fn media_seek(&self, secs: f64) {
-        let duration = self.duration.get_untracked();
-        let mut target = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
-        if duration.is_finite() && duration > 0.0 {
-            target = target.min((duration - 0.25).max(0.0));
-        }
+        let target = match self.live.get_untracked() {
+            Some(view) if !view.dvr => return,
+            Some(view) => {
+                self.note_live_seek(secs);
+                view.clamp_seek(secs)
+            }
+            // A broadcast that hasn't been measured yet has no positions to go to.
+            None if self.is_broadcast() => return,
+            None => {
+                let duration = self.duration.get_untracked();
+                let target = if secs.is_finite() { secs.max(0.0) } else { 0.0 };
+                if duration.is_finite() && duration > 0.0 {
+                    target.min((duration - 0.25).max(0.0))
+                } else {
+                    target
+                }
+            }
+        };
         if let Some(media) = self.media() {
-            media.set_current_time(target);
+            self.place_playhead(&media, target);
         }
         self.current_time.set(target);
+        self.refresh_live();
     }
 
     // -- User playback actions --------------------------------------------------------------------
@@ -1121,9 +1189,16 @@ impl TubeUiContext {
     pub fn play(&self) {
         self.touch();
         self.still_watching.set(false);
-        if self.load_state.with_untracked(|s| s.error().is_some()) {
-            self.reload_stream();
-            return;
+        match self.load_state.get_untracked() {
+            TubeLoadState::Failed(_) => {
+                self.try_again();
+                return;
+            }
+            TubeLoadState::Waiting(_) => {
+                self.check_broadcast();
+                return;
+            }
+            _ => {}
         }
         self.media_play();
         self.party_send(
@@ -1135,6 +1210,7 @@ impl TubeUiContext {
 
     pub fn pause(&self) {
         self.touch();
+        self.cancel_autoplay();
         self.media_pause();
         self.party_send(
             TubePartyControlAction::Pause,
@@ -1155,9 +1231,20 @@ impl TubeUiContext {
     /// A user seek (seekbar, keys, chapters, media session).
     pub fn seek_to(&self, secs: f64) {
         self.touch();
+        self.note_moved();
         self.media_seek(secs);
         self.sb_evaluate(true);
         self.schedule_seek_flush();
+        self.party_send_seek();
+    }
+
+    /// A seek from the system player, which counts from the start of what it shows.
+    pub(crate) fn seek_to_elapsed(&self, secs: f64) {
+        let start = self.live.with_untracked(|v| v.map_or(0.0, |v| v.start));
+        self.seek_to(start + secs);
+    }
+
+    pub(super) fn party_send_seek(&self) {
         self.party_send(
             TubePartyControlAction::Seek,
             Some(self.precise_time()),
@@ -1166,11 +1253,20 @@ impl TubeUiContext {
     }
 
     pub fn seek_by(&self, delta: f64) {
+        // Nothing lies ahead of a broadcast; seeking there would only interrupt it.
+        if delta > 0.0 && self.live.with_untracked(|v| v.is_some_and(|v| v.at_edge)) {
+            self.touch();
+            return;
+        }
         self.seek_to(self.precise_time() + delta);
     }
 
-    /// Seeks to `fraction` (`0.0..=1.0`) of the duration.
+    /// Seeks to `fraction` (`0.0..=1.0`) of the video, or of a broadcast's rewindable window.
     pub fn seek_fraction(&self, fraction: f64) {
+        if let Some(view) = self.live.get_untracked() {
+            self.seek_to(view.time_at(fraction));
+            return;
+        }
         let d = self.duration.get_untracked();
         if d.is_finite() && d > 0.0 {
             self.seek_to(d * fraction.clamp(0.0, 1.0));
@@ -1211,7 +1307,10 @@ impl TubeUiContext {
 
     pub fn set_rate(&self, rate: f64) {
         self.touch();
-        let r = clamp_playback_rate(rate);
+        let mut r = clamp_playback_rate(rate);
+        if self.live.with_untracked(|v| v.is_some_and(|v| v.at_edge)) {
+            r = r.min(1.0);
+        }
         self.device_prefs.update(|p| p.playback_rate = r);
         self.apply_device_prefs_to_media();
         self.save_device_prefs();
@@ -1249,13 +1348,7 @@ impl TubeUiContext {
         self.device_prefs.update(|p| p.audio_only = audio_only);
         self.save_device_prefs();
         if self.watch.with_untracked(Option::is_some) {
-            let resume_at = self.precise_time();
-            let was_playing = self.playing.get_untracked();
-            self.media_pause();
-            self.start_secs.set_value(resume_at);
-            self.autoplay.set_value(was_playing);
-            self.load_state.set(TubeLoadState::Loading);
-            self.media_epoch.update(|e| *e = e.wrapping_add(1));
+            self.reload_media();
         }
     }
 
@@ -1276,10 +1369,15 @@ impl TubeUiContext {
                     None => {
                         shaka.set_abr(true, self.effective_max_height());
                         self.abr_auto.set(true);
+                        self.note_choice(|c| c.height_fps = None);
                     }
                     Some(id) => {
                         if shaka.select_variant(id) {
                             self.abr_auto.set(false);
+                            let picked = shaka.variants().into_iter().find(|v| v.id == id);
+                            self.note_choice(|c| {
+                                c.height_fps = picked.map(|v| (v.height, v.high_frame_rate()));
+                            });
                         }
                     }
                 }
@@ -1318,6 +1416,7 @@ impl TubeUiContext {
         if let Some(shaka) = self.shaka_player() {
             shaka.select_text_track(lang.as_deref());
         }
+        self.note_choice(|c| c.caption = Some(lang.clone()));
         self.caption_lang.set(lang);
     }
 
@@ -1342,6 +1441,7 @@ impl TubeUiContext {
         self.touch();
         if let Some(shaka) = self.shaka_player() {
             if shaka.select_audio_track(&track.lang, Some(&track.label)) {
+                self.note_choice(|c| c.audio = Some(track.clone()));
                 self.audio_track_id.set(Some(track.id));
                 self.audio_lang.set(Some(track.lang));
                 let variants = shaka.variants();
@@ -1412,204 +1512,27 @@ impl TubeUiContext {
 
     // -- Video lifecycle ----------------------------------------------------------------------------
 
-    /// Opens `video_id`, fetching its watch bundle (no-op when it is already the current video,
-    /// apart from seeking to `start` and resuming playback).
-    pub fn open_video(&self, video_id: &str, start: Option<f64>, autoplay: bool) {
-        if !is_valid_yt_video_id(video_id) {
-            return;
-        }
-        let same = self.video_id.get_untracked().as_deref() == Some(video_id);
-        let failed = self.load_state.with_untracked(|s| s.error().is_some());
-        if same && !failed {
-            if let Some(t) = start {
-                if (self.precise_time() - t).abs() > 1.0 {
-                    self.media_seek(t);
-                    self.sb_evaluate(true);
-                }
-            }
-            if autoplay
-                && !self.playing.get_untracked()
-                && !self.load_state.get_untracked().is_busy()
-            {
-                self.media_play();
-            }
-            return;
-        }
-        self.begin_video_switch();
-        self.video_id.set(Some(video_id.to_string()));
-        let _ = self.queue.try_update(|q| {
-            if q.position_of(video_id).is_some() {
-                q.set_current(video_id);
-            }
-        });
-        self.load_state.set(TubeLoadState::Fetching);
-        let seq = self.next_fetch_seq();
-        let ctx = *self;
-        let id = video_id.to_string();
-        // What they chose from has to arrive before the choice.
-        seen::send(false);
-        let unchosen = self.unchosen.try_update_value(Option::take).flatten();
-        let auto = unchosen.as_deref() == Some(video_id);
-        spawn_local(async move {
-            let mut path = format!("/api/hub/tube/watch/{}", encode_uri_component(&id));
-            if auto {
-                path.push_str("?auto=1");
-            }
-            let result = api_get::<TubeWatchResponse>(&path).await;
-            if ctx.fetch_seq.try_get_value() != Some(seq) {
-                return;
-            }
-            match result {
-                Ok(bundle) => ctx.apply_bundle(bundle, start, autoplay),
-                Err(err) => {
-                    let _ = ctx.load_state.try_set(TubeLoadState::Failed(err.message));
-                }
-            }
-        });
-    }
-
-    fn next_fetch_seq(&self) -> u64 {
-        let seq = self.fetch_seq.get_value().wrapping_add(1);
-        self.fetch_seq.set_value(seq);
-        seq
-    }
-
-    /// Flushes the outgoing video and resets per-video state.
-    fn begin_video_switch(&self) {
-        if self.video_id.get_untracked().is_some() {
-            self.flush_progress(TubeFlushReason::Switch);
-        }
-        self.stop_timers();
-        self.media_pause();
-        if let Some(restore) = self.sb_engine.try_update_value(|e| e.clear()).flatten() {
-            self.each_media(|m| m.set_muted(restore));
-        }
-        self.sb_muting.set(false);
-        self.watch.set(None);
-        self.playing.set(false);
-        self.current_time.set(0.0);
-        self.duration.set(0.0);
-        self.buffered_end.set(0.0);
-        self.buffering.set(false);
-        self.variants.set(Vec::new());
-        self.active_variant.set(None);
-        self.abr_auto.set(true);
-        self.caption_lang.set(None);
-        self.audio_lang.set(None);
-        self.audio_track_id.set(None);
-        self.sb_markers.set(Vec::new());
-        self.sb_prompt.set(None);
-        self.sb_toast.set(None);
-        self.sb_highlight.set(None);
-        self.sb_full_labels.set(Vec::new());
-        self.still_watching.set(false);
-        self.last_flush.set_value(None);
-    }
-
-    fn apply_bundle(&self, bundle: TubeWatchResponse, start: Option<f64>, autoplay: bool) {
-        let resume_enabled = self.prefs.with_untracked(|e| e.prefs.resume_enabled);
-        let duration_hint = bundle.video.duration_secs.map(|d| d as f64);
-        let start = start.or_else(|| {
-            resume_enabled
-                .then(|| resume_start(bundle.resume_secs, duration_hint))
-                .flatten()
-        });
-        let segments = bundle.sponsor_segments.clone();
-        let ssai = bundle.ssai_suspected;
-        let muted = self.device_prefs.with_untracked(|p| p.muted);
-        let _ = self.sb_engine.try_update_value(|e| {
-            e.load_video(segments, ssai);
-            e.set_player_muted(muted);
-        });
-        if let Some(d) = duration_hint.filter(|d| *d > 0.0) {
-            self.duration.set(d);
-        }
-        self.start_secs.set_value(start.unwrap_or(0.0));
-        self.autoplay.set_value(autoplay);
-        self.reset_reextracts(&bundle.video.video_id);
-        let _ = self.watch.try_set(Some(bundle));
-        let _ = self.load_state.try_set(TubeLoadState::Loading);
-        self.refresh_sb_markers();
-        let _ = self.media_epoch.try_update(|e| *e = e.wrapping_add(1));
-        self.party_announce_video();
-    }
-
-    /// Start position / autoplay for the load the host is about to run.
-    pub(crate) fn take_load_plan(&self) -> (f64, bool) {
-        let start = self.start_secs.get_value();
-        self.start_secs.set_value(0.0);
-        (start, self.autoplay.get_value())
-    }
-
-    fn reset_reextracts(&self, video_id: &str) {
-        let keep = self
-            .reextracts
-            .with_value(|(id, _, _)| id.as_str() == video_id);
-        if !keep {
-            self.reextracts.set_value((video_id.to_string(), 0, 0.0));
-        }
-    }
-
-    /// Re-fetches the watch bundle with `?refresh=1` (HTTP 410 / `X-Tube-Reextract`) and
-    /// reloads the stream at the current position.
-    pub fn reload_stream(&self) {
-        let Some(id) = self.video_id.get_untracked() else {
-            return;
-        };
+    /// Whether another re-extraction is allowed for `id` right now.
+    pub(super) fn may_reextract(&self, id: &str) -> bool {
         let now = now_ms();
-        let allowed = self
-            .reextracts
+        self.reextracts
             .try_update_value(|(vid, count, first)| {
-                if vid != &id || now - *first > REEXTRACT_WINDOW_MS {
-                    *vid = id.clone();
+                if vid != id || now - *first > REEXTRACT_WINDOW_MS {
+                    *vid = id.to_string();
                     *count = 0;
                     *first = now;
                 }
                 *count += 1;
                 *count <= MAX_REEXTRACTS
             })
-            .unwrap_or(false);
-        if !allowed {
-            self.load_state.set(TubeLoadState::Failed(
-                "This stream keeps expiring. Try again in a minute.".to_string(),
-            ));
-            return;
-        }
-        let resume_at = self.precise_time();
-        let was_playing = self.playing.get_untracked() || self.load_state.get_untracked().is_busy();
-        self.media_pause();
-        self.load_state.set(TubeLoadState::Fetching);
-        let seq = self.next_fetch_seq();
-        let ctx = *self;
-        spawn_local(async move {
-            let path = format!(
-                "/api/hub/tube/watch/{}?refresh=1",
-                encode_uri_component(&id)
-            );
-            let result = api_get::<TubeWatchResponse>(&path).await;
-            if ctx.fetch_seq.try_get_value() != Some(seq) {
-                return;
-            }
-            match result {
-                Ok(bundle) => {
-                    let segments = bundle.sponsor_segments.clone();
-                    let ssai = bundle.ssai_suspected;
-                    let _ = ctx.sb_engine.try_update_value(|e| {
-                        if e.segments().is_empty() {
-                            e.load_video(segments, ssai);
-                        }
-                    });
-                    ctx.start_secs.set_value(resume_at);
-                    ctx.autoplay.set_value(was_playing);
-                    let _ = ctx.watch.try_set(Some(bundle));
-                    let _ = ctx.load_state.try_set(TubeLoadState::Loading);
-                    let _ = ctx.media_epoch.try_update(|e| *e = e.wrapping_add(1));
-                }
-                Err(err) => {
-                    let _ = ctx.load_state.try_set(TubeLoadState::Failed(err.message));
-                }
-            }
-        });
+            .unwrap_or(false)
+    }
+
+    /// The last re-extraction never got as far as McHub.
+    pub(super) fn forget_reextract(&self) {
+        let _ = self
+            .reextracts
+            .try_update_value(|(_, count, _)| *count = count.saturating_sub(1));
     }
 
     /// Stops playback and hides the player.
@@ -1618,7 +1541,7 @@ impl TubeUiContext {
             self.party_leave();
         }
         self.begin_video_switch();
-        let _ = self.fetch_seq.try_update_value(|s| *s = s.wrapping_add(1));
+        self.drop_lookahead();
         if let Some(shaka) = self.shaka_player() {
             spawn_local(async move { shaka.unload().await });
         }
@@ -1630,6 +1553,7 @@ impl TubeUiContext {
             session.clear();
         }
         self.video_id.set(None);
+        self.settle();
         self.load_state.set(TubeLoadState::Idle);
         self.playlist_id.set(None);
         self.queue_open.set(false);
@@ -1640,7 +1564,8 @@ impl TubeUiContext {
     pub fn current_watch_href(&self) -> Option<String> {
         let id = self.video_id.get_untracked()?;
         let t = self.precise_time();
-        let start = (t >= 1.0).then(|| t.floor() as u64);
+        // A position in a broadcast means nothing later on.
+        let start = (t >= 1.0 && !self.is_broadcast()).then(|| t.floor() as u64);
         let mut href = tube_watch_href(&id, start, self.playlist_id.get_untracked().as_deref());
         if let Some(code) = self
             .party
@@ -1702,7 +1627,7 @@ impl TubeUiContext {
             // Jellyfin's full-screen player owns audio/video while immersive; pause any
             // active YouTube stream and cancel pending autoplay so both players never play
             // simultaneously while the mini dock is hidden.
-            let _ = self.autoplay.try_set_value(false);
+            self.cancel_autoplay();
             self.each_media(|m| {
                 if !m.paused() {
                     let _ = m.pause();
@@ -1731,16 +1656,19 @@ impl TubeUiContext {
         let previous = self.current_time.get_untracked();
         set_if_changed(self.current_time, t);
         self.sb_evaluate(false);
-        if t.floor() != previous.floor() {
+        let view = self.live.get_untracked();
+        if t.floor() != previous.floor() && !view.is_some_and(|v| v.on_air) {
             let d = self.duration.get_untracked();
             if d.is_finite() && d > 0.0 {
+                let t = view.map_or(t, |v| v.elapsed(t));
                 bridge::update_tube_position_state(d, self.playback_rate(), t.min(d));
             }
         }
     }
 
     pub(crate) fn on_duration(&self, duration: f64) {
-        if duration.is_finite() && duration > 0.0 {
+        // Browsers invent lengths for broadcasts; the window says all there is to know.
+        if duration.is_finite() && duration > 0.0 && !self.is_broadcast() {
             set_if_changed(self.duration, duration);
             self.refresh_sb_markers();
         }
@@ -1755,6 +1683,7 @@ impl TubeUiContext {
     pub(crate) fn on_play_event(&self) {
         set_if_changed(self.playing, true);
         set_if_changed(self.buffering, false);
+        self.on_playback_moves();
         self.start_flush_timer();
         self.sb_evaluate(false);
     }
@@ -1772,6 +1701,7 @@ impl TubeUiContext {
     pub(crate) fn on_seeked(&self) {
         let t = self.precise_time();
         set_if_changed(self.current_time, t);
+        self.refresh_live();
         self.sb_evaluate(false);
     }
 
@@ -1782,24 +1712,7 @@ impl TubeUiContext {
         if self.party.with_untracked(Option::is_some) {
             return;
         }
-        let from_queue = self
-            .queue
-            .with_untracked(|q| q.peek_next().cloned())
-            .map(|item| (item, true));
-        let next = from_queue.or_else(|| {
-            let autoplay = self.prefs.with_untracked(|e| e.prefs.autoplay);
-            if !autoplay {
-                return None;
-            }
-            let current = self.video_id.get_untracked();
-            self.watch.with_untracked(|w| {
-                self.not_interested.with_untracked(|skip| {
-                    next_related(w.as_ref()?, current.as_deref(), skip)
-                        .map(|v| (TubeQueueItem::from(v), false))
-                })
-            })
-        });
-        let Some((item, queued)) = next else {
+        let Some((item, queued)) = self.next_up() else {
             return;
         };
         if !queued {
@@ -1814,6 +1727,24 @@ impl TubeUiContext {
         }
         let _ = self.guard.try_update_value(|g| g.record_autoplay(now));
         self.advance_to(item);
+    }
+
+    /// What plays after the current video, and whether the viewer queued it themselves.
+    pub(super) fn next_up(&self) -> Option<(TubeQueueItem, bool)> {
+        let queued = self.queue.with_untracked(|q| q.peek_next().cloned());
+        if let Some(item) = queued {
+            return Some((item, true));
+        }
+        if !self.prefs.with_untracked(|e| e.prefs.autoplay) {
+            return None;
+        }
+        let current = self.video_id.get_untracked();
+        self.watch.with_untracked(|w| {
+            self.not_interested.with_untracked(|skip| {
+                next_related(w.as_ref()?, current.as_deref(), skip)
+                    .map(|v| (self.queue_item(v), false))
+            })
+        })
     }
 
     /// "Yes, keep watching".
@@ -1849,13 +1780,11 @@ impl TubeUiContext {
         set_if_changed(self.buffering, buffering);
     }
 
-    pub(crate) fn on_media_error(&self, message: String) {
-        self.playing.set(false);
-        self.load_state.set(TubeLoadState::Failed(message));
-    }
-
     pub(crate) fn mark_ready(&self) {
         self.load_state.set(TubeLoadState::Ready);
+        self.reset_buffer();
+        self.start_ticking();
+        self.refresh_live();
     }
 
     // -- Queue ----------------------------------------------------------------------------------
@@ -1905,6 +1834,12 @@ impl TubeUiContext {
         self.queue.with(TubeQueueState::has_next)
     }
 
+    /// The next video in the queue (tracked).
+    pub fn next_id(&self) -> Option<String> {
+        self.queue
+            .with(|q| q.peek_next().map(|item| item.video_id.clone()))
+    }
+
     pub fn has_prev(&self) -> bool {
         self.queue.with(TubeQueueState::has_prev)
     }
@@ -1917,10 +1852,16 @@ impl TubeUiContext {
         }
     }
 
-    /// Restarts the video when past 3 s, otherwise plays the previous queue item.
+    /// Restarts the video when past 3 s, otherwise plays the previous queue item. A broadcast
+    /// has no beginning to go back to.
     pub fn prev(&self) {
         self.touch();
-        if self.precise_time() > 3.0 || !self.queue.with_untracked(TubeQueueState::has_prev) {
+        let has_prev = self.queue.with_untracked(TubeQueueState::has_prev);
+        if self.is_broadcast() {
+            if !has_prev {
+                return;
+            }
+        } else if self.precise_time() > 3.0 || !has_prev {
             self.seek_to(0.0);
             return;
         }
@@ -2229,16 +2170,15 @@ impl TubeUiContext {
                     w.video.title.clone(),
                     w.video.channel_id.clone(),
                     w.video.channel_name.clone(),
-                    w.is_live,
                 )
             })
         }) else {
             return;
         };
-        let Some((video_id, title, channel_id, channel_name, is_live)) = meta else {
+        let Some((video_id, title, channel_id, channel_name)) = meta else {
             return;
         };
-        if is_live {
+        if self.is_broadcast() {
             return;
         }
         let duration = self.duration.get_untracked();
@@ -2344,11 +2284,15 @@ impl TubeUiContext {
         let _ = self.flush_timer.try_update_value(|slot| *slot = None);
     }
 
-    fn stop_timers(&self) {
+    pub(super) fn stop_timers(&self) {
         self.stop_flush_timer();
         let _ = self.sb_timer.try_update_value(|slot| *slot = None);
         let _ = self.toast_timer.try_update_value(|slot| *slot = None);
         let _ = self.seek_flush_timer.try_update_value(|slot| *slot = None);
+        let _ = self.repair_timer.try_update_value(|slot| *slot = None);
+        let _ = self.segments_timer.try_update_value(|slot| *slot = None);
+        let _ = self.settle_timer.try_update_value(|slot| *slot = None);
+        let _ = self.ticker.try_update_value(|slot| *slot = None);
     }
 
     // -- Remote handoff ----------------------------------------------------------------------------
@@ -2457,6 +2401,8 @@ impl TubeUiContext {
         }
         let rate = clamp_playback_rate(room.playback_rate);
         if let Some(media) = self.media() {
+            let at_edge = self.live.with_untracked(|v| v.is_some_and(|v| v.at_edge));
+            let rate = if at_edge { rate.min(1.0) } else { rate };
             if (media.playback_rate() - rate).abs() > 0.01 {
                 media.set_playback_rate(rate);
             }
@@ -2464,19 +2410,34 @@ impl TubeUiContext {
                 self.media_seek(expected);
                 self.sb_evaluate(true);
             }
+            let loading = self.load_state.get_untracked().is_busy();
+            if loading || room.is_paused {
+                self.plan_play(!room.is_paused);
+            }
             if room.is_paused && !media.paused() {
                 let _ = media.pause();
-            } else if !room.is_paused
-                && media.paused()
-                && !self.load_state.get_untracked().is_busy()
-            {
+            } else if !room.is_paused && media.paused() && !loading {
                 self.media_play();
             }
         } else {
-            self.start_secs.set_value(expected);
-            self.autoplay.set_value(!room.is_paused);
+            self.plan_load(expected, !room.is_paused);
         }
         self.party.set(Some(room));
+    }
+
+    pub(super) fn catch_up_with_party(&self) {
+        let Some(media) = self.media() else {
+            return;
+        };
+        let (loaded_at, _) = self.load_plan();
+        let target = self.party.with_untracked(|p| {
+            let room = p.as_ref()?;
+            party_catch_up(room, loaded_at, media.current_time(), now_ms())
+        });
+        if let Some(target) = target {
+            self.media_seek(target);
+            self.sb_evaluate(true);
+        }
     }
 
     pub fn party_create(&self, shared_controls: bool) {
@@ -2510,6 +2471,11 @@ impl TubeUiContext {
                     ctx.party_revision.set_value(0);
                     let code = room.code.clone();
                     ctx.store_party_room(room);
+                    // A new room counts as paused, and the first guest would pause everyone.
+                    if ctx.playing.get_untracked() {
+                        let at = ctx.precise_time();
+                        ctx.party_send(TubePartyControlAction::Play, Some(at), None);
+                    }
                     let _ = ctx.queue_open.try_set(false);
                     let _ = ctx.party_open.try_set(true);
                     if let (Some(app), Some(href)) = (ctx.app, ctx.current_watch_href()) {
@@ -2656,6 +2622,12 @@ pub fn provide_tube_context() -> TubeUiContext {
         sb_muting: RwSignal::new(false),
         in_pip: RwSignal::new(false),
         fullscreen: RwSignal::new(false),
+        live: RwSignal::new(None),
+        recovering: RwSignal::new(false),
+        offline: RwSignal::new(false),
+        page_known: RwSignal::new(false),
+        details_error: RwSignal::new(None),
+        settled: RwSignal::new(true),
         device_prefs: RwSignal::new(device_prefs),
         prefs: RwSignal::new(TubePrefsEnvelope::default()),
         prefs_loaded: RwSignal::new(false),
@@ -2680,6 +2652,7 @@ pub fn provide_tube_context() -> TubeUiContext {
         party_open: RwSignal::new(false),
         party_busy: RwSignal::new(false),
         open_card_menu: RwSignal::new(None),
+        branding: LateBranding::new(),
         not_interested: RwSignal::new(HashSet::new()),
         progress_marks: RwSignal::new(HashMap::new()),
         import_progress: RwSignal::new(None),
@@ -2689,20 +2662,26 @@ pub fn provide_tube_context() -> TubeUiContext {
         app: use_context::<AppContext>(),
         sb_engine: StoredValue::new(SponsorBlockEngine::new()),
         guard: StoredValue::new(StillWatchingGuard::new(now_ms() as u64)),
-        start_secs: StoredValue::new(0.0),
-        autoplay: StoredValue::new(false),
+        play_session: StoredValue::new(PlaySession::default()),
+        prefetch_gate: StoredValue::new(PrefetchGate::default()),
         fetch_seq: StoredValue::new(0),
         prefs_fetching: StoredValue::new(false),
         reextracts: StoredValue::new((String::new(), 0, 0.0)),
         last_flush: StoredValue::new(None),
+        last_position: StoredValue::new(0.0),
         party_revision: StoredValue::new(0),
         elements: StoredValue::new_local(None),
         shaka: StoredValue::new_local(ShakaSlot::Unattached),
         media_session: StoredValue::new_local(None),
+        primed: StoredValue::new_local(None),
         sb_timer: StoredValue::new_local(None),
         toast_timer: StoredValue::new_local(None),
         seek_flush_timer: StoredValue::new_local(None),
         flush_timer: StoredValue::new_local(None),
+        repair_timer: StoredValue::new_local(None),
+        segments_timer: StoredValue::new_local(None),
+        settle_timer: StoredValue::new_local(None),
+        ticker: StoredValue::new_local(None),
     };
     provide_context(ctx);
     ctx
@@ -2824,6 +2803,21 @@ mod tests {
             party_expected_position(&room(f64::NAN, false, 1.0, 0), 1.0),
             0.0
         );
+    }
+
+    #[test]
+    fn a_guest_makes_up_the_time_loading_took() {
+        // The room is at 103 s when playback begins.
+        let r = room(100.0, false, 1.0, 1_000);
+        assert_eq!(party_catch_up(&r, 100.0, 100.0, 4_000.0), Some(103.0));
+        // Within the tolerance nobody notices, but everybody would see the jump.
+        assert_eq!(party_catch_up(&r, 100.0, 102.0, 4_000.0), None);
+        assert_eq!(party_catch_up(&r, 100.0, 104.0, 4_000.0), None);
+        let paused = room(100.0, true, 1.0, 1_000);
+        assert_eq!(party_catch_up(&paused, 100.0, 90.0, 4_000.0), None);
+        // A new video starts from its beginning for everybody.
+        let new = room(0.0, false, 1.0, 1_000);
+        assert_eq!(party_catch_up(&new, 0.0, 0.0, 4_000.0), None);
     }
 
     #[test]

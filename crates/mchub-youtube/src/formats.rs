@@ -1,10 +1,10 @@
-//! Normalised media formats, format selection, DASH MPD synthesis, live HLS
-//! playlist rewriting, YouTube WebVTT clean-up, and the [`StreamSource`]
-//! abstraction used to fetch media bytes.
+//! Normalised media formats, format selection, DASH MPD synthesis, YouTube
+//! WebVTT clean-up, and the [`StreamSource`] abstraction used to fetch media bytes.
 
 use crate::clients::ClientProfile;
 use crate::egress::validate_googlevideo_url;
 use crate::error::YouTubeError;
+use crate::live::LiveFacts;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
@@ -437,7 +437,7 @@ impl MediaFormat {
         })
     }
 
-    fn bandwidth(&self) -> u64 {
+    pub(crate) fn bandwidth(&self) -> u64 {
         if self.bitrate > 0 {
             self.bitrate
         } else {
@@ -489,7 +489,7 @@ fn preferred_main_audio_key<'a>(
         .map(|f| (f.audio_track_key(), f.is_drc))
 }
 
-fn format_audio_label(f: &MediaFormat, is_drc: bool) -> String {
+pub(crate) fn format_audio_label(f: &MediaFormat, is_drc: bool) -> String {
     let base = f
         .audio_track
         .as_ref()
@@ -532,12 +532,18 @@ pub struct ExtractedPlayer {
     pub expires_at: DateTime<Utc>,
     #[serde(default)]
     pub expires_in_secs: u64,
+    /// When the visitor session these URLs belong to was minted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub client_used: String,
     #[serde(default)]
     pub is_live: bool,
     #[serde(default)]
     pub is_upcoming: bool,
+    /// Set for broadcasts that are on air, or ended with their segments still being served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveFacts>,
     #[serde(default)]
     pub is_made_for_kids: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -657,40 +663,19 @@ impl FormatSelection {
     }
 }
 
-/// Filter, validate, deduplicate and rank formats. `max_height == 0` = uncapped.
-pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelection {
-    let mut selection = FormatSelection::default();
-    // Unknown codec families (e.g. IAMF immersive audio, `iamf.*`) are not
-    // MSE-playable in browsers; keep them out of the synthesized MPD.
-    let dash_codec = |f: &&MediaFormat| f.codec_family != CodecFamily::Other;
-
-    let mut video: Vec<MediaFormat> = formats
-        .iter()
-        .filter(|f| f.kind == FormatKind::VideoOnly && !f.is_otf && f.target_duration_sec.is_none())
-        .filter(dash_codec)
-        .filter(|f| f.has_valid_segment_base())
-        .cloned()
-        .collect();
+/// Applies the server's height cap (`0` = none) and sorts best first. The flag says whether
+/// anything was removed.
+pub(crate) fn cap_and_rank_video(
+    mut video: Vec<MediaFormat>,
+    max_height: u16,
+) -> (Vec<MediaFormat>, bool) {
+    let before = video.len();
     if max_height > 0 {
-        let cap = u32::from(max_height);
-        let before = video.len();
-        let within: Vec<MediaFormat> = video
-            .iter()
-            .filter(|f| f.quality_height().unwrap_or(0) <= cap)
-            .cloned()
-            .collect();
-        if within.is_empty() && !video.is_empty() {
-            // Cap below the smallest rung: keep the smallest rung only.
-            let min_h = video
-                .iter()
-                .filter_map(MediaFormat::quality_height)
-                .min()
-                .unwrap_or(0);
-            video.retain(|f| f.quality_height().unwrap_or(0) == min_h);
-        } else {
-            video = within;
-        }
-        selection.capped_by_max_height = video.len() < before;
+        let height = |f: &MediaFormat| f.quality_height().unwrap_or(0);
+        // A cap below the smallest rung keeps that rung.
+        let smallest = video.iter().map(height).min().unwrap_or(0);
+        let cap = u32::from(max_height).max(smallest);
+        video.retain(|f| height(f) <= cap);
     }
     video.sort_by(|a, b| {
         b.quality_height()
@@ -698,15 +683,16 @@ pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelecti
             .then(b.fps.cmp(&a.fps))
             .then(b.bandwidth().cmp(&a.bandwidth()))
     });
-    selection.video = video;
+    let capped = video.len() < before;
+    (video, capped)
+}
 
+/// One entry per `(itag, xtags)`, the default track first.
+pub(crate) fn dedupe_and_rank_audio<'a>(
+    formats: impl Iterator<Item = &'a MediaFormat>,
+) -> Vec<MediaFormat> {
     let mut audio: Vec<MediaFormat> = Vec::new();
-    for f in formats
-        .iter()
-        .filter(|f| f.kind == FormatKind::AudioOnly && !f.is_otf && f.target_duration_sec.is_none())
-        .filter(dash_codec)
-        .filter(|f| f.has_valid_segment_base())
-    {
+    for f in formats {
         if audio.iter().any(|a| a.itag == f.itag && a.xtags == f.xtags) {
             continue;
         }
@@ -715,21 +701,48 @@ pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelecti
         audio.push(f);
     }
     let main_audio_key = preferred_main_audio_key(audio.iter());
+    let is_main = |f: &MediaFormat| {
+        main_audio_key
+            .as_ref()
+            .is_some_and(|(k, drc)| f.audio_track_key() == *k && f.is_drc == *drc)
+    };
     audio.sort_by(|a, b| {
-        let a_main = main_audio_key
-            .as_ref()
-            .is_some_and(|(k, drc)| a.audio_track_key() == *k && a.is_drc == *drc);
-        let b_main = main_audio_key
-            .as_ref()
-            .is_some_and(|(k, drc)| b.audio_track_key() == *k && b.is_drc == *drc);
-        b_main
-            .cmp(&a_main)
+        is_main(b)
+            .cmp(&is_main(a))
             .then_with(|| a.is_drc.cmp(&b.is_drc))
             .then_with(|| audio_default_rank(b).cmp(&audio_default_rank(a)))
             .then_with(|| b.bandwidth().cmp(&a.bandwidth()))
             .then_with(|| a.audio_track_key().cmp(&b.audio_track_key()))
     });
-    selection.audio = audio;
+    audio
+}
+
+/// Filter, validate, deduplicate and rank formats. `max_height == 0` = uncapped.
+pub fn select_formats(formats: &[MediaFormat], max_height: u16) -> FormatSelection {
+    let mut selection = FormatSelection::default();
+    // Unknown codec families (e.g. IAMF immersive audio, `iamf.*`) are not
+    // MSE-playable in browsers; keep them out of the synthesized MPD.
+    let dash_codec = |f: &&MediaFormat| f.codec_family != CodecFamily::Other;
+
+    let on_demand = |f: &&MediaFormat| {
+        !f.is_otf && f.target_duration_sec.is_none() && f.has_valid_segment_base()
+    };
+
+    let video = formats
+        .iter()
+        .filter(|f| f.kind == FormatKind::VideoOnly)
+        .filter(dash_codec)
+        .filter(on_demand)
+        .cloned()
+        .collect();
+    (selection.video, selection.capped_by_max_height) = cap_and_rank_video(video, max_height);
+    selection.audio = dedupe_and_rank_audio(
+        formats
+            .iter()
+            .filter(|f| f.kind == FormatKind::AudioOnly)
+            .filter(dash_codec)
+            .filter(on_demand),
+    );
 
     let progressive: Vec<&MediaFormat> = formats
         .iter()
@@ -808,7 +821,7 @@ fn mpd_duration(secs: f64) -> String {
     format!("PT{secs:.3}S")
 }
 
-type XmlResult = std::io::Result<()>;
+pub(crate) type XmlResult = std::io::Result<()>;
 
 fn write_text_element(w: &mut Writer<Vec<u8>>, name: &str, text: &str) -> XmlResult {
     w.create_element(name)
@@ -1085,224 +1098,6 @@ fn sanitize_id(raw: &str) -> String {
             }
         })
         .collect()
-}
-
-/// Rewrite an HLS master or media playlist. Every URI (segment lines and
-/// `URI="..."` attributes) is resolved against `base_url` and passed to
-/// `rewrite_url`; returning `None` drops that URI (and the tag that
-/// introduces it, e.g. `#EXTINF` / `#EXT-X-STREAM-INF`).
-pub fn rewrite_hls_playlist(
-    m3u8: &str,
-    base_url: &Url,
-    rewrite_url: impl Fn(&str) -> Option<String>,
-) -> String {
-    let resolve = |raw: &str| -> Option<String> {
-        let absolute = base_url.join(raw.trim()).ok()?;
-        rewrite_url(absolute.as_str())
-    };
-    let mut out: Vec<String> = Vec::new();
-    for raw_line in m3u8.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            out.push(String::new());
-            continue;
-        }
-        if trimmed.starts_with('#') {
-            if trimmed.contains("URI=\"") {
-                match rewrite_uri_attributes(trimmed, &resolve) {
-                    Some(rewritten) => out.push(rewritten),
-                    None => continue,
-                }
-            } else {
-                out.push(trimmed.to_string());
-            }
-            continue;
-        }
-        match resolve(trimmed) {
-            Some(rewritten) => out.push(rewritten),
-            None => {
-                // Drop the tags that only describe this (now removed) URI.
-                while let Some(last) = out.last() {
-                    let tag_for_uri = last.starts_with("#EXTINF")
-                        || last.starts_with("#EXT-X-STREAM-INF")
-                        || last.starts_with("#EXT-X-BYTERANGE")
-                        || last.starts_with("#EXT-X-PROGRAM-DATE-TIME");
-                    if tag_for_uri {
-                        out.pop();
-                    } else {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    prefer_english_hls_audio_defaults(&mut out);
-    let mut joined = out.join("\n");
-    joined.push('\n');
-    joined
-}
-
-/// Split an HLS attribute list (`KEY=VAL,KEY2="a,b"`) while respecting quoted values.
-fn split_hls_attrs(attrs: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut in_quotes = false;
-    for (i, ch) in attrs.char_indices() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                parts.push(&attrs[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    if start <= attrs.len() {
-        parts.push(&attrs[start..]);
-    }
-    parts
-}
-
-fn hls_attr<'a>(attrs: &'a [&'a str], key: &str) -> Option<&'a str> {
-    attrs.iter().find_map(|part| {
-        let (k, v) = part.split_once('=')?;
-        if k.trim().eq_ignore_ascii_case(key) {
-            Some(v.trim().trim_matches('"'))
-        } else {
-            None
-        }
-    })
-}
-
-fn set_hls_media_default(line: &str, is_default: bool) -> String {
-    let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") else {
-        return line.to_string();
-    };
-    let mut parts: Vec<String> = split_hls_attrs(rest)
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let default_val = if is_default {
-        "DEFAULT=YES"
-    } else {
-        "DEFAULT=NO"
-    };
-    let mut saw_default = false;
-    let mut saw_autoselect = false;
-    for part in &mut parts {
-        if let Some((k, _)) = part.split_once('=') {
-            if k.trim().eq_ignore_ascii_case("DEFAULT") {
-                *part = default_val.to_string();
-                saw_default = true;
-            } else if k.trim().eq_ignore_ascii_case("AUTOSELECT") {
-                if is_default {
-                    *part = "AUTOSELECT=YES".to_string();
-                }
-                saw_autoselect = true;
-            }
-        }
-    }
-    if !saw_default {
-        parts.push(default_val.to_string());
-    }
-    if is_default && !saw_autoselect {
-        parts.push("AUTOSELECT=YES".to_string());
-    }
-    format!("#EXT-X-MEDIA:{}", parts.join(","))
-}
-
-struct HlsAudioEntry {
-    line_idx: usize,
-    lang: String,
-    name: String,
-    is_desc: bool,
-    is_default: bool,
-}
-
-/// For multi-audio HLS master playlists that declare `LANGUAGE="..."`, promote
-/// the best non-descriptive English audio rendition in each `GROUP-ID` to
-/// `DEFAULT=YES` (and demote other renditions in that group to `DEFAULT=NO`).
-fn prefer_english_hls_audio_defaults(lines: &mut [String]) {
-    let mut groups: BTreeMap<String, Vec<HlsAudioEntry>> = BTreeMap::new();
-    for (idx, line) in lines.iter().enumerate() {
-        let Some(rest) = line.strip_prefix("#EXT-X-MEDIA:") else {
-            continue;
-        };
-        let attrs = split_hls_attrs(rest);
-        if !hls_attr(&attrs, "TYPE").is_some_and(|t| t.eq_ignore_ascii_case("AUDIO")) {
-            continue;
-        }
-        let Some(group_id) = hls_attr(&attrs, "GROUP-ID").filter(|g| !g.is_empty()) else {
-            continue;
-        };
-        let Some(lang) = hls_attr(&attrs, "LANGUAGE").filter(|l| !l.is_empty()) else {
-            continue;
-        };
-        let name = hls_attr(&attrs, "NAME").unwrap_or_default().to_string();
-        let characteristics = hls_attr(&attrs, "CHARACTERISTICS").unwrap_or_default();
-        let is_desc = characteristics.contains("describes-video")
-            || name.to_ascii_lowercase().contains("descriptive");
-        let is_default = hls_attr(&attrs, "DEFAULT").is_some_and(|v| v.eq_ignore_ascii_case("YES"));
-        groups
-            .entry(group_id.to_string())
-            .or_default()
-            .push(HlsAudioEntry {
-                line_idx: idx,
-                lang: lang.to_string(),
-                name,
-                is_desc,
-                is_default,
-            });
-    }
-
-    for (_group_id, entries) in groups {
-        if entries.len() < 2 {
-            continue;
-        }
-        let winner = entries
-            .iter()
-            .filter(|e| is_english_lang(&e.lang) && !e.is_desc)
-            .max_by_key(|e| {
-                let lower = e.name.to_ascii_lowercase();
-                let is_drc = lower.contains("stable volume") || lower.contains("drc");
-                let is_orig = lower.contains("original");
-                let is_auto = lower.contains("auto-dubbed");
-                (
-                    !is_drc,
-                    is_orig,
-                    !is_auto,
-                    e.is_default,
-                    std::cmp::Reverse(e.line_idx),
-                )
-            })
-            .map(|e| e.line_idx);
-        let Some(winner_idx) = winner else {
-            continue;
-        };
-        for entry in entries {
-            lines[entry.line_idx] =
-                set_hls_media_default(&lines[entry.line_idx], entry.line_idx == winner_idx);
-        }
-    }
-}
-
-fn rewrite_uri_attributes(tag: &str, resolve: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    let mut result = String::with_capacity(tag.len() + 64);
-    let mut rest = tag;
-    while let Some(idx) = rest.find("URI=\"") {
-        let (before, after) = rest.split_at(idx + 5);
-        result.push_str(before);
-        let end = after.find('"')?;
-        let original = &after[..end];
-        let rewritten = resolve(original)?;
-        // Keep the attribute well-formed even if the mapper returns quotes.
-        result.push_str(&rewritten.replace('"', "%22"));
-        result.push('"');
-        rest = &after[end + 1..];
-    }
-    result.push_str(rest);
-    Some(result)
 }
 
 /// Clean YouTube WebVTT for native text renderers: strips inline karaoke
@@ -1838,36 +1633,6 @@ mod tests {
     }
 
     #[test]
-    fn hls_rewrites_master_and_media_playlists() {
-        let base =
-            Url::parse("https://manifest.googlevideo.com/api/manifest/hls_variant/id/x/index.m3u8")
-                .unwrap();
-        let master = "#EXTM3U\r\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/233/index.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,CODECS=\"avc1.4d401f\"\nhttps://manifest.googlevideo.com/api/manifest/hls_playlist/itag/95/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=9000\nhttps://evil.example.com/x.m3u8\n";
-        let out = rewrite_hls_playlist(master, &base, |abs| {
-            crate::egress::validate_hls_manifest_url(abs)
-                .ok()
-                .map(|_| format!("/api/hub/tube/hls/{}", urlencoding::encode(abs)))
-        });
-        assert!(out.contains("URI=\"/api/hub/tube/hls/https%3A%2F%2Fmanifest.googlevideo.com"));
-        assert!(out.contains("\n/api/hub/tube/hls/https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fmanifest%2Fhls_playlist%2Fitag%2F95"));
-        assert!(!out.contains("evil"));
-        assert!(
-            !out.contains("BANDWIDTH=9000"),
-            "orphaned STREAM-INF dropped"
-        );
-        assert!(!out.contains('\r'));
-
-        let media = "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:5.0,\nseg/100.ts\n#EXTINF:5.0,\nhttps://rr1---sn-x.googlevideo.com/videoplayback/id/x/sq/101/file/seg.ts\n";
-        let seg_base =
-            Url::parse("https://rr1---sn-x.googlevideo.com/videoplayback/id/x/").unwrap();
-        let out = rewrite_hls_playlist(media, &seg_base, |abs| {
-            Some(format!("/seg?u={}", urlencoding::encode(abs)))
-        });
-        assert!(out.contains("/seg?u=https%3A%2F%2Frr1---sn-x.googlevideo.com%2Fvideoplayback%2Fid%2Fx%2Fseg%2F100.ts"));
-        assert_eq!(out.matches("#EXTINF").count(), 2);
-    }
-
-    #[test]
     fn vtt_normalization_strips_tags_and_rolling_duplicates() {
         let raw = "WEBVTT\nKind: captions\nLanguage: en\n\n00:00:00.000 --> 00:00:02.000 align:start position:0%\n \nhello<00:00:00.320><c> world</c>\n\n00:00:02.000 --> 00:00:02.010 align:start position:0%\nhello world\n \n\n00:00:02.010 --> 00:00:04.000 align:start position:0%\nhello world\nthis is<00:00:02.500><c.colorE5E5E5> next</c>\n\n00:00:04.000 --> 00:00:05.000 line:90%\n<i>keep italics</i>\n";
         let out = normalize_youtube_vtt(raw);
@@ -2118,35 +1883,5 @@ mod tests {
         let first_block = &first_audio[..first_audio.find("</AdaptationSet>").unwrap()];
         assert!(first_block.contains(r#"lang="ja""#), "{first_block}");
         assert!(first_block.contains(r#"value="main""#), "{first_block}");
-    }
-
-    #[test]
-    fn hls_multi_audio_promotes_english_to_default() {
-        let base =
-            Url::parse("https://manifest.googlevideo.com/api/manifest/hls_variant/id/x/index.m3u8")
-                .unwrap();
-        let master = "\
-#EXTM3U
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"Arabic\",LANGUAGE=\"ar\",DEFAULT=YES,AUTOSELECT=YES,URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/ar/index.m3u8\"
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"English, Original\",LANGUAGE=\"en-US\",DEFAULT=NO,AUTOSELECT=YES,URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/en/index.m3u8\"
-#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"234\",NAME=\"English (descriptive)\",LANGUAGE=\"en-US\",CHARACTERISTICS=\"public.accessibility.describes-video\",DEFAULT=NO,AUTOSELECT=NO,URI=\"https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/234/en-desc/index.m3u8\"
-#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO=\"234\"
-https://manifest.googlevideo.com/api/manifest/hls_playlist/itag/95/index.m3u8
-";
-        let out = rewrite_hls_playlist(master, &base, |abs| Some(format!("/hls?u={abs}")));
-        let media_lines: Vec<&str> = out
-            .lines()
-            .filter(|l| l.starts_with("#EXT-X-MEDIA:"))
-            .collect();
-        assert_eq!(media_lines.len(), 3);
-        assert!(
-            media_lines[0].contains("LANGUAGE=\"ar\"") && media_lines[0].contains("DEFAULT=NO")
-        );
-        assert!(
-            media_lines[1].contains("LANGUAGE=\"en-US\"")
-                && media_lines[1].contains("DEFAULT=YES")
-                && media_lines[1].contains("AUTOSELECT=YES")
-        );
-        assert!(media_lines[2].contains("DEFAULT=NO"));
     }
 }

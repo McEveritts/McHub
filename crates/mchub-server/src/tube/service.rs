@@ -11,9 +11,18 @@ use super::archive::{
 use super::cache::{ThumbDiskCache, TubeCache};
 use super::classify::ImportClassifier;
 use super::dearrow::BrandingClient;
+use super::extras::ExtrasFlights;
 use super::for_you::ForYouCache;
+use super::hls::HlsHub;
+use super::images::ImageProxy;
+use super::live::LiveHub;
+use super::media_cache::{MediaCache, MediaFetchError};
+use super::pages::TubePages;
 use super::party::TubePartyHub;
 use super::pot_helper::PotHelperStatus;
+use super::prefetch::Prefetches;
+use super::ranges::{open_range, EngineUpstream, MediaFile, Patience, RangeUpstream};
+use super::relay::Relay;
 use super::sponsorblock::SponsorBlockClient;
 use super::{demo, now_unix};
 use crate::auth::{extract_session_token_ref, AuthUser};
@@ -33,8 +42,7 @@ use futures::future::BoxFuture;
 use futures::StreamExt;
 use mchub_models::{ApiErrorResponse, TubeArchiveJob, UserSummary};
 use mchub_youtube::{
-    classify_media_status, ClientProfile, DirectRangeStreamSource, EgressFamily, JscMode, Lane,
-    MediaFormat, MediaStatus, RangeRequest, StreamSource, YouTubeEngine, YouTubeEngineConfig,
+    ClientProfile, EgressFamily, JscMode, Lane, MediaFormat, YouTubeEngine, YouTubeEngineConfig,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -531,6 +539,9 @@ const REMINT_MIN_LIFETIME_SECS: i64 = 120;
 #[derive(Default)]
 pub struct FormatRemintCache {
     entries: Mutex<HashMap<String, (MediaFormat, ClientProfile, Instant)>>,
+    /// `(video, client)` to the other client that last re-minted one of its formats. That
+    /// extraction holds fresh URLs of all the other formats too.
+    stand_ins: Mutex<HashMap<(String, String), (String, Instant)>>,
 }
 
 impl FormatRemintCache {
@@ -562,6 +573,7 @@ impl FormatRemintCache {
         format: MediaFormat,
         profile: ClientProfile,
     ) {
+        self.note_stand_in(video_id, client, &profile.key);
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() >= REMINT_CACHE_MAX {
             let now = now_unix();
@@ -583,6 +595,34 @@ impl FormatRemintCache {
             Self::key(video_id, client, itag, xtags_hash),
             (format, profile, Instant::now()),
         );
+    }
+
+    fn note_stand_in(&self, video_id: &str, client: &str, minted_by: &str) {
+        let key = (video_id.to_string(), client.to_string());
+        let mut guard = self.stand_ins.lock().unwrap_or_else(|e| e.into_inner());
+        if minted_by == client {
+            guard.remove(&key);
+            return;
+        }
+        if guard.len() >= REMINT_CACHE_MAX && !guard.contains_key(&key) {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(key, (minted_by.to_string(), Instant::now()));
+    }
+
+    /// The client that took over `video_id` from `client`, if any did.
+    pub fn stand_in(&self, video_id: &str, client: &str) -> Option<String> {
+        self.stand_ins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(video_id.to_string(), client.to_string()))
+            .map(|(other, _)| other.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -607,9 +647,14 @@ pub struct TubeService {
     pub pot_helper: PotHelperStatus,
     pub cache: TubeCache,
     pub thumbs: ThumbDiskCache,
+    pub images: ImageProxy,
+    /// Recent answers for search, channel, playlist and comment pages.
+    pub pages: TubePages,
     pub account: TubeAccountStore,
     pub sponsorblock: SponsorBlockClient,
     pub branding: BrandingClient,
+    pub extras: ExtrasFlights,
+    pub prefetches: Prefetches,
     pub party: TubePartyHub,
     pub archive: TubeArchiveStore,
     pub import_classifier: ImportClassifier,
@@ -619,9 +664,19 @@ pub struct TubeService {
     pub rss_breaker: Arc<Mutex<RssBreakerState>>,
     pub feed_refresh_limiter: LoginRateLimiter,
     pub search_limiter: LoginRateLimiter,
+    /// The page asks at most once for each list it shows, so nobody gets near this.
+    pub branding_limiter: LoginRateLimiter,
+    /// Videos opened that nobody had opened lately.
+    pub extraction_limiter: LoginRateLimiter,
     pub sponsorblock_write_limiter: LoginRateLimiter,
     pub archive_slots: Arc<Semaphore>,
-    pub remints: FormatRemintCache,
+    /// Media bytes shared between viewers, rewinds and read-ahead.
+    pub media: MediaCache,
+    /// Serves the video files through `media`.
+    pub relay: Relay,
+    media_upstream: Arc<dyn RangeUpstream>,
+    pub live: LiveHub,
+    pub hls: HlsHub,
     pub demo_mode: bool,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -675,26 +730,19 @@ fn build_engine(cfg: &TubeConfig) -> anyhow::Result<YouTubeEngine> {
     }
 }
 
-/// Seeds `visitorData` from `tube-cache.sqlite` (bracketing its age conservatively) and
-/// persists every rotation back to it.
+/// A persisted visitor session older than this is not worth picking up again.
+const VISITOR_MAX_AGE_SECS: i64 = 23 * 3_600;
+
+/// Seeds `visitorData` from `tube-cache.sqlite` and persists every rotation back to it.
 fn wire_visitor_session(engine: &YouTubeEngine, cache: &TubeCache) {
-    let now = now_unix();
-    for window in [3_600_i64, 6 * 3_600, 12 * 3_600, 23 * 3_600] {
-        match cache.get_visitor_data(window, now) {
-            Ok(Some(data)) => {
-                let seeded_at = Utc
-                    .timestamp_opt(now - window, 0)
-                    .single()
-                    .unwrap_or_else(Utc::now);
-                engine.visitor_session().seed_visitor_data(&data, seeded_at);
-                break;
-            }
-            Ok(None) => continue,
-            Err(err) => {
-                tracing::debug!(error = %err, "Failed to read persisted visitorData");
-                break;
+    match cache.get_visitor_data(VISITOR_MAX_AGE_SECS, now_unix()) {
+        Ok(Some((data, updated_at))) => {
+            if let Some(at) = Utc.timestamp_opt(updated_at, 0).single() {
+                engine.visitor_session().seed_visitor_data(&data, at);
             }
         }
+        Ok(None) => {}
+        Err(err) => tracing::debug!(error = %err, "Failed to read persisted visitorData"),
     }
     let persist_cache = cache.clone();
     engine.visitor_session().set_persist_callback(Arc::new(
@@ -718,13 +766,15 @@ fn wire_visitor_session(engine: &YouTubeEngine, cache: &TubeCache) {
 }
 
 impl TubeService {
-    /// Builds every component; performs no network I/O. The PO-token helper is only looked up
-    /// here: `pot_helper::run_pot_helper` starts it.
+    /// Builds every component around one engine: `engine`, or without it the one `config` asks
+    /// for. Performs no network I/O. The PO-token helper is only looked up here:
+    /// `pot_helper::run_pot_helper` starts it.
     pub fn new(
         config: &Config,
         db: Db,
         crypto: Crypto,
         http: reqwest::Client,
+        engine: Option<YouTubeEngine>,
     ) -> anyhow::Result<Self> {
         let tube_cfg = &config.tube;
         let cache = TubeCache::open(&config.data_dir)
@@ -733,13 +783,16 @@ impl TubeService {
         let thumbs = ThumbDiskCache::open(&config.data_dir)
             .context("Failed to open tube thumbnail cache")?;
         let pot_helper = PotHelperStatus::detect(config);
-        let engine = build_engine(&TubeConfig {
-            pot_provider_url: pot_helper
-                .ready()
-                .map(|h| h.url())
-                .or_else(|| tube_cfg.pot_provider_url.clone()),
-            ..tube_cfg.clone()
-        })?;
+        let engine = match engine {
+            Some(engine) => engine,
+            None => build_engine(&TubeConfig {
+                pot_provider_url: pot_helper
+                    .ready()
+                    .map(|h| h.url())
+                    .or_else(|| tube_cfg.pot_provider_url.clone()),
+                ..tube_cfg.clone()
+            })?,
+        };
         wire_visitor_session(&engine, &cache);
         if config.demo_mode {
             if let Err(err) = demo::seed_demo_branding(&cache) {
@@ -749,15 +802,28 @@ impl TubeService {
                 tracing::warn!(error = %err, "Failed to seed demo related videos");
             }
         }
-        let (shutdown_tx, _) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let media = MediaCache::new(tube_cfg.media_cache_mb.saturating_mul(1024 * 1024));
+        let media_upstream: Arc<dyn RangeUpstream> = Arc::new(EngineUpstream::new(engine.clone()));
+        let relay = Relay::new(
+            media.clone(),
+            Arc::clone(&media_upstream),
+            tube_cfg.range_chunk_bytes.max(64 * 1024),
+            shutdown_rx,
+        );
         Ok(Self {
+            hls: HlsHub::new(engine.clone(), media.clone()),
             engine,
             pot_helper,
             cache,
             thumbs,
+            images: ImageProxy::default(),
+            pages: TubePages::default(),
             account: TubeAccountStore::new(db.clone(), crypto.clone()),
             sponsorblock: SponsorBlockClient::from_config(http.clone(), tube_cfg),
             branding: BrandingClient::from_config(http, tube_cfg, crypto),
+            extras: ExtrasFlights::default(),
+            prefetches: Prefetches::default(),
             party: TubePartyHub::new(),
             archive: TubeArchiveStore::new(db),
             import_classifier: ImportClassifier::default(),
@@ -767,9 +833,14 @@ impl TubeService {
             rss_breaker: Arc::new(Mutex::new(RssBreakerState::default())),
             feed_refresh_limiter: LoginRateLimiter::new(1, Duration::from_secs(60)),
             search_limiter: LoginRateLimiter::new(30, Duration::from_secs(60)),
+            branding_limiter: LoginRateLimiter::new(120, Duration::from_secs(60)),
+            extraction_limiter: LoginRateLimiter::new(60, Duration::from_secs(60)),
             sponsorblock_write_limiter: LoginRateLimiter::new(15, Duration::from_secs(60)),
             archive_slots: Arc::new(Semaphore::new(TUBE_ARCHIVE_MAX_GLOBAL_CONCURRENT)),
-            remints: FormatRemintCache::default(),
+            media,
+            relay,
+            media_upstream,
+            live: LiveHub::default(),
             demo_mode: config.demo_mode,
             shutdown_tx,
         })
@@ -848,6 +919,7 @@ impl TubeService {
     pub fn archive_downloader(&self, chunk_bytes: u64) -> Arc<dyn TubeArchiveDownloader> {
         Arc::new(EngineArchiveDownloader {
             engine: self.engine.clone(),
+            upstream: Arc::clone(&self.media_upstream),
             stream_guard: self.stream_guard.clone(),
             chunk_bytes: chunk_bytes.max(256 * 1024),
             shutdown: self.shutdown_rx(),
@@ -859,9 +931,10 @@ impl TubeService {
 // Native archive downloader
 // =============================================================================================
 
-/// Downloads one stream through [`DirectRangeStreamSource`] into `TUBE_ARCHIVE_DIR`.
+/// Downloads one stream into `TUBE_ARCHIVE_DIR`.
 pub struct EngineArchiveDownloader {
     engine: YouTubeEngine,
+    upstream: Arc<dyn RangeUpstream>,
     stream_guard: TubeStreamGuard,
     chunk_bytes: u64,
     shutdown: watch::Receiver<bool>,
@@ -916,19 +989,13 @@ impl EngineArchiveDownloader {
             .extract_watch_with(&job.video_id, true, Lane::Background)
             .await
             .map_err(|e| format!("Extraction failed: {e}"))?;
-        let mut format = pick_archive_format(&watch, audio_only)
+        let format = pick_archive_format(&watch, audio_only)
             .ok_or_else(|| "No downloadable stream is available".to_string())?;
-        let total = format
-            .effective_content_length()
-            .filter(|len| *len > 0)
+        let stream = MediaFile::of(&job.video_id, &watch.client_profile.key, &format)
             .ok_or_else(|| "Stream size is unknown".to_string())?;
-        if total > TUBE_ARCHIVE_MAX_BYTES {
+        if stream.len > TUBE_ARCHIVE_MAX_BYTES {
             return Err("Stream is too large to archive".into());
         }
-        let client_key = watch.client_profile.key.clone();
-        let itag = format.itag;
-        let xtags_hash = format.xtags_hash();
-        let mut profile = watch.client_profile.clone();
         let name = format!(
             "{} [{}].{}",
             sanitize_path_component(&job.title),
@@ -941,106 +1008,15 @@ impl EngineArchiveDownloader {
             .await
             .map_err(|e| format!("Failed to create archive file: {e}"))?;
 
-        let result = async {
-            let source = DirectRangeStreamSource::default();
-            let mut shutdown = self.shutdown.clone();
-            let mut pos = 0u64;
-            let mut remints = 0u8;
-            let mut stalls = 0u8;
-            let mut backoffs = 0u8;
-            while pos < total {
-                if *shutdown.borrow_and_update() {
-                    return Err("Server is shutting down".to_string());
-                }
-                let end = (pos + self.chunk_bytes - 1).min(total - 1);
-                let resp = source
-                    .fetch_range(
-                        self.engine.media_http(),
-                        &format,
-                        &profile,
-                        RangeRequest {
-                            start: pos,
-                            end_inclusive: Some(end),
-                        },
-                    )
-                    .await
-                    .map_err(|e| format!("Download failed: {e}"))?;
-                match classify_media_status(resp.status().as_u16()) {
-                    MediaStatus::Ok => {}
-                    MediaStatus::Expired if remints < 3 => {
-                        remints += 1;
-                        let (fresh, fresh_profile) = self
-                            .engine
-                            .remint_format(&job.video_id, &client_key, itag, &xtags_hash)
-                            .await
-                            .map_err(|e| format!("Stream URL expired: {e}"))?;
-                        if fresh.effective_content_length() != Some(total) {
-                            return Err("Stream changed while archiving".into());
-                        }
-                        format = fresh;
-                        profile = fresh_profile;
-                        continue;
-                    }
-                    MediaStatus::RateLimited if backoffs < 5 => {
-                        backoffs += 1;
-                        tokio::time::sleep(Duration::from_secs(5 * u64::from(backoffs))).await;
-                        continue;
-                    }
-                    status => {
-                        return Err(format!(
-                            "Upstream refused the download ({status:?}, HTTP {})",
-                            resp.status().as_u16()
-                        ))
-                    }
-                }
-                let before = pos;
-                let mut body = resp.bytes_stream();
-                loop {
-                    let next = tokio::select! {
-                        biased;
-                        changed = shutdown.changed() => {
-                            if changed.is_err() || *shutdown.borrow() {
-                                return Err("Server is shutting down".to_string());
-                            }
-                            continue;
-                        }
-                        item = body.next() => item,
-                    };
-                    let Some(item) = next else { break };
-                    let mut bytes = item.map_err(|e| format!("Download interrupted: {e}"))?;
-                    let remaining = end + 1 - pos;
-                    if bytes.len() as u64 > remaining {
-                        bytes.truncate(usize::try_from(remaining).unwrap_or(usize::MAX));
-                    }
-                    if bytes.is_empty() {
-                        break;
-                    }
-                    file.write_all(&bytes)
-                        .await
-                        .map_err(|e| format!("Failed to write archive file: {e}"))?;
-                    pos += bytes.len() as u64;
-                    if pos > end {
-                        break;
-                    }
-                }
-                if pos == before {
-                    stalls += 1;
-                    if stalls >= 3 {
-                        return Err("Upstream stopped sending data".into());
-                    }
-                } else {
-                    stalls = 0;
-                }
+        let mut shutdown = self.shutdown.clone();
+        let result = tokio::select! {
+            biased;
+            // An error means the service is gone, which is a shutdown too.
+            _ = shutdown.wait_for(|stopping| *stopping) => {
+                Err("Server is shutting down".to_string())
             }
-            file.flush()
-                .await
-                .map_err(|e| format!("Failed to flush archive file: {e}"))?;
-            file.sync_all()
-                .await
-                .map_err(|e| format!("Failed to sync archive file: {e}"))?;
-            Ok(())
-        }
-        .await;
+            saved = save_stream(&self.upstream, stream, self.chunk_bytes, &mut file) => saved,
+        };
         drop(file);
 
         match result {
@@ -1056,6 +1032,39 @@ impl EngineArchiveDownloader {
             }
         }
     }
+}
+
+/// Writes all of `stream` to `file`.
+async fn save_stream(
+    upstream: &Arc<dyn RangeUpstream>,
+    stream: MediaFile,
+    chunk_bytes: u64,
+    file: &mut tokio::fs::File,
+) -> Result<(), String> {
+    let failed = |err: MediaFetchError| match err {
+        MediaFetchError::Expired => "Stream URL expired and could not be renewed".to_string(),
+        other => format!("Download failed: {other}"),
+    };
+    let whole = (0, stream.len - 1);
+    let opened = open_range(
+        Arc::clone(upstream),
+        stream,
+        whole,
+        chunk_bytes,
+        Patience::ARCHIVE,
+    );
+    let mut body = opened.await.map_err(failed)?.body;
+    while let Some(bytes) = body.next().await {
+        file.write_all(&bytes.map_err(failed)?)
+            .await
+            .map_err(|e| format!("Failed to write archive file: {e}"))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("Failed to flush archive file: {e}"))?;
+    file.sync_all()
+        .await
+        .map_err(|e| format!("Failed to sync archive file: {e}"))
 }
 
 impl TubeArchiveDownloader for EngineArchiveDownloader {
@@ -1178,5 +1187,51 @@ mod tests {
         }
         assert!(tripped, "6/8 failures (>60%) must trip");
         assert_eq!(breaker.trips(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_archive_download_survives_a_limited_session_and_a_broken_line() {
+        use crate::tube::ranges::fake::{FakeFile, FakeUpstream, Step};
+        const MIB: u32 = 1024 * 1024;
+        let file = FakeFile::new(18, Some(360), &[(3 * MIB, 60_000)]);
+        let up = Arc::new(FakeUpstream::new(vec![file]));
+        up.limited(&[1]);
+        up.script([Step::Break(5_000), Step::Status(503)]);
+        let source: Arc<dyn RangeUpstream> = Arc::clone(&up) as _;
+        let stream = up.file(18).file.clone();
+        let whole = up.file(18).bytes(0, stream.len - 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("video.part");
+        let mut out = tokio::fs::File::create(&path).await.unwrap();
+        save_stream(&source, stream.clone(), u64::from(MIB), &mut out)
+            .await
+            .expect("saved");
+        assert!(std::fs::read(&path).unwrap() == whole);
+        assert_eq!(up.refused(), [1]);
+
+        up.renew_fails(MediaFetchError::Expired);
+        up.dead(&[1, 2]);
+        let err = save_stream(&source, stream, u64::from(MIB), &mut out).await;
+        assert!(err.unwrap_err().contains("expired"));
+    }
+
+    #[test]
+    fn a_reminting_client_stands_in_for_the_whole_video() {
+        let cache = FormatRemintCache::default();
+        assert_eq!(cache.stand_in("v", "visionos"), None);
+        cache.note_stand_in("v", "visionos", "tv_downgraded");
+        assert_eq!(
+            cache.stand_in("v", "visionos").as_deref(),
+            Some("tv_downgraded")
+        );
+        assert_eq!(cache.stand_in("other", "visionos"), None);
+        // The first client works again.
+        cache.note_stand_in("v", "visionos", "visionos");
+        assert_eq!(cache.stand_in("v", "visionos"), None);
+        for n in 0..REMINT_CACHE_MAX + 5 {
+            cache.note_stand_in(&n.to_string(), "a", "b");
+        }
+        assert_eq!(cache.stand_ins.lock().unwrap().len(), REMINT_CACHE_MAX);
     }
 }

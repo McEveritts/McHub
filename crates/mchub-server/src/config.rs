@@ -190,6 +190,8 @@ pub struct TubeConfig {
     pub max_streams_per_user: usize,
     pub max_streams_global: usize,
     pub range_chunk_bytes: u64,
+    /// Memory for media shared between viewers, rewinds and read-ahead (`0` = keep nothing).
+    pub media_cache_mb: u64,
     pub hl: String,
     pub gl: String,
     pub archive_dir: Option<PathBuf>,
@@ -222,6 +224,7 @@ impl Default for TubeConfig {
             max_streams_per_user: 12,
             max_streams_global: 48,
             range_chunk_bytes: 10 * 1024 * 1024,
+            media_cache_mb: 192,
             hl: "en".to_string(),
             gl: "US".to_string(),
             archive_dir: None,
@@ -301,6 +304,8 @@ impl TubeConfig {
             parse_usize_env("TUBE_STREAMS_GLOBAL", defaults.max_streams_global).clamp(4, 256);
         let range_chunk_bytes = parse_u64_env("TUBE_RANGE_CHUNK_BYTES", defaults.range_chunk_bytes)
             .clamp(256 * 1024, 16 * 1024 * 1024);
+        let media_cache_mb =
+            parse_u64_env("TUBE_MEDIA_CACHE_MB", defaults.media_cache_mb).min(16 * 1024);
         let hl = env_non_empty("TUBE_HL").unwrap_or(defaults.hl);
         let gl = env_non_empty("TUBE_GL").unwrap_or(defaults.gl);
         let archive_dir = env_non_empty("TUBE_ARCHIVE_DIR").map(PathBuf::from);
@@ -324,6 +329,7 @@ impl TubeConfig {
             max_streams_per_user,
             max_streams_global,
             range_chunk_bytes,
+            media_cache_mb,
             hl,
             gl,
             archive_dir,

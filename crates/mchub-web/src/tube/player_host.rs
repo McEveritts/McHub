@@ -5,8 +5,9 @@
 //! `Mini` only changes classes: the elements are never recreated or moved, so playback,
 //! Picture-in-Picture and the Shaka attachment survive every navigation.
 //!
-//! The ONE Shaka player is attached lazily on the first video. DASH (`mpd_url`) is preferred,
-//! then HLS, then the progressive URL; captions are side-loaded as native `TextTrack`s.
+//! The ONE Shaka player is attached when YouTube comes on screen. DASH (`mpd_url`) is preferred,
+//! then HLS, then the progressive URL, one source per load: when it fails, the recovery ladder
+//! ([`crate::tube::recovery`]) picks the next. Captions are side-loaded as native `TextTrack`s.
 //! Audio-only mode switches to the progressive m4a on the `<audio>` element.
 
 use std::rc::Rc;
@@ -27,9 +28,11 @@ use crate::components::Callout;
 use crate::dialog::{collect_focusables, trap_tab_in_element};
 use crate::icons::{Icon, IconName};
 use crate::tube::bridge::{
-    self, quality_ladder, ShakaCallbacks, ShakaPlayer, ShakaVariantInfo, TubeMediaSession,
-    TubeMediaSessionHandlers,
+    self, codec_pref_token, quality_ladder, ShakaCallbacks, ShakaLoad, ShakaPlayer,
+    ShakaVariantInfo, TubeMediaSession, TubeMediaSessionHandlers,
 };
+use crate::tube::live_clock::{clock_text, is_on_air};
+use crate::tube::recovery::Fault;
 use crate::tube::routing::TUBE_BASE_PATH;
 use crate::tube::sponsorblock::category_label;
 use crate::tube::state::{
@@ -266,13 +269,19 @@ fn any_modal_open() -> bool {
         .is_some()
 }
 
-fn buffered_end_at(media: &HtmlMediaElement) -> Option<f64> {
+/// How far `media` can play from here with what is loaded: the playhead itself if that is
+/// nothing, as after a seek to somewhere else.
+pub(super) fn buffered_end(media: &HtmlMediaElement) -> f64 {
     let ranges = media.buffered();
-    let t = media.current_time();
-    (0..ranges.length()).find_map(|i| {
-        let (start, end) = (ranges.start(i).ok()?, ranges.end(i).ok()?);
-        (t >= start - 0.5 && t <= end + 0.5).then_some(end)
-    })
+    let loaded =
+        (0..ranges.length()).filter_map(|i| Some((ranges.start(i).ok()?, ranges.end(i).ok()?)));
+    loaded_until(loaded, media.current_time())
+}
+
+fn loaded_until(mut ranges: impl Iterator<Item = (f64, f64)>, position: f64) -> f64 {
+    ranges
+        .find(|(start, end)| position >= start - 0.5 && position <= end + 0.5)
+        .map_or(position, |(_, end)| end)
 }
 
 // ---------------------------------------------------------------------------
@@ -306,11 +315,11 @@ async fn ensure_shaka(tube: TubeUiContext, video: &HtmlVideoElement) -> Option<R
                 .load_state
                 .try_with_untracked(|s| *s == TubeLoadState::Ready)
                 .unwrap_or(false);
-            if err.is_critical() && ready {
-                tube.on_media_error(format!(
-                    "Playback stopped (Shaka {}): {}",
-                    err.code, err.detail
-                ));
+            if err.captions {
+                tube.on_captions_missing(err.status);
+            } else if err.is_critical() && ready && !err.is_superseded() {
+                web_sys::console::warn_1(&format!("Playback interrupted: {}", err.detail).into());
+                tube.on_shaka_error(&err);
             }
         }),
         on_buffering: Box::new(move |buffering| tube.on_buffering(buffering)),
@@ -321,7 +330,7 @@ async fn ensure_shaka(tube: TubeUiContext, video: &HtmlVideoElement) -> Option<R
                 let _ = tube.variants.try_set(player.variants());
             }
         }),
-        on_expired: Box::new(move |_reason| tube.reload_stream()),
+        on_expired: Box::new(move |_reason| tube.on_fault(Fault::Expired)),
     };
     match ShakaPlayer::attach(video, callbacks).await {
         Ok(player) => {
@@ -343,10 +352,53 @@ async fn ensure_shaka(tube: TubeUiContext, video: &HtmlVideoElement) -> Option<R
     }
 }
 
+/// Loads Shaka and attaches the player ahead of the first video.
+pub(crate) fn warm_up(tube: TubeUiContext) {
+    let idle = tube
+        .shaka
+        .try_with_value(|slot| matches!(slot, ShakaSlot::Unattached))
+        .unwrap_or(false);
+    if let Some(video) = tube.video_element().filter(|_| idle) {
+        spawn_local(async move {
+            ensure_shaka(tube, &video).await;
+        });
+    }
+}
+
 fn can_play_native_hls(video: &HtmlVideoElement) -> bool {
     !video
         .can_play_type("application/vnd.apple.mpegurl")
         .is_empty()
+}
+
+const DASH_MIME: &str = "application/dash+xml";
+const HLS_MIME: &str = "application/x-mpegurl";
+const MP4_MIME: &str = "video/mp4";
+
+/// One way to play a video.
+#[derive(Clone, Debug, PartialEq)]
+struct Source {
+    url: String,
+    /// `None`: the browser plays the address itself, without Shaka.
+    mime: Option<&'static str>,
+}
+
+/// Every way to play `bundle`, best first. Without `mse`, Shaka can only hand addresses to the
+/// browser, and no browser plays a DASH manifest itself.
+fn sources(bundle: &TubeWatchResponse, shaka: bool, mse: bool, native_hls: bool) -> Vec<Source> {
+    let through = |url: &Option<String>, mime| non_empty(url).map(|url| Source { url, mime });
+    let native = || through(&bundle.hls_url, None).filter(|_| native_hls);
+    let list = if shaka {
+        [
+            through(&bundle.mpd_url, Some(DASH_MIME)).filter(|_| mse),
+            through(&bundle.hls_url, Some(HLS_MIME)),
+            native(),
+            through(&bundle.progressive_url, Some(MP4_MIME)),
+        ]
+    } else {
+        [native(), through(&bundle.progressive_url, None), None, None]
+    };
+    list.into_iter().flatten().collect()
 }
 
 fn non_empty(url: &Option<String>) -> Option<String> {
@@ -356,7 +408,7 @@ fn non_empty(url: &Option<String>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn install_media_session(tube: TubeUiContext, bundle: &TubeWatchResponse) {
+pub(crate) fn install_media_session(tube: TubeUiContext, bundle: &TubeWatchResponse) {
     let dearrow = tube
         .prefs
         .with_untracked(|e| (e.prefs.dearrow.titles, e.prefs.dearrow.thumbnails));
@@ -368,14 +420,26 @@ fn install_media_session(tube: TubeUiContext, bundle: &TubeWatchResponse) {
         (Some(u), true) if !u.trim().is_empty() => u.clone(),
         _ => bundle.video.thumbnail_url.clone(),
     };
+    let live = tube.live.get_untracked();
+    let on_air = match live {
+        Some(view) => view.on_air,
+        None => is_on_air(bundle.is_live, bundle.live.as_ref()),
+    };
+    // Without rewinding there is nowhere to go, so the system player shows no such buttons. An
+    // absolute position means nothing to it while on air either.
+    let can_step = !on_air || live.is_some_and(|v| v.dvr);
+    let step = move |sign: f64| -> Box<dyn FnMut(f64)> {
+        Box::new(move |offset| tube.seek_by(sign * offset.max(1.0)))
+    };
     let handlers = TubeMediaSessionHandlers {
         on_play: Box::new(move || tube.play()),
         on_pause: Box::new(move || tube.pause()),
-        on_seek_backward: Box::new(move |offset| tube.seek_by(-offset.max(1.0))),
-        on_seek_forward: Box::new(move |offset| tube.seek_by(offset.max(1.0))),
+        on_seek_backward: can_step.then(|| step(-1.0)),
+        on_seek_forward: can_step.then(|| step(1.0)),
         on_prev: Some(Box::new(move || tube.prev())),
         on_next: Some(Box::new(move || tube.next())),
-        on_seek_to: Box::new(move |secs| tube.seek_to(secs)),
+        on_seek_to: (!on_air)
+            .then(|| -> Box<dyn FnMut(f64)> { Box::new(move |secs| tube.seek_to_elapsed(secs)) }),
     };
     tube.install_media_session(TubeMediaSession::install(
         &title,
@@ -383,9 +447,62 @@ fn install_media_session(tube: TubeUiContext, bundle: &TubeWatchResponse) {
         &artwork,
         handlers,
     ));
+    if on_air {
+        bridge::set_live_position_state();
+    }
+}
+
+/// The system player follows a title or picture that came late. Before the stream is loaded there is
+/// nothing to renew: [`finish_load`] takes what is known by then.
+pub(super) fn renew_media_session(tube: TubeUiContext) {
+    let ready = tube
+        .load_state
+        .with_untracked(|s| *s == TubeLoadState::Ready);
+    if let Some(bundle) = tube.watch.get_untracked().filter(|_| ready) {
+        install_media_session(tube, &bundle);
+    }
+}
+
+/// How Shaka should load `source` of `bundle` for this viewer.
+fn shaka_options(
+    tube: TubeUiContext,
+    bundle: &TubeWatchResponse,
+    url: String,
+    mime: &'static str,
+    start: f64,
+) -> ShakaLoad {
+    let (codec, audio_lang) = tube
+        .prefs
+        .with_untracked(|e| (e.prefs.codec, e.prefs.audio_lang.clone()));
+    let track = preferred_audio_track(&bundle.audio_tracks, audio_lang.as_deref());
+    ShakaLoad {
+        url,
+        mime,
+        start,
+        max_height: tube.effective_max_height(),
+        codec: codec_pref_token(codec),
+        audio_lang: track
+            .map(|t| t.lang.clone())
+            .or(audio_lang)
+            .unwrap_or_default(),
+        audio_label: track.map(|t| t.label.clone()).unwrap_or_default(),
+        live: is_on_air(bundle.is_live, bundle.live.as_ref()),
+    }
+}
+
+/// Loads the beginning of the video expected next.
+pub(crate) fn preload(tube: TubeUiContext, bundle: &TubeWatchResponse, start: f64) {
+    let audio_only = tube.device_prefs.with_untracked(|p| p.audio_only);
+    let (Some(player), Some(url), false) =
+        (tube.shaka_player(), non_empty(&bundle.mpd_url), audio_only)
+    else {
+        return;
+    };
+    player.preload(&shaka_options(tube, bundle, url, DASH_MIME, start));
 }
 
 /// Loads the current bundle into the right element for `epoch` (bails out once superseded).
+/// Tries one source; what happens when it fails is decided by [`TubeUiContext::on_fault`].
 async fn load_media(tube: TubeUiContext, epoch: u64) {
     let stale = move || tube.media_epoch.try_get_untracked() != Some(epoch);
     let Some(bundle) = tube.watch.try_get_untracked().flatten() else {
@@ -394,7 +511,6 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
     let (Some(video), Some(audio)) = (tube.video_element(), tube.audio_element()) else {
         return;
     };
-    let (start, autoplay) = tube.take_load_plan();
     let audio_only = tube.device_prefs.with_untracked(|p| p.audio_only);
     tube.variants.set(Vec::new());
     tube.active_variant.set(None);
@@ -417,16 +533,13 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
                 return;
             }
             tube.target.set(TubeMediaTarget::Audio);
+            tube.note_native(true);
+            let (start, _) = tube.load_plan();
             audio.set_src(&url);
             if start > 0.0 {
                 audio.set_current_time(start);
             }
-            tube.apply_device_prefs_to_media();
-            install_media_session(tube, &bundle);
-            tube.mark_ready();
-            if autoplay {
-                tube.media_play();
-            }
+            finish_load(tube, &bundle, start);
             return;
         }
         tube.toast(
@@ -441,88 +554,61 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
         audio.load();
     }
     tube.target.set(TubeMediaTarget::Video);
+    tube.note_native(false);
     let shaka = ensure_shaka(tube, &video).await;
     if stale() {
         return;
     }
-    let max_height = tube.effective_max_height();
-    let (codec, audio_lang) = tube
-        .prefs
-        .with_untracked(|e| (e.prefs.codec, e.prefs.audio_lang.clone()));
+    let audio_lang = tube.prefs.with_untracked(|e| e.prefs.audio_lang.clone());
     let desired_audio = preferred_audio_track(&bundle.audio_tracks, audio_lang.as_deref()).cloned();
-    let shaka_audio_lang = desired_audio
-        .as_ref()
-        .map(|t| t.lang.as_str())
-        .or_else(|| audio_lang.as_deref().filter(|l| !l.trim().is_empty()));
-    let shaka_audio_label = desired_audio.as_ref().map(|t| t.label.as_str());
-    let candidates: Vec<String> = [
-        non_empty(&bundle.mpd_url),
-        non_empty(&bundle.hls_url),
-        non_empty(&bundle.progressive_url),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let sources = sources(
+        &bundle,
+        shaka.is_some(),
+        bridge::has_media_source(),
+        can_play_native_hls(&video),
+    );
+    let Some(source) = sources.get(tube.pick_source(sources.len())).cloned() else {
+        tube.on_fault(Fault::Source);
+        return;
+    };
     let mut via_shaka = false;
-    let mut last_error: Option<String> = None;
-    if let Some(player) = shaka.as_ref() {
-        for url in &candidates {
-            match player
-                .load(
-                    url,
-                    start,
-                    max_height,
-                    codec,
-                    shaka_audio_lang,
-                    shaka_audio_label,
-                )
-                .await
-            {
-                Ok(()) => {
-                    via_shaka = true;
-                    break;
-                }
-                Err(err) => last_error = Some(err),
-            }
+    // Read as late as possible: the resume point may have come in just now.
+    let mut start = tube.load_plan().0;
+    match (shaka.as_ref(), source.mime) {
+        (Some(player), Some(mime)) => {
+            let mut options = shaka_options(tube, &bundle, source.url, mime, start);
+            let codec = tube.prefs.with_untracked(|e| e.prefs.codec);
+            options.codec = codec_pref_token(tube.codec_to_load(codec));
+            let result = player.load(&options).await;
             if stale() {
                 return;
             }
+            match result {
+                Ok(()) => via_shaka = true,
+                Err(err) if err.is_superseded() => return,
+                Err(err) => {
+                    web_sys::console::warn_1(&format!("Stream not loaded: {}", err.detail).into());
+                    tube.on_shaka_error(&err);
+                    return;
+                }
+            }
         }
-    }
-    if stale() {
-        return;
-    }
-    let mut loaded = via_shaka;
-    if !loaded {
-        let native = non_empty(&bundle.hls_url)
-            .filter(|_| can_play_native_hls(&video))
-            .or_else(|| non_empty(&bundle.progressive_url));
-        if let Some(url) = native {
-            if let Some(player) = shaka.as_ref() {
+        (player, _) => {
+            if let Some(player) = player {
                 player.unload().await;
                 if stale() {
                     return;
                 }
             }
-            video.set_src(&url);
+            tube.note_native(true);
+            start = tube.load_plan().0;
+            video.set_src(&source.url);
             if start > 0.0 {
                 video.set_current_time(start);
             }
-            loaded = true;
         }
     }
-    if !loaded {
-        tube.on_media_error(
-            last_error.unwrap_or_else(|| "No playable stream was found for this video.".into()),
-        );
-        return;
-    }
-    tube.apply_device_prefs_to_media();
-    install_media_session(tube, &bundle);
-    tube.mark_ready();
-    if autoplay {
-        tube.media_play();
-    }
+    finish_load(tube, &bundle, start);
 
     let seed_demo_variants = || {
         if bundle.client_used == "demo" && !bundle.qualities.is_empty() {
@@ -581,6 +667,56 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
             tube.audio_lang.set(Some(lang));
         }
     }
+    restore_choices(tube, &player);
+    load_captions(tube, &player, &bundle, epoch).await;
+}
+
+/// The stream is loaded: controls, metadata and playback.
+fn finish_load(tube: TubeUiContext, bundle: &TubeWatchResponse, loaded_at: f64) {
+    tube.apply_device_prefs_to_media();
+    // The page details may have arrived while the stream was loading.
+    let latest = tube.watch.get_untracked();
+    install_media_session(tube, latest.as_ref().unwrap_or(bundle));
+    tube.mark_ready();
+    tube.catch_up_with_plan(loaded_at);
+    // Read now, not before loading: the viewer may have changed their mind meanwhile.
+    if tube.load_plan().1 {
+        tube.media_play();
+    }
+}
+
+/// Puts back the quality and audio track the viewer had picked before a repair.
+fn restore_choices(tube: TubeUiContext, player: &ShakaPlayer) {
+    let choices = tube.choices();
+    if let Some(track) = choices.audio {
+        tube.select_audio_track(track);
+    }
+    if let Some(picked) = choices.height_fps {
+        let same = quality_ladder(&player.variants())
+            .into_iter()
+            .find(|v| (v.height, v.high_frame_rate()) == picked);
+        if let Some(variant) = same {
+            tube.select_quality(Some(variant.id));
+        }
+    }
+}
+
+/// Offers captions that only became known after playback started.
+pub(crate) fn add_captions(tube: TubeUiContext) {
+    let epoch = tube.media_epoch.get_untracked();
+    let (Some(player), Some(bundle)) = (tube.shaka_player(), tube.watch.get_untracked()) else {
+        return;
+    };
+    spawn_local(async move { load_captions(tube, &player, &bundle, epoch).await });
+}
+
+async fn load_captions(
+    tube: TubeUiContext,
+    player: &ShakaPlayer,
+    bundle: &TubeWatchResponse,
+    epoch: u64,
+) {
+    let stale = move || tube.media_epoch.try_get_untracked() != Some(epoch);
     let prefs = tube.prefs.with_untracked(|e| e.prefs.clone());
     let preferred = preferred_caption(&bundle.captions, &prefs).cloned();
     // DASH manifests already declare `<AdaptationSet contentType="text">` tracks; only
@@ -616,7 +752,10 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
             }
         }
     }
-    let pick = preferred.map(|c| c.lang);
+    let pick = match tube.choices().caption {
+        Some(chosen) => chosen,
+        None => preferred.map(|c| c.lang),
+    };
     player.select_text_track(pick.as_deref());
     tube.caption_lang.set(pick);
 }
@@ -648,30 +787,25 @@ fn on_duration(tube: TubeUiContext, media: &HtmlMediaElement) {
     tube.on_duration(media.duration());
 }
 
+fn on_metadata(tube: TubeUiContext, media: &HtmlMediaElement) {
+    on_duration(tube, media);
+    tube.on_begun();
+}
+
 fn on_progress(tube: TubeUiContext, media: &HtmlMediaElement) {
-    if let Some(end) = buffered_end_at(media) {
-        tube.on_buffered(end);
-    }
+    tube.on_buffered(buffered_end(media));
 }
 
 fn on_media_error(tube: TubeUiContext, media: &HtmlMediaElement) {
-    let native =
-        tube.shaka_player().is_none() || tube.target.get_untracked() == TubeMediaTarget::Audio;
-    if !native || !media.has_attribute("src") {
+    // Shaka reports its own errors, with more to go by.
+    if !tube.plays_natively() || !media.has_attribute("src") {
         return;
     }
     let code = media.error().map(|e| e.code()).unwrap_or(0);
     if code == web_sys::MediaError::MEDIA_ERR_ABORTED {
         return;
     }
-    if code == web_sys::MediaError::MEDIA_ERR_NETWORK
-        || code == web_sys::MediaError::MEDIA_ERR_SRC_NOT_SUPPORTED
-    {
-        // Expired googlevideo URLs surface as network / unsupported errors on native playback.
-        tube.reload_stream();
-    } else {
-        tube.on_media_error("This video couldn't be decoded on this device.".to_string());
-    }
+    tube.on_native_error(code);
 }
 
 fn toggle_fullscreen(tube: TubeUiContext, host: Option<web_sys::HtmlElement>) {
@@ -852,6 +986,12 @@ pub fn TubePlayerHost() -> impl IntoView {
             tube.video_id.track();
             tube.sync_mode_with_path(&path);
         });
+        // McHub answers again after a restart or an outage.
+        Effect::new(move |_| {
+            if app.ws_connected.get() {
+                untrack(|| tube.on_wake());
+            }
+        });
     }
 
     // (Re)load media whenever the context asks for it.
@@ -860,6 +1000,15 @@ pub fn TubePlayerHost() -> impl IntoView {
         if epoch > 0 {
             spawn_local(load_media(tube, epoch));
         }
+    });
+
+    // Not left to the cards beside the video: autoplay goes on where no page shows them.
+    Effect::new(move |_| {
+        tube.watch.with(|w| {
+            if let Some(w) = w {
+                tube.ask_branding(&w.related);
+            }
+        });
     });
 
     // Seekbar markers follow SponsorBlock prefs and the real duration.
@@ -878,7 +1027,7 @@ pub fn TubePlayerHost() -> impl IntoView {
     // Progress beacons when the page is hidden or unloaded; fullscreen tracking.
     let doc_listeners = StoredValue::new_local(Vec::<EventListener>::new());
     if let Some(window) = web_sys::window() {
-        let mut listeners = Vec::with_capacity(3);
+        let mut listeners = Vec::new();
         if let Some(document) = window.document() {
             let doc = document.clone();
             listeners.push(EventListener::new(
@@ -888,6 +1037,8 @@ pub fn TubePlayerHost() -> impl IntoView {
                     if doc.visibility_state() == web_sys::VisibilityState::Hidden {
                         tube.flush_progress(crate::tube::state::TubeFlushReason::Hidden);
                         crate::tube::seen::send(true);
+                    } else {
+                        tube.on_wake();
                     }
                 },
             ));
@@ -904,6 +1055,15 @@ pub fn TubePlayerHost() -> impl IntoView {
             tube.flush_progress(crate::tube::state::TubeFlushReason::Hidden);
             crate::tube::seen::send(true);
         }));
+        listeners.push(EventListener::new(&window, "pageshow", move |_| {
+            tube.on_wake();
+        }));
+        for name in ["online", "offline"] {
+            listeners.push(EventListener::new(&window, name, move |_| {
+                tube.on_connection();
+            }));
+        }
+        listeners.extend(crate::tube::prefetch::listen(tube));
         doc_listeners.set_value(listeners);
     }
 
@@ -1017,13 +1177,11 @@ pub fn TubePlayerHost() -> impl IntoView {
                         poster=poster
                         on:timeupdate=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_time_update())
                         on:durationchange=media_event(tube, TubeMediaTarget::Video, on_duration)
-                        on:loadedmetadata=media_event(tube, TubeMediaTarget::Video, on_duration)
+                        on:loadedmetadata=media_event(tube, TubeMediaTarget::Video, on_metadata)
+                        on:loadeddata=media_event(tube, TubeMediaTarget::Video, |t, _| t.settle())
                         on:progress=media_event(tube, TubeMediaTarget::Video, on_progress)
                         on:play=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_play_event())
-                        on:playing=media_event(tube, TubeMediaTarget::Video, |t, _| {
-                            t.on_buffering(false);
-                            t.on_play_event();
-                        })
+                        on:playing=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_playing_event())
                         on:pause=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_pause_event())
                         on:waiting=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_buffering(true))
                         on:canplay=media_event(tube, TubeMediaTarget::Video, |t, _| t.on_buffering(false))
@@ -1037,13 +1195,10 @@ pub fn TubePlayerHost() -> impl IntoView {
                         preload="none"
                         on:timeupdate=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_time_update())
                         on:durationchange=media_event(tube, TubeMediaTarget::Audio, on_duration)
-                        on:loadedmetadata=media_event(tube, TubeMediaTarget::Audio, on_duration)
+                        on:loadedmetadata=media_event(tube, TubeMediaTarget::Audio, on_metadata)
                         on:progress=media_event(tube, TubeMediaTarget::Audio, on_progress)
                         on:play=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_play_event())
-                        on:playing=media_event(tube, TubeMediaTarget::Audio, |t, _| {
-                            t.on_buffering(false);
-                            t.on_play_event();
-                        })
+                        on:playing=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_playing_event())
                         on:pause=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_pause_event())
                         on:waiting=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_buffering(true))
                         on:canplay=media_event(tube, TubeMediaTarget::Audio, |t, _| t.on_buffering(false))
@@ -1130,22 +1285,61 @@ fn AudioCover(tube: TubeUiContext) -> impl IntoView {
     }
 }
 
+/// What the picture is waiting for, or `None` while it plays.
+fn progress_text(
+    state: &TubeLoadState,
+    buffering: bool,
+    recovering: bool,
+    offline: bool,
+) -> Option<&'static str> {
+    let busy = state.is_busy();
+    if !(busy || (buffering && *state == TubeLoadState::Ready)) {
+        return None;
+    }
+    Some(if offline {
+        "You're offline. The video goes on once you're connected."
+    } else if recovering {
+        "Reconnecting…"
+    } else if busy {
+        "Loading video…"
+    } else {
+        "Buffering…"
+    })
+}
+
+/// YouTube's words about a broadcast that hasn't started, and what happens next.
+fn waiting_text(message: &str) -> String {
+    let said = message.trim().trim_end_matches('.');
+    let said = if said.is_empty() {
+        "This broadcast hasn't started"
+    } else {
+        said
+    };
+    format!("{said}. It starts here by itself.")
+}
+
+/// Loading, reconnecting and waiting. The status region is always there, so screen readers
+/// announce what changes in it.
 #[component]
 fn StageStatus(tube: TubeUiContext) -> impl IntoView {
-    move || match tube.load_state.get() {
-        TubeLoadState::Fetching | TubeLoadState::Loading => view! {
-            <div class="mh-tube-status" role="status">
-                <span class="af-v2-chip">"Loading video…"</span>
-            </div>
-        }
-        .into_any(),
+    let progress = Memo::new(move |_| {
+        tube.load_state.with(|state| {
+            progress_text(
+                state,
+                tube.buffering.get(),
+                tube.recovering.get(),
+                tube.offline.get(),
+            )
+        })
+    });
+    let card = move || match tube.load_state.get() {
         TubeLoadState::Failed(message) => view! {
             <div class="mh-tube-status" role="alert">
                 <Callout tone="bad" title="Playback problem" body=message>
                     <button
                         type="button"
                         class="af-v2-btn af-v2-btn--sm"
-                        on:click=move |_| tube.reload_stream()
+                        on:click=move |_| tube.try_again()
                     >
                         <Icon name=IconName::RefreshCw />
                         "Try again"
@@ -1154,13 +1348,28 @@ fn StageStatus(tube: TubeUiContext) -> impl IntoView {
             </div>
         }
         .into_any(),
-        _ if tube.buffering.get() => view! {
-            <div class="mh-tube-status" role="status">
-                <span class="af-v2-chip">"Buffering…"</span>
+        TubeLoadState::Waiting(message) => view! {
+            <div class="mh-tube-status" data-waiting="true">
+                <Callout tone="info" title="Not live yet" body=waiting_text(&message)>
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        on:click=move |_| tube.check_broadcast()
+                    >
+                        <Icon name=IconName::RefreshCw />
+                        "Check now"
+                    </button>
+                </Callout>
             </div>
         }
         .into_any(),
         _ => ().into_any(),
+    };
+    view! {
+        <div class="mh-tube-status" role="status">
+            {move || progress.get().map(|text| view! { <span class="af-v2-chip">{text}</span> })}
+        </div>
+        {card}
     }
 }
 
@@ -1330,20 +1539,33 @@ fn SeekBar(tube: TubeUiContext) -> impl IntoView {
         (rect.width() > 0.0)
             .then(|| ((f64::from(client_x) - rect.left()) / rect.width()).clamp(0.0, 1.0))
     };
+    // Start and length of what the bar stands for: the whole video, or what a broadcast can
+    // be rewound to.
+    let window = move || match tube.live.get() {
+        Some(view) => (view.start, view.span()),
+        None => (0.0, tube.duration.get()),
+    };
+    let on_air = move || tube.live.get().filter(|v| v.on_air);
     let pct = move |secs: f64| {
-        let d = tube.duration.get();
-        if d.is_finite() && d > 0.0 {
-            (secs / d * 100.0).clamp(0.0, 100.0)
+        let (start, length) = window();
+        if length.is_finite() && length > 0.0 {
+            ((secs - start) / length * 100.0).clamp(0.0, 100.0)
         } else {
             0.0
         }
     };
-    let shown_pct = move || match (dragging.get(), hover.get()) {
-        (true, Some(f)) => f * 100.0,
+    let shown_pct = move || match (dragging.get(), hover.get(), on_air()) {
+        (true, Some(f), _) => f * 100.0,
+        (_, _, Some(view)) if view.at_edge => 100.0,
+        // The playhead as measured together with the window, so the handle doesn't tremble.
+        (_, _, Some(view)) => pct(view.position),
         _ => pct(tube.current_time.get()),
     };
     let chapters = move || {
-        let d = tube.duration.get();
+        if on_air().is_some() {
+            return Vec::new();
+        }
+        let d = window().1;
         tube.watch.with(|w| {
             w.as_ref()
                 .map(|w| {
@@ -1358,9 +1580,21 @@ fn SeekBar(tube: TubeUiContext) -> impl IntoView {
     };
     let preview = move || {
         let fraction = hover.get()?;
-        let d = tube.duration.get();
+        let (_, d) = window();
         if !(d.is_finite() && d > 0.0) {
             return None;
+        }
+        let left = format!("{:.3}%", fraction * 100.0);
+        if let Some(view) = on_air() {
+            let label = clock_text(&view, view.time_at(fraction), fmt_clock);
+            return Some(
+                view! {
+                    <div class="mh-tube-storyboard" style:left=left aria-hidden="true">
+                        <span class="mh-tube-storyboard-time">{label}</span>
+                    </div>
+                }
+                .into_any(),
+            );
         }
         let secs = fraction * d;
         let (frame, chapter) = tube.watch.with(|w| {
@@ -1376,12 +1610,12 @@ fn SeekBar(tube: TubeUiContext) -> impl IntoView {
                 .map(|c| c.title.clone());
             Some((frame, chapter))
         })?;
-        let left = format!("{:.3}%", fraction * 100.0);
         let label = match chapter {
             Some(title) if !title.trim().is_empty() => format!("{} · {title}", fmt_clock(secs)),
             _ => fmt_clock(secs),
         };
-        Some(view! {
+        Some(
+            view! {
             <div class="mh-tube-storyboard" style:left=left aria-hidden="true">
                 {frame
                     .map(|((url, x, y), w, h)| {
@@ -1397,7 +1631,14 @@ fn SeekBar(tube: TubeUiContext) -> impl IntoView {
                     })}
                 <span class="mh-tube-storyboard-time">{label}</span>
             </div>
-        })
+            }
+            .into_any(),
+        )
+    };
+    let elapsed = move || match tube.live.get() {
+        Some(view) if view.on_air => view.position - view.start,
+        Some(view) => tube.current_time.get() - view.start,
+        None => tube.current_time.get(),
     };
 
     view! {
@@ -1408,14 +1649,12 @@ fn SeekBar(tube: TubeUiContext) -> impl IntoView {
             data-dragging=move || dragging.get().to_string()
             aria-label="Seek"
             aria-valuemin="0"
-            aria-valuemax=move || tube.duration.get().max(0.0).floor().to_string()
-            aria-valuenow=move || tube.current_time.get().max(0.0).floor().to_string()
-            aria-valuetext=move || {
-                format!(
-                    "{} of {}",
-                    fmt_clock(tube.current_time.get()),
-                    fmt_clock(tube.duration.get()),
-                )
+            aria-valuemax=move || window().1.max(0.0).floor().to_string()
+            aria-valuenow=move || elapsed().max(0.0).floor().to_string()
+            aria-valuetext=move || match on_air() {
+                Some(view) if view.at_edge => "Live".to_string(),
+                Some(view) => format!("{} behind live", fmt_clock(view.behind())),
+                None => format!("{} of {}", fmt_clock(elapsed()), fmt_clock(window().1)),
             }
             on:pointerdown=move |ev: web_sys::PointerEvent| {
                 if ev.button() != 0 {
@@ -1449,11 +1688,15 @@ fn SeekBar(tube: TubeUiContext) -> impl IntoView {
             on:keydown=move |ev: web_sys::KeyboardEvent| match ev.key().as_str() {
                 "Home" => {
                     ev.prevent_default();
-                    tube.seek_to(0.0);
+                    tube.seek_fraction(0.0);
                 }
                 "End" => {
                     ev.prevent_default();
-                    tube.seek_fraction(0.995);
+                    if tube.live.with_untracked(|v| v.is_some_and(|v| v.on_air)) {
+                        tube.go_live();
+                    } else {
+                        tube.seek_fraction(0.995);
+                    }
                 }
                 _ => {}
             }
@@ -1509,6 +1752,83 @@ fn SeekBar(tube: TubeUiContext) -> impl IntoView {
             </div>
             {preview}
         </div>
+    }
+}
+
+/// "Live": lit while playing the newest there is, otherwise the way back to it.
+#[component]
+fn LiveButton(tube: TubeUiContext) -> impl IntoView {
+    let on_air = Memo::new(move |_| tube.on_air());
+    let at_edge = Memo::new(move |_| tube.at_edge());
+    let label = move || {
+        if at_edge.get() {
+            "Playing live"
+        } else {
+            "Go to live"
+        }
+    };
+    view! {
+        <Show when=move || on_air.get()>
+            <button
+                type="button"
+                class="mh-tube-live-btn"
+                data-edge=move || at_edge.get().to_string()
+                aria-label=label
+                title=label
+                on:click=move |_| tube.go_live()
+            >
+                <span class="mh-tube-live-mark" aria-hidden="true"></span>
+                <span class="mh-tube-live-word">"LIVE"</span>
+            </button>
+        </Show>
+    }
+}
+
+/// `1:02 / 4:10`, or how far behind live: `-12:34`.
+#[component]
+fn TimeText(tube: TubeUiContext) -> impl IntoView {
+    // A broadcast that hasn't begun has neither a position nor a length.
+    let waiting = Memo::new(move |_| {
+        tube.load_state
+            .with(|s| matches!(s, TubeLoadState::Waiting(_)))
+    });
+    let text = move || {
+        if waiting.get() {
+            return None;
+        }
+        let (current, total) = match tube.live.get() {
+            Some(view) if view.on_air => {
+                return (!view.at_edge).then(|| (clock_text(&view, view.position, fmt_clock), None))
+            }
+            Some(view) => (tube.current_time.get() - view.start, view.span()),
+            None if tube.on_air() => return None,
+            None => (tube.current_time.get(), tube.duration.get()),
+        };
+        Some((fmt_clock(current), Some(fmt_clock(total))))
+    };
+    view! {
+        <span
+            class="mh-tube-time"
+            aria-live="off"
+            data-long=move || {
+                (!tube.on_air() && tube.duration.get() >= 3600.0).to_string()
+            }
+        >
+            {move || {
+                text()
+                    .map(|(current, total)| {
+                        view! {
+                            <span class="mh-tube-time-cur">{current}</span>
+                            {total
+                                .map(|total| {
+                                    view! {
+                                        <span class="mh-tube-time-dur">{format!(" / {total}")}</span>
+                                    }
+                                })}
+                        }
+                    })
+            }}
+        </span>
     }
 }
 
@@ -1780,8 +2100,19 @@ fn PlayerControls(
             .map(|el| el.unchecked_into::<web_sys::HtmlElement>());
         toggle_fullscreen(tube, host);
     };
-    let speed_value =
-        Signal::derive(move || speed_value_label(tube.device_prefs.with(|p| p.playback_rate)));
+    let next_id = move || tube.next_id();
+    let can_seek = Memo::new(move |_| tube.can_seek());
+    let at_edge = Memo::new(move |_| tube.at_edge());
+    // Nothing can be played faster than it is broadcast.
+    let speed = move || {
+        let chosen = tube.device_prefs.with(|p| p.playback_rate);
+        if at_edge.get() {
+            chosen.min(1.0)
+        } else {
+            chosen
+        }
+    };
+    let speed_value = Signal::derive(move || speed_value_label(speed()));
     let quality_value = Signal::derive(move || {
         let current = tube.active_variant.get().map(|v| v.quality_label());
         quality_value_label(tube.abr_auto.get(), current.as_deref())
@@ -1810,8 +2141,10 @@ fn PlayerControls(
     });
 
     view! {
-        <div class="mh-tube-controls">
-            <SeekBar tube=tube />
+        <div class="mh-tube-controls" data-seekable=move || can_seek.get().to_string()>
+            <Show when=move || can_seek.get()>
+                <SeekBar tube=tube />
+            </Show>
             <div class="mh-tube-controls-row">
                 <button
                     type="button"
@@ -1843,6 +2176,7 @@ fn PlayerControls(
                     aria-label="Next"
                     title="Next"
                     disabled=move || !tube.has_next()
+                    data-tube-prefetch=next_id
                     on:click=move |_| tube.next()
                 >
                     <Icon name=IconName::SkipForward />
@@ -1852,6 +2186,7 @@ fn PlayerControls(
                     class="af-v2-icon-btn mh-tube-ctrl--wide"
                     aria-label="Back 10 seconds (j)"
                     title="Back 10 seconds (j)"
+                    disabled=move || !can_seek.get()
                     on:click=move |_| tube.seek_by(-10.0)
                 >
                     <Icon name=IconName::RotateCcw />
@@ -1861,6 +2196,7 @@ fn PlayerControls(
                     class="af-v2-icon-btn mh-tube-ctrl--wide"
                     aria-label="Forward 10 seconds (l)"
                     title="Forward 10 seconds (l)"
+                    disabled=move || !can_seek.get() || at_edge.get()
                     on:click=move |_| tube.seek_by(10.0)
                 >
                     <Icon name=IconName::RotateCw />
@@ -1892,26 +2228,8 @@ fn PlayerControls(
                         }
                     }
                 />
-                <span
-                    class="mh-tube-time"
-                    aria-live="off"
-                    data-long=move || (tube.duration.get() >= 3600.0).to_string()
-                >
-                    {move || {
-                        let live = tube.watch.with(|w| w.as_ref().is_some_and(|w| w.is_live));
-                        if live {
-                            view! { <span class="mh-tube-time-cur">"LIVE"</span> }.into_any()
-                        } else {
-                            let cur = fmt_clock(tube.current_time.get());
-                            let dur = fmt_clock(tube.duration.get());
-                            view! {
-                                <span class="mh-tube-time-cur">{cur}</span>
-                                <span class="mh-tube-time-dur">{format!(" / {dur}")}</span>
-                            }
-                            .into_any()
-                        }
-                    }}
-                </span>
+                <LiveButton tube=tube />
+                <TimeText tube=tube />
                 <span class="mh-tube-controls-spacer"></span>
                 <MenuButton
                     menu=menu
@@ -2103,9 +2421,8 @@ fn PlayerControls(
                                     view! {
                                         <MenuItem
                                             label=label
-                                            checked=Signal::derive(move || {
-                                                (tube.device_prefs.with(|p| p.playback_rate) - rate).abs() < 0.001
-                                            })
+                                            checked=Signal::derive(move || (speed() - rate).abs() < 0.001)
+                                            disabled=Signal::derive(move || rate > 1.0 && at_edge.get())
                                             on_select=Callback::new(move |_| tube.set_rate(rate))
                                             menu=menu
                                         />
@@ -2285,22 +2602,27 @@ fn MiniBar(tube: TubeUiContext) -> impl IntoView {
             .with(|w| w.as_ref().map(|w| w.video.channel_name.clone()))
             .unwrap_or_default()
     };
+    let can_seek = Memo::new(move |_| tube.can_seek());
+    let at_edge = Memo::new(move |_| tube.at_edge());
     let progress = move || {
-        let d = tube.duration.get();
-        if d > 0.0 {
-            format!(
-                "{:.3}%",
-                (tube.current_time.get() / d * 100.0).clamp(0.0, 100.0)
-            )
-        } else {
-            "0%".to_string()
-        }
+        let fraction = match tube.live.get() {
+            Some(view) if view.at_edge => 1.0,
+            Some(view) if view.on_air => view.fraction(view.position),
+            Some(view) => view.fraction(tube.current_time.get()),
+            None => match tube.duration.get() {
+                d if d > 0.0 => (tube.current_time.get() / d).clamp(0.0, 1.0),
+                _ => 0.0,
+            },
+        };
+        format!("{:.3}%", fraction * 100.0)
     };
     view! {
         <div class="mh-tube-mini-bar">
-            <div class="mh-tube-card-progress" aria-hidden="true">
-                <div class="mh-tube-card-progress-fill" style:width=progress></div>
-            </div>
+            <Show when=move || can_seek.get()>
+                <div class="mh-tube-card-progress" aria-hidden="true">
+                    <div class="mh-tube-card-progress-fill" style:width=progress></div>
+                </div>
+            </Show>
             <button
                 type="button"
                 class="mh-tube-mini-copy"
@@ -2310,11 +2632,17 @@ fn MiniBar(tube: TubeUiContext) -> impl IntoView {
                 <span class="mh-tube-card-title">{title}</span>
                 <span class="mh-tube-card-meta mh-tube-mini-sub">
                     <span>{channel}</span>
+                    <Show when=move || at_edge.get()>
+                        <span class="af-v2-chip af-v2-chip--xs" data-tone="bad">"LIVE"</span>
+                    </Show>
                     <Show when=move || tube.party.with(Option::is_some)>
                         <span class="af-v2-chip af-v2-chip--xs" data-tone="accent">"Party"</span>
                     </Show>
                 </span>
             </button>
+            <Show when=move || !at_edge.get()>
+                <LiveButton tube=tube />
+            </Show>
             <button
                 type="button"
                 class="af-v2-icon-btn"
@@ -2334,6 +2662,7 @@ fn MiniBar(tube: TubeUiContext) -> impl IntoView {
                     type="button"
                     class="af-v2-icon-btn"
                     aria-label="Next"
+                    data-tube-prefetch=move || tube.next_id()
                     on:click=move |_| tube.next()
                 >
                     <Icon name=IconName::SkipForward />
@@ -2433,6 +2762,7 @@ fn QueueDrawer(tube: TubeUiContext) -> impl IntoView {
                                             type="button"
                                             class="mh-tube-thumb"
                                             aria-label=format!("Play {}", item.title)
+                                            data-tube-prefetch=item.video_id.clone()
                                             on:click=move |_| tube.play_queue_index(index)
                                         >
                                             <img
@@ -2966,6 +3296,137 @@ mod tests {
             interval_secs: 2.0,
             sheet_urls: vec!["/sb/0.jpg".into(), "/sb/1.jpg".into()],
         }
+    }
+
+    fn urls(mpd: bool, hls: bool, progressive: bool) -> TubeWatchResponse {
+        let url = |there: bool, name: &str| there.then(|| format!("/api/{name}"));
+        TubeWatchResponse {
+            mpd_url: url(mpd, "v.mpd"),
+            hls_url: url(hls, "v.m3u8"),
+            progressive_url: url(progressive, "v.mp4"),
+            ..TubeWatchResponse::default()
+        }
+    }
+
+    #[test]
+    fn every_way_to_play_is_offered_best_first() {
+        let order = |bundle: &TubeWatchResponse, shaka, native| {
+            sources(bundle, shaka, true, native)
+                .into_iter()
+                .map(|s| (s.url, s.mime))
+                .collect::<Vec<_>>()
+        };
+        let all = urls(true, true, true);
+        let (mpd, hls, mp4) = (
+            "/api/v.mpd".to_string(),
+            "/api/v.m3u8".to_string(),
+            "/api/v.mp4".to_string(),
+        );
+        assert_eq!(
+            order(&all, true, false),
+            vec![
+                (mpd.clone(), Some(DASH_MIME)),
+                (hls.clone(), Some(HLS_MIME)),
+                (mp4.clone(), Some(MP4_MIME)),
+            ]
+        );
+        // Safari can still take the playlist itself when Shaka fails with it.
+        assert_eq!(
+            order(&all, true, true),
+            vec![
+                (mpd, Some(DASH_MIME)),
+                (hls.clone(), Some(HLS_MIME)),
+                (hls.clone(), None),
+                (mp4.clone(), Some(MP4_MIME)),
+            ]
+        );
+        // No Shaka on this device.
+        assert_eq!(
+            order(&all, false, true),
+            vec![(hls, None), (mp4.clone(), None)]
+        );
+        assert_eq!(order(&all, false, false), vec![(mp4, None)]);
+        assert!(order(&urls(true, false, false), false, true).is_empty());
+        let mut blank = urls(false, false, false);
+        blank.mpd_url = Some("  ".into());
+        assert!(order(&blank, true, true).is_empty());
+    }
+
+    #[test]
+    fn a_browser_that_only_plays_addresses_is_not_given_a_dash_manifest() {
+        let order = |bundle: &TubeWatchResponse, native| {
+            sources(bundle, true, false, native)
+                .into_iter()
+                .map(|s| s.mime)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            order(&urls(true, true, true), true),
+            [Some(HLS_MIME), None, Some(MP4_MIME)]
+        );
+        assert_eq!(order(&urls(true, false, true), true), [Some(MP4_MIME)]);
+        assert!(order(&urls(true, false, false), true).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_loaded_ahead_after_a_seek_to_somewhere_else() {
+        let ranges = || [(0.0, 20.0), (45.0, 70.0)].into_iter();
+        assert_eq!(loaded_until(ranges(), 54.0), 70.0);
+        assert_eq!(loaded_until(ranges(), 9.0), 20.0);
+        assert_eq!(
+            loaded_until(ranges(), 44.8),
+            70.0,
+            "a gap this small is jumped"
+        );
+        assert_eq!(loaded_until(ranges(), 30.0), 30.0);
+        assert_eq!(loaded_until(std::iter::empty(), 9.0), 9.0);
+        // A slow connection gets the time to load what is missing.
+        let mut watch = crate::tube::recovery::StallWatch::default();
+        for second in 0..20 {
+            let end = loaded_until([(45.0, 70.0)].into_iter(), 9.0);
+            assert_eq!(watch.stuck(9.0, end, f64::from(second) * 1_000.0), None);
+        }
+    }
+
+    #[test]
+    fn the_stage_says_what_it_is_waiting_for() {
+        use TubeLoadState::{Failed, Fetching, Idle, Loading, Ready, Waiting};
+        assert_eq!(progress_text(&Ready, false, false, false), None);
+        assert_eq!(progress_text(&Idle, true, false, false), None);
+        assert_eq!(
+            progress_text(&Fetching, false, false, false),
+            Some("Loading video…")
+        );
+        assert_eq!(
+            progress_text(&Ready, true, false, false),
+            Some("Buffering…")
+        );
+        for state in [&Ready, &Loading] {
+            assert_eq!(
+                progress_text(state, true, true, false),
+                Some("Reconnecting…")
+            );
+            assert!(progress_text(state, true, true, true)
+                .unwrap()
+                .contains("offline"));
+        }
+        // Playing from the buffer while the connection is repaired needs no words.
+        assert_eq!(progress_text(&Ready, false, true, true), None);
+        // The cards speak for themselves.
+        assert_eq!(progress_text(&Failed("x".into()), true, true, true), None);
+        assert_eq!(progress_text(&Waiting("x".into()), true, true, true), None);
+    }
+
+    #[test]
+    fn a_waiting_broadcast_says_what_happens_next() {
+        assert_eq!(
+            waiting_text("Premieres in 20 minutes."),
+            "Premieres in 20 minutes. It starts here by itself."
+        );
+        assert_eq!(
+            waiting_text(" "),
+            "This broadcast hasn't started. It starts here by itself."
+        );
     }
 
     #[test]

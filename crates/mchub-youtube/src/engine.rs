@@ -1,9 +1,11 @@
 //! [`YouTubeEngine`]: the single entry point `mchub-server` talks to.
 
+mod extract;
+
 use crate::clients::{ClientProfile, ClientRegistry, ClientRole, DEFAULT_PLAYER_CHAIN};
 use crate::egress::{
-    build_innertube_client, build_media_client, validate_caption_url, validate_hls_manifest_url,
-    EgressFamily,
+    build_innertube_client, build_media_client, build_offline_client, build_playlist_client,
+    validate_caption_url, validate_hls_manifest_url, EgressFamily,
 };
 use crate::error::{most_severe, YouTubeError};
 use crate::formats::{
@@ -11,14 +13,13 @@ use crate::formats::{
     DirectRangeStreamSource, ExtractedPlayer, FormatSelection, MediaFormat, MediaStatus,
     MpdTextTrack, RangeRequest, StreamSource,
 };
+use crate::hedge::{AnswerTimes, AttemptClock};
 use crate::innertube::browse::{
     build_channel_browse_body, build_continuation_body, build_playlist_browse_body,
     build_resolve_body, parse_channel_page, parse_playlist_page, parse_resolve_response,
     resolve_url_locally, ChannelTab, LocalResolve,
 };
-use crate::innertube::comments::{
-    extract_comments_count_from_next, extract_comments_token_from_next, parse_comments_response,
-};
+use crate::innertube::comments::parse_comments_response;
 use crate::innertube::player::{
     build_next_body, build_player_body, chapters_from_description, check_playability,
     extract_player_id, extract_sts, finalize_formats, is_made_for_kids_reason, parse_next_response,
@@ -28,19 +29,21 @@ use crate::innertube::search::{
     build_search_body, parse_search_response, parse_suggestions, search_params, suggestions_url,
     validate_query,
 };
-use crate::innertube::{validate_cursor, InnerTubeApi};
+use crate::innertube::transport::{HttpTransport, Transport};
+use crate::innertube::{validate_cursor, ApiCall, InnerTubeApi};
 use crate::jsc::{JscMode, JscSolver, MAX_PLAYER_JS_BYTES};
 use crate::limits::{Lane, PolitenessGate, SingleFlight};
+use crate::live::select_live_formats;
 use crate::pot::PotClient;
 use crate::rss::{channel_feed_url, parse_youtube_atom_feed, RssFeedEntry, MAX_FEED_BYTES};
-use crate::session::VisitorSessionManager;
+use crate::session::{MediaRefusal, VisitorSessionManager};
 use crate::util::{read_text_limited, with_query_param, TtlCache};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mchub_models::{
     is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_playlist_id, is_valid_yt_video_id,
-    TubeAudioTrackOption, TubeChannelDetail, TubeClientHealthEntry, TubeCommentsResponse,
-    TubeQualityOption, TubeRemotePlaylistDetail, TubeResolveResponse, TubeSearchResponse,
-    TubeVideoSummary, TubeWatchResponse,
+    TubeAudioTrackOption, TubeCaptionTrack, TubeChannelDetail, TubeClientHealthEntry,
+    TubeCommentsResponse, TubeQualityOption, TubeRemotePlaylistDetail, TubeResolveResponse,
+    TubeSearchResponse, TubeVideoSummary, TubeWatchResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -57,11 +60,19 @@ const PLAYER_SCRIPT_CACHE: usize = 4;
 const OVERRIDE_CHECK_EVERY: Duration = Duration::from_secs(30);
 const MAX_RELATED: usize = 40;
 const MAX_CAPTION_BYTES: usize = 4 * 1024 * 1024;
-const MAX_HLS_BYTES: usize = 4 * 1024 * 1024;
+/// A recording of a 12 hour broadcast is ~10 MB of segment URLs.
+const MAX_HLS_BYTES: usize = 16 * 1024 * 1024;
 const MIN_URL_LIFETIME_SECS: i64 = 120;
 /// How long a video served by a `reextract_unstable` client keeps preferring
 /// stable clients on re-extraction (comfortably beyond URL lifetime).
 const UNSTABLE_SERVED_TTL: Duration = Duration::from_secs(24 * 3600);
+/// How long a client whose media URLs are refused goes last in the chain.
+const MEDIA_REFUSED_CLIENT_TTL: Duration = Duration::from_secs(30 * 60);
+/// Fresh URLs a caller should try for one media request that keeps being
+/// refused: one with a new session, one with another client.
+pub const MAX_MEDIA_REMINTS: u8 = 2;
+/// A limited anonymous session gets this much of every file and `403` beyond it.
+pub const LIMITED_SESSION_BYTES: u64 = 1024 * 1024;
 
 /// Engine configuration (mirrors `mchub-server`'s `TubeConfig`).
 #[derive(Clone, Debug)]
@@ -118,8 +129,8 @@ pub struct ExtractedWatch {
     pub qualities: Vec<TubeQualityOption>,
     /// Profile that minted the stream URLs (its media headers must be used).
     pub client_profile: ClientProfile,
-    /// True when served from the watch cache.
-    pub from_cache: bool,
+    /// False while the related videos, likes, chapters and comments of `/next` are missing.
+    pub complete: bool,
 }
 
 impl ExtractedWatch {
@@ -156,6 +167,14 @@ impl ExtractedWatch {
     /// replace them with its own proxied routes before returning this.
     pub fn to_watch_response(&self) -> TubeWatchResponse {
         let p = &self.player;
+        // A broadcast has no caption files, its manifest carries the tracks.
+        let live_captions = p.live.iter().flat_map(|live| &live.captions);
+        let live_captions = live_captions.map(|c| TubeCaptionTrack {
+            lang: c.lang.clone(),
+            label: c.label.clone(),
+            is_auto: c.is_auto,
+            vtt_url: c.url.clone(),
+        });
         TubeWatchResponse {
             video: p.video.clone(),
             description: p.description.clone(),
@@ -174,7 +193,7 @@ impl ExtractedWatch {
             audio_tracks: self.audio_tracks.clone(),
             qualities: self.qualities.clone(),
             chapters: p.chapters.clone(),
-            captions: p.captions.clone(),
+            captions: p.captions.iter().cloned().chain(live_captions).collect(),
             storyboard: p.storyboard.clone(),
             sponsor_segments: Vec::new(),
             ssai_suspected: false,
@@ -185,6 +204,9 @@ impl ExtractedWatch {
             liked: false,
             playlist_ids: Vec::new(),
             up_next_id: None,
+            live: None,
+            partial: !self.complete,
+            extras_pending: false,
         }
     }
 }
@@ -253,6 +275,7 @@ struct EngineInner {
     visitor: Arc<VisitorSessionManager>,
     api: InnerTubeApi,
     media_http: reqwest::Client,
+    playlist_http: reqwest::Client,
     jsc: JscSolver,
     pot: Option<PotClient>,
     /// 0 = unknown, 1 = healthy, 2 = failing.
@@ -261,10 +284,22 @@ struct EngineInner {
     pot_checked_at: Mutex<Option<Instant>>,
     players: TtlCache<(String, String), Arc<ExtractedPlayer>>,
     watches: TtlCache<String, Arc<ExtractedWatch>>,
+    nexts: TtlCache<String, Arc<NextInfo>>,
+    /// Videos that could not be played a moment ago.
+    refusals: TtlCache<String, YouTubeError>,
+    /// Videos extracted because somebody might ask for them.
+    guesses: TtlCache<String, ()>,
+    /// Streams somebody lately tried to renew.
+    renewals: TtlCache<(String, String), ()>,
+    answer_times: AnswerTimes,
     handles: TtlCache<String, String>,
     /// Videos last served by a `reextract_unstable` client.
     unstable_served: TtlCache<String, ()>,
-    watch_flight: SingleFlight<String, WatchResult>,
+    play_flight: SingleFlight<String, WatchResult>,
+    audience: extract::Audience,
+    next_flight: SingleFlight<String, Result<Arc<NextInfo>, YouTubeError>>,
+    /// Clients whose media URLs were refused in a brand-new session as well.
+    media_refused_clients: TtlCache<String, ()>,
     player_flight: SingleFlight<(String, String), PlayerResult>,
     player_js: tokio::sync::Mutex<PlayerJsCache>,
     last_canary: Mutex<Option<CanaryReport>>,
@@ -309,15 +344,20 @@ fn client_rejection(client: &str, err: YouTubeError) -> YouTubeError {
     }
 }
 
-/// Good enough to stop the fallback chain: DASH-capable adaptive formats, or
-/// any playable stream for live / upcoming broadcasts. SABR-enforced clients
+/// Good enough to stop the fallback chain: DASH-capable adaptive formats, HLS
+/// for a broadcast, or any stream for an upcoming one. SABR-enforced clients
 /// expose only the muxed progressive format (itag 18) with a URL; such a
 /// result is kept as a last resort instead.
 fn is_full_quality(player: &ExtractedPlayer) -> bool {
-    if player.is_live || player.is_upcoming {
+    if player.is_upcoming {
         return player.hls_manifest_url.is_some() || !player.formats.is_empty();
     }
-    select_formats(&player.formats, 0).supports_dash()
+    let live_dash =
+        player.live.is_some() && select_live_formats(&player.formats, 0).supports_dash();
+    if player.is_live {
+        return live_dash || player.hls_manifest_url.is_some();
+    }
+    live_dash || select_formats(&player.formats, 0).supports_dash()
 }
 
 /// Re-mint order: the original client first, then the rest of the chain;
@@ -336,8 +376,11 @@ fn remint_candidates(original: &ClientProfile, chain: &[ClientProfile]) -> Vec<C
 }
 
 fn player_ttl(player: &ExtractedPlayer) -> Duration {
-    let secs = if player.is_live || player.is_upcoming {
+    let secs = if player.is_upcoming {
         120
+    } else if player.live.is_some() {
+        // The URLs are good for hours; title, viewer count and "on air" are not.
+        600
     } else {
         player
             .expires_in_secs
@@ -363,15 +406,15 @@ fn url_still_fresh(format: &MediaFormat) -> bool {
 }
 
 /// All failures `Playability(ERROR, "...unavailable...")` across the chain
-/// almost always mean the video is gone.
+/// almost always mean the video is gone. Clients that refused to answer have no say.
 fn aggregate_chain_errors(errors: Vec<YouTubeError>) -> YouTubeError {
-    let all_unavailable = !errors.is_empty()
-        && errors.iter().all(|e| {
+    let mut answers = errors.iter().filter(|e| !e.is_client_refusal()).peekable();
+    if let Some(YouTubeError::Playability { reason, .. }) = answers.peek().copied() {
+        let unavailable = |e: &YouTubeError| {
             matches!(e, YouTubeError::Playability { status, reason }
                 if status == "ERROR" && reason.to_ascii_lowercase().contains("unavailable"))
-        });
-    if all_unavailable {
-        if let Some(YouTubeError::Playability { reason, .. }) = errors.first() {
+        };
+        if answers.all(unavailable) {
             return YouTubeError::NotFound(reason.clone());
         }
     }
@@ -431,6 +474,31 @@ fn append_note(note: &mut Option<String>, text: String) {
 impl YouTubeEngine {
     /// Build the engine (no network I/O happens here).
     pub fn new(config: YouTubeEngineConfig) -> Result<Self, YouTubeError> {
+        let family = config.egress_family;
+        Self::build(
+            config,
+            Arc::new(HttpTransport(build_innertube_client(family)?)),
+            build_media_client(family)?,
+            build_playlist_client(family)?,
+        )
+    }
+
+    /// An engine for tests, with a scripted YouTube behind `transport`. Media and playlists do
+    /// not go through it and are out of reach, so such an engine never opens a connection.
+    pub fn with_transport(
+        config: YouTubeEngineConfig,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Self, YouTubeError> {
+        let offline = build_offline_client()?;
+        Self::build(config, transport, offline.clone(), offline)
+    }
+
+    fn build(
+        config: YouTubeEngineConfig,
+        transport: Arc<dyn Transport>,
+        media_http: reqwest::Client,
+        playlist_http: reqwest::Client,
+    ) -> Result<Self, YouTubeError> {
         let registry = ClientRegistry::load(config.clients_override_file.as_deref())?;
         let gate = Arc::new(PolitenessGate::new(
             config.innertube_rps,
@@ -441,8 +509,6 @@ impl YouTubeEngine {
         }
         gate.register_client(&registry.metadata_profile()?.key);
         let visitor = Arc::new(VisitorSessionManager::new());
-        let http = build_innertube_client(config.egress_family)?;
-        let media_http = build_media_client(config.egress_family)?;
         let mut jsc = JscSolver::new(config.jsc_mode)?;
         if let Some(exe) = &config.jsc_worker_exe {
             jsc = jsc.with_worker_exe(exe.clone());
@@ -452,7 +518,13 @@ impl YouTubeEngine {
             .as_deref()
             .map(|u| PotClient::new(u, config.pot_allow_remote))
             .transpose()?;
-        let api = InnerTubeApi::new(http, gate.clone(), visitor.clone(), &config.hl, &config.gl);
+        let api = InnerTubeApi::new(
+            transport,
+            gate.clone(),
+            visitor.clone(),
+            &config.hl,
+            &config.gl,
+        );
         let override_mtime = config
             .clients_override_file
             .as_deref()
@@ -462,8 +534,14 @@ impl YouTubeEngine {
             inner: Arc::new(EngineInner {
                 players: TtlCache::new(config.player_cache_capacity),
                 watches: TtlCache::new(config.watch_cache_capacity),
+                nexts: TtlCache::new(config.watch_cache_capacity),
+                refusals: TtlCache::new(256),
+                guesses: TtlCache::new(256),
+                renewals: TtlCache::new(256),
+                answer_times: AnswerTimes::default(),
                 handles: TtlCache::new(1024),
                 unstable_served: TtlCache::new(config.player_cache_capacity.max(64)),
+                media_refused_clients: TtlCache::new(64),
                 registry: RwLock::new(Arc::new(registry)),
                 override_watch: Mutex::new(OverrideWatch {
                     last_check: Instant::now(),
@@ -473,12 +551,15 @@ impl YouTubeEngine {
                 visitor,
                 api,
                 media_http,
+                playlist_http,
                 jsc,
                 pot,
                 pot_health: AtomicU8::new(0),
                 pot_last_error: Mutex::new(None),
                 pot_checked_at: Mutex::new(None),
-                watch_flight: SingleFlight::new(),
+                play_flight: SingleFlight::new(),
+                audience: Default::default(),
+                next_flight: SingleFlight::new(),
                 player_flight: SingleFlight::new(),
                 player_js: tokio::sync::Mutex::new(PlayerJsCache::default()),
                 last_canary: Mutex::new(None),
@@ -491,7 +572,7 @@ impl YouTubeEngine {
         &self.inner.config
     }
 
-    /// Shared HTTP client for googlevideo media / HLS traffic.
+    /// Shared HTTP client for googlevideo media traffic.
     pub fn media_http(&self) -> &reqwest::Client {
         &self.inner.media_http
     }
@@ -521,42 +602,17 @@ impl YouTubeEngine {
         self.inner.registry().get(key).cloned()
     }
 
-    /// Extract a watch page via the client fallback chain (foreground lane).
-    pub async fn extract_watch(
+    /// Fresh stream URLs for a broadcast somebody is already watching: the client chain without
+    /// the rest of the watch page. `awaited`: playback stands still until they are here.
+    pub async fn refresh_player(
         &self,
         video_id: &str,
-        force_refresh: bool,
-    ) -> Result<ExtractedWatch, YouTubeError> {
-        self.extract_watch_with(video_id, force_refresh, Lane::Foreground)
-            .await
-    }
-
-    /// [`Self::extract_watch`] on an explicit politeness lane (prefetching
-    /// uses `Lane::Background`).
-    pub async fn extract_watch_with(
-        &self,
-        video_id: &str,
-        force_refresh: bool,
-        lane: Lane,
-    ) -> Result<ExtractedWatch, YouTubeError> {
+        awaited: bool,
+    ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
         validate_video_id(video_id)?;
-        if !force_refresh {
-            if let Some(hit) = self.inner.watches.get(&video_id.to_string()) {
-                let mut watch = (*hit).clone();
-                watch.from_cache = true;
-                return Ok(watch);
-            }
-        }
-        let inner = self.inner.clone();
-        let vid = video_id.to_string();
-        let result = self
-            .inner
-            .watch_flight
-            .run(vid.clone(), move || async move {
-                inner.build_watch(&vid, lane).await.map(Arc::new)
-            })
-            .await;
-        result.map(|w| (*w).clone())
+        self.inner
+            .extract_chain(video_id, &extract::Awaited::new(awaited))
+            .await
     }
 
     /// YouTube's related list for a video, without resolving its streams. Runs in the paced
@@ -588,11 +644,12 @@ impl YouTubeEngine {
             Some(c) => build_continuation_body(validate_cursor(c)?),
             None => build_search_body(&q, params),
         };
-        let json = self
-            .inner
-            .metadata_call("search", body, Lane::Foreground)
-            .await?;
-        Ok(parse_search_response(&json, &q, filter.trim()))
+        let filter = filter.trim().to_string();
+        self.inner
+            .metadata_call("search", body, Lane::Foreground, move |json| {
+                parse_search_response(&json, &q, &filter)
+            })
+            .await
     }
 
     /// Search-as-you-type suggestions (opportunistic lane: empty when busy).
@@ -639,8 +696,13 @@ impl YouTubeEngine {
             Some(c) => build_continuation_body(validate_cursor(c)?),
             None => build_channel_browse_body(&channel_id, tab),
         };
-        let json = self.inner.metadata_call("browse", body, lane).await?;
-        let detail = parse_channel_page(&json, tab, &channel_id);
+        let id = channel_id.clone();
+        let detail = self
+            .inner
+            .metadata_call("browse", body, lane, move |json| {
+                parse_channel_page(&json, tab, &id)
+            })
+            .await?;
         if cursor.is_none()
             && detail.channel.name.is_empty()
             && detail.videos.is_empty()
@@ -668,11 +730,12 @@ impl YouTubeEngine {
             Some(c) => build_continuation_body(validate_cursor(c)?),
             None => build_playlist_browse_body(playlist_id),
         };
-        let json = self
-            .inner
-            .metadata_call("browse", body, Lane::Foreground)
-            .await?;
-        parse_playlist_page(&json, playlist_id)
+        let id = playlist_id.to_string();
+        self.inner
+            .metadata_call("browse", body, Lane::Foreground, move |json| {
+                parse_playlist_page(&json, &id)
+            })
+            .await?
     }
 
     /// Comment threads (or replies when `cursor` is a replies cursor).
@@ -686,33 +749,40 @@ impl YouTubeEngine {
         let token = match cursor {
             Some(c) => validate_cursor(c)?.to_string(),
             None => {
-                let cached = self.inner.watches.get(&video_id.to_string()).and_then(|w| {
-                    let token = w.player.comments_cursor.clone()?;
-                    Some((token, w.player.comments_count_text.clone()))
-                });
-                match cached {
-                    Some((token, count)) => {
-                        count_text = count;
-                        token
-                    }
+                let cached = self
+                    .cached_watch(video_id)
+                    .map(|w| {
+                        let player = &w.player;
+                        (
+                            player.comments_cursor.clone(),
+                            player.comments_count_text.clone(),
+                        )
+                    })
+                    .filter(|(token, _)| token.is_some());
+                let (token, count) = match cached {
+                    Some(found) => found,
                     None => {
-                        let next = self
-                            .inner
-                            .metadata_call("next", build_next_body(video_id), Lane::Foreground)
-                            .await?;
-                        count_text = extract_comments_count_from_next(&next);
-                        extract_comments_token_from_next(&next).ok_or_else(|| {
-                            YouTubeError::NotFound("comments are disabled or unavailable".into())
-                        })?
+                        let next = self.inner.next_info(video_id).await?;
+                        (
+                            next.comments_cursor.clone(),
+                            next.comments_count_text.clone(),
+                        )
                     }
-                }
+                };
+                count_text = count;
+                token.ok_or_else(|| {
+                    YouTubeError::NotFound("comments are disabled or unavailable".into())
+                })?
             }
         };
-        let json = self
+        let id = video_id.to_string();
+        let body = build_continuation_body(&token);
+        let mut page = self
             .inner
-            .metadata_call("next", build_continuation_body(&token), Lane::Foreground)
+            .metadata_call("next", body, Lane::Foreground, move |json| {
+                parse_comments_response(&json, &id)
+            })
             .await?;
-        let mut page = parse_comments_response(&json, video_id);
         if page.total_count_text.is_none() {
             page.total_count_text = count_text;
         }
@@ -724,15 +794,14 @@ impl YouTubeEngine {
         match resolve_url_locally(raw_url)? {
             LocalResolve::Done(r) => Ok(r),
             LocalResolve::NeedsNetwork(url) => {
-                let json = self
-                    .inner
+                self.inner
                     .metadata_call(
                         "navigation/resolve_url",
                         build_resolve_body(&url),
                         Lane::Foreground,
+                        |json| parse_resolve_response(&json),
                     )
-                    .await?;
-                parse_resolve_response(&json)
+                    .await?
             }
         }
     }
@@ -793,7 +862,7 @@ impl YouTubeEngine {
         client: Option<&str>,
     ) -> Result<(String, Url), YouTubeError> {
         let url = validate_hls_manifest_url(raw_url)?;
-        let mut req = self.inner.media_http.get(url).header("Accept", "*/*");
+        let mut req = self.inner.playlist_http.get(url).header("Accept", "*/*");
         if let Some(profile) = client.and_then(|c| self.client_profile(c)) {
             for (k, v) in profile.media_headers() {
                 req = req.header(k, v);
@@ -820,7 +889,8 @@ impl YouTubeEngine {
         Ok((body, final_url))
     }
 
-    /// Cached, still-fresh format for a sealed stream key.
+    /// Cached, still-fresh format for a sealed stream key. Streams that are asked for shortly
+    /// before they run out are renewed in the background.
     pub fn lookup_cached_format(
         &self,
         video_id: &str,
@@ -828,16 +898,90 @@ impl YouTubeEngine {
         itag: u32,
         xtags_hash: &str,
     ) -> Option<(MediaFormat, ClientProfile)> {
+        let (player, left) = self
+            .inner
+            .players
+            .get_with_left(&(video_id.to_string(), client.to_string()))?;
+        let format = find_format(&player, itag, xtags_hash).filter(url_still_fresh)?;
+        let profile = self.inner.registry().get(client)?.clone();
+        self.inner.renew_if_due(video_id, &profile, &player, left);
+        Some((format, profile))
+    }
+
+    /// The cached extraction whose URL for this format is exactly the one in `format`.
+    fn player_behind(
+        &self,
+        video_id: &str,
+        client: &str,
+        format: &MediaFormat,
+    ) -> Option<Arc<ExtractedPlayer>> {
         let player = self
             .inner
             .players
             .get(&(video_id.to_string(), client.to_string()))?;
-        let format = find_format(&player, itag, xtags_hash).filter(url_still_fresh)?;
-        let profile = self.inner.registry().get(client)?.clone();
-        Some((format, profile))
+        find_format(&player, format.itag, &format.xtags_hash())
+            .is_some_and(|current| current.url == format.url)
+            .then_some(player)
     }
 
-    /// Re-extract with the same client to mint a fresh URL for a format.
+    /// Report that YouTube refused (403/410) the media URL in `format`, minted by
+    /// `client`. Call it before [`Self::remint_format`] and before evicting the
+    /// cached extraction. An expired URL only needs a fresh one. A URL that should
+    /// still work means the anonymous session is limited: it is replaced, and if
+    /// the new one is refused as well the client goes last in the chain for a while.
+    pub fn note_media_refused(&self, video_id: &str, client: &str, format: &MediaFormat) {
+        if !url_still_fresh(format) {
+            return;
+        }
+        // Another request may have replaced this URL already.
+        let Some(player) = self.player_behind(video_id, client, format) else {
+            return;
+        };
+        let Some(session_at) = player.session_at else {
+            return;
+        };
+        match self
+            .inner
+            .visitor
+            .note_media_refused(session_at, Utc::now())
+        {
+            MediaRefusal::EarlierSession => {}
+            MediaRefusal::Rotating => {
+                tracing::info!(
+                    client,
+                    video_id,
+                    "media URL refused; starting a new session"
+                );
+            }
+            MediaRefusal::StillRefused => {
+                tracing::warn!(
+                    client,
+                    video_id,
+                    "media URL refused in a new session too; preferring other clients"
+                );
+                self.inner.media_refused_clients.insert(
+                    client.to_string(),
+                    (),
+                    MEDIA_REFUSED_CLIENT_TTL,
+                );
+            }
+        }
+    }
+
+    /// Report that the media URL in `format` was served past the first
+    /// [`LIMITED_SESSION_BYTES`]: its session is not a limited one.
+    pub fn note_media_served(&self, video_id: &str, client: &str, format: &MediaFormat) {
+        if self.inner.visitor.is_media_proven() {
+            return;
+        }
+        let player = self.player_behind(video_id, client, format);
+        if let Some(session_at) = player.and_then(|p| p.session_at) {
+            self.inner.visitor.note_media_served(session_at);
+        }
+    }
+
+    /// Re-extract to mint a fresh URL for a format: with the same client unless
+    /// its media URLs are being refused, then with the rest of the chain.
     pub async fn remint_format(
         &self,
         video_id: &str,
@@ -864,7 +1008,8 @@ impl YouTubeEngine {
             .and_then(|p| find_format(&p, itag, xtags_hash))
             .and_then(|f| f.effective_content_length());
         let chain = registry.player_chain(&self.inner.config.clients, self.inner.pot.is_some());
-        let candidates = remint_candidates(&original, &chain);
+        let mut candidates = remint_candidates(&original, &chain);
+        self.inner.put_refused_clients_last(&mut candidates);
 
         let mut errors = Vec::new();
         let mut attempted = false;
@@ -881,7 +1026,7 @@ impl YouTubeEngine {
                 .player_flight
                 .run((vid.clone(), profile.key.clone()), move || async move {
                     inner
-                        .extract_single_client(&vid, &prof, Lane::Foreground)
+                        .extract_single_client(&vid, &prof, Lane::Playback)
                         .await
                 })
                 .await;
@@ -1037,19 +1182,15 @@ impl YouTubeEngine {
         };
         let probed = match self.inner.available_player_chain(&video_id) {
             Ok(_) => self
-                .extract_watch_with(&video_id, true, Lane::Foreground)
+                .extract_watch(&video_id, true)
                 .await
-                .map(|watch| (watch.player, watch.selection, watch.client_profile)),
+                .map(|watch| (watch.player.clone(), watch.client_profile.clone())),
             Err(YouTubeError::RateLimited(_)) => match self.inner.canary_cooldown_probe_client() {
                 Some(profile) => self
                     .inner
                     .extract_single_client(&video_id, &profile, Lane::Foreground)
                     .await
-                    .map(|player| {
-                        let selection =
-                            select_formats(&player.formats, self.inner.config.max_height);
-                        ((*player).clone(), selection, profile)
-                    }),
+                    .map(|player| ((*player).clone(), profile)),
                 None => Err(YouTubeError::RateLimited(
                     "all player clients are cooling down after upstream errors".into(),
                 )),
@@ -1057,7 +1198,8 @@ impl YouTubeEngine {
             Err(err) => Err(err),
         };
         match probed {
-            Ok((player, selection, client_profile)) => {
+            Ok((player, client_profile)) => {
+                let selection = select_formats(&player.formats, self.inner.config.max_height);
                 report.client_used = Some(player.client_used.clone());
                 report.formats = player.formats.len();
                 let probe = selection
@@ -1116,7 +1258,7 @@ impl YouTubeEngine {
         body: serde_json::Value,
     ) -> Result<serde_json::Value, YouTubeError> {
         self.inner
-            .metadata_call(endpoint, body, Lane::Foreground)
+            .metadata_call(endpoint, body, Lane::Foreground, |json| json)
             .await
     }
 
@@ -1139,16 +1281,16 @@ impl YouTubeEngine {
             None
         };
         let web = self.inner.registry().metadata_profile()?.clone();
-        self.inner
-            .api
-            .call(
-                "player",
-                &profile,
-                &web,
-                build_player_body(video_id, sts, None),
-                Lane::Foreground,
-            )
-            .await
+        let call = ApiCall {
+            endpoint: "player",
+            profile: &profile,
+            metadata_profile: &web,
+            body: build_player_body(video_id, sts, None),
+            lane: Lane::Foreground,
+            clock: None,
+        };
+        let answer = self.inner.api.call(call, |json| json).await?;
+        Ok(answer.value)
     }
 
     /// Current player build id + STS for a variant (probe / diagnostics).
@@ -1255,12 +1397,15 @@ impl EngineInner {
         }
     }
 
-    async fn metadata_call(
+    /// Calls `endpoint` as the metadata client and turns the answer into `T` (see
+    /// [`InnerTubeApi::call`]).
+    async fn metadata_call<T: Send + 'static>(
         &self,
         endpoint: &str,
         body: serde_json::Value,
         lane: Lane,
-    ) -> Result<serde_json::Value, YouTubeError> {
+        read: impl FnOnce(serde_json::Value) -> T + Send + 'static,
+    ) -> Result<T, YouTubeError> {
         let registry = self.registry();
         let web = registry.metadata_profile()?.clone();
         if !self.gate.is_available(&web.key) {
@@ -1268,10 +1413,18 @@ impl EngineInner {
                 "metadata client is cooling down after upstream errors".into(),
             ));
         }
-        match self.api.call(endpoint, &web, &web, body, lane).await {
-            Ok(json) => {
+        let call = ApiCall {
+            endpoint,
+            profile: &web,
+            metadata_profile: &web,
+            body,
+            lane,
+            clock: None,
+        };
+        match self.api.call(call, read).await {
+            Ok(answer) => {
                 self.gate.record_success(&web.key);
-                Ok(json)
+                Ok(answer.value)
             }
             Err(err) => {
                 self.note_client_error(&web.key, &err);
@@ -1299,14 +1452,14 @@ impl EngineInner {
         if let Some(id) = self.handles.get(&key) {
             return Ok(id);
         }
-        let json = self
+        let resolved = self
             .metadata_call(
                 "navigation/resolve_url",
                 build_resolve_body(&format!("https://www.youtube.com/{handle}")),
                 Lane::Foreground,
+                |json| parse_resolve_response(&json),
             )
-            .await?;
-        let resolved = parse_resolve_response(&json)?;
+            .await??;
         if resolved.kind != "channel" {
             return Err(YouTubeError::NotFound(format!("{handle} is not a channel")));
         }
@@ -1375,12 +1528,14 @@ impl EngineInner {
         }
     }
 
-    /// One `/player` extraction with one client (no fallback).
+    /// One `/player` extraction with one client (no fallback). `clock` starts when the client
+    /// is asked.
     async fn extract_player_for(
         &self,
         video_id: &str,
         profile: &ClientProfile,
         lane: Lane,
+        clock: Option<&AttemptClock>,
     ) -> Result<ExtractedPlayer, YouTubeError> {
         let registry = self.registry();
         let web = registry.metadata_profile()?.clone();
@@ -1409,9 +1564,10 @@ impl EngineInner {
 
         let (player_pot, gvs_pot) = match (&self.pot, profile.needs_pot) {
             (Some(pot), true) => {
-                let visitor = self.api.visitor_data(&web).await.ok_or_else(|| {
+                let session = self.api.visitor_session(&web).await.ok_or_else(|| {
                     YouTubeError::PotUnavailable("no visitorData to bind a GVS token".into())
                 })?;
+                let visitor = session.visitor_data;
                 let ctx = profile.context_json(self.api.hl(), self.api.gl(), Some(&visitor));
                 let gvs = pot.get_pot(&visitor, Some(&ctx)).await;
                 match &gvs {
@@ -1429,13 +1585,24 @@ impl EngineInner {
         };
 
         let body = build_player_body(video_id, sts, player_pot.as_deref());
-        let json = self
+        let call = ApiCall {
+            endpoint: "player",
+            profile,
+            metadata_profile: &web,
+            body,
+            lane,
+            clock,
+        };
+        let id = video_id.to_string();
+        let answer = self
             .api
-            .call("player", profile, &web, body, lane)
+            .call(call, move |json| {
+                check_playability(&json)?;
+                parse_player_response(&json, &id)
+            })
             .await
             .map_err(|e| client_rejection(&profile.key, e))?;
-        check_playability(&json)?;
-        let parsed = parse_player_response(&json, video_id)?;
+        let parsed = answer.value?;
 
         let n = parsed.n_challenges();
         let sig = parsed.sig_challenges();
@@ -1475,9 +1642,11 @@ impl EngineInner {
             hls_manifest_url: parsed.hls_manifest_url,
             expires_at,
             expires_in_secs: parsed.expires_in_secs,
+            session_at: answer.session_at,
             client_used: profile.key.clone(),
             is_live: parsed.is_live,
             is_upcoming: parsed.is_upcoming,
+            live: parsed.live,
             is_made_for_kids: parsed.is_made_for_kids,
             quality_note: None,
             like_count: None,
@@ -1490,7 +1659,6 @@ impl EngineInner {
         })
     }
 
-    /// Single client + breaker bookkeeping + player cache (used by re-minting).
     fn note_served(&self, video_id: &str, profile: &ClientProfile) {
         if profile.reextract_unstable {
             self.unstable_served
@@ -1498,29 +1666,35 @@ impl EngineInner {
         }
     }
 
+    /// Single client + breaker bookkeeping.
+    async fn ask_client(
+        &self,
+        video_id: &str,
+        profile: &ClientProfile,
+        lane: Lane,
+    ) -> Result<ExtractedPlayer, YouTubeError> {
+        let result = self.extract_player_for(video_id, profile, lane, None).await;
+        match &result {
+            Ok(_) => self.gate.record_success(&profile.key),
+            Err(err) => self.note_client_error(&profile.key, err),
+        }
+        result
+    }
+
+    /// [`Self::ask_client`] + player cache (used by re-minting).
     async fn extract_single_client(
         &self,
         video_id: &str,
         profile: &ClientProfile,
         lane: Lane,
     ) -> PlayerResult {
-        match self.extract_player_for(video_id, profile, lane).await {
-            Ok(player) => {
-                self.gate.record_success(&profile.key);
-                self.note_served(video_id, profile);
-                let player = Arc::new(player);
-                self.players.insert(
-                    (video_id.to_string(), profile.key.clone()),
-                    player.clone(),
-                    player_ttl(&player),
-                );
-                Ok(player)
-            }
-            Err(err) => {
-                self.note_client_error(&profile.key, &err);
-                Err(err)
-            }
-        }
+        let player = self.ask_client(video_id, profile, lane).await?;
+        Ok(self.cache_player(video_id, profile, player))
+    }
+
+    /// Stable: keeps the order within the refused and the other clients.
+    fn put_refused_clients_last(&self, chain: &mut [ClientProfile]) {
+        chain.sort_by_key(|p| self.media_refused_clients.get(&p.key).is_some());
     }
 
     /// Available player clients for `video_id` in fallback order, or an
@@ -1545,6 +1719,7 @@ impl EngineInner {
             // Stable sort: keeps chain order within each group.
             available.sort_by_key(|p| p.reextract_unstable);
         }
+        self.put_refused_clients_last(&mut available);
         if available.is_empty() {
             return Err(YouTubeError::RateLimited(
                 "all player clients are cooling down after upstream errors".into(),
@@ -1575,163 +1750,12 @@ impl EngineInner {
             .into_iter()
             .next()
     }
-
-    /// Run the client fallback chain.
-    async fn extract_chain(
-        &self,
-        video_id: &str,
-        lane: Lane,
-    ) -> Result<(Arc<ExtractedPlayer>, ClientProfile), YouTubeError> {
-        let (available, chain_len) = self.available_player_chain(video_id)?;
-        let mut errors = Vec::new();
-        let mut made_for_kids = false;
-        // Stop cascading across remaining anonymous (non-POT) clients once two
-        // distinct non-POT clients hit IP-level bot-checks / 429s in one call,
-        // while still letting any available PO-token client attempt recovery.
-        let mut non_pot_pressure_hits = 0usize;
-        // First progressive-only result, served only if no client yields DASH.
-        let mut degraded: Option<(ExtractedPlayer, ClientProfile)> = None;
-        for (idx, profile) in available.iter().enumerate() {
-            if !profile.needs_pot && non_pot_pressure_hits >= 2 {
-                tracing::debug!(
-                    client = %profile.key,
-                    video_id,
-                    "skipping remaining non-POT player client after consecutive bot/rate-limit errors"
-                );
-                continue;
-            }
-            match self.extract_player_for(video_id, profile, lane).await {
-                Ok(mut player) => {
-                    self.gate.record_success(&profile.key);
-                    player.is_made_for_kids |= made_for_kids;
-                    if !is_full_quality(&player) {
-                        tracing::debug!(client = %profile.key, video_id, "client returned no DASH-capable formats");
-                        if degraded.is_none() {
-                            degraded = Some((player, profile.clone()));
-                        }
-                        continue;
-                    }
-                    if idx > 0 || available.len() < chain_len {
-                        append_note(
-                            &mut player.quality_note,
-                            format!("Served via fallback client {}", profile.key),
-                        );
-                    }
-                    return Ok((
-                        self.cache_player(video_id, profile, player),
-                        profile.clone(),
-                    ));
-                }
-                Err(err) => {
-                    if err.is_bot_or_rate_limit() {
-                        tracing::warn!(
-                            client = %profile.key,
-                            video_id,
-                            error = %err,
-                            "player client hit upstream rate-limit or bot-check"
-                        );
-                        if !profile.needs_pot {
-                            non_pot_pressure_hits += 1;
-                        }
-                    } else {
-                        tracing::debug!(client = %profile.key, video_id, error = %err, "player client failed");
-                    }
-                    if is_made_for_kids_reason(&err) {
-                        made_for_kids = true;
-                    }
-                    self.note_client_error(&profile.key, &err);
-                    if err.is_definitive() {
-                        return Err(err);
-                    }
-                    errors.push(err);
-                }
-            }
-        }
-        if let Some((mut player, profile)) = degraded {
-            player.is_made_for_kids |= made_for_kids;
-            append_note(
-                &mut player.quality_note,
-                format!(
-                    "Adaptive streams unavailable; serving progressive fallback via client {}",
-                    profile.key
-                ),
-            );
-            return Ok((self.cache_player(video_id, &profile, player), profile));
-        }
-        Err(aggregate_chain_errors(errors))
-    }
-
-    fn cache_player(
-        &self,
-        video_id: &str,
-        profile: &ClientProfile,
-        player: ExtractedPlayer,
-    ) -> Arc<ExtractedPlayer> {
-        self.note_served(video_id, profile);
-        let player = Arc::new(player);
-        self.players.insert(
-            (video_id.to_string(), profile.key.clone()),
-            player.clone(),
-            player_ttl(&player),
-        );
-        player
-    }
-
-    async fn fetch_next(&self, video_id: &str, lane: Lane) -> Result<NextInfo, YouTubeError> {
-        let json = self
-            .metadata_call("next", build_next_body(video_id), lane)
-            .await?;
-        Ok(parse_next_response(&json))
-    }
-
-    async fn build_watch(
-        &self,
-        video_id: &str,
-        lane: Lane,
-    ) -> Result<ExtractedWatch, YouTubeError> {
-        // Short-circuit before firing `/next` when no player client can run so
-        // retries during cooldown do not generate wasted upstream traffic.
-        self.available_player_chain(video_id)?;
-        let (player_res, next_res) = tokio::join!(
-            self.extract_chain(video_id, lane),
-            self.fetch_next(video_id, lane)
-        );
-        let (player, profile) = player_res?;
-        let mut merged = (*player).clone();
-        match next_res {
-            Ok(next) => merge_next(&mut merged, next),
-            Err(e) => {
-                tracing::debug!(video_id, error = %e, "next metadata unavailable; serving player metadata only")
-            }
-        }
-        if merged.chapters.is_empty() {
-            merged.chapters = chapters_from_description(&merged.description);
-        }
-        let selection = select_formats(&merged.formats, self.config.max_height);
-        if selection.capped_by_max_height {
-            append_note(
-                &mut merged.quality_note,
-                format!("Limited to {}p by server policy", self.config.max_height),
-            );
-        }
-        let watch = ExtractedWatch {
-            audio_tracks: selection.audio_tracks(),
-            qualities: selection.qualities(),
-            player: merged,
-            selection,
-            client_profile: profile,
-            from_cache: false,
-        };
-        let ttl = player_ttl(&watch.player);
-        self.watches
-            .insert(video_id.to_string(), Arc::new(watch.clone()), ttl);
-        Ok(watch)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::live::LiveFacts;
 
     fn offline_engine() -> YouTubeEngine {
         YouTubeEngine::new(YouTubeEngineConfig {
@@ -1858,7 +1882,7 @@ mod tests {
     }
 
     #[test]
-    fn progressive_only_results_do_not_stop_the_chain() {
+    fn only_playable_results_stop_the_chain() {
         let mut player = ExtractedPlayer::default();
         let progressive = crate::innertube::player::parse_format(
             &serde_json::json!({
@@ -1874,10 +1898,39 @@ mod tests {
         player.formats = vec![progressive];
         assert!(!is_full_quality(&player));
         player.is_live = true;
+        player.live = Some(LiveFacts::default());
+        assert!(
+            !is_full_quality(&player),
+            "no player can follow a broadcast through a progressive file"
+        );
+        player.hls_manifest_url = Some("https://manifest.googlevideo.com/x".into());
+        assert!(is_full_quality(&player));
+
+        player.hls_manifest_url = None;
+        let segmented = |itag: u32, mime: &str| {
+            let format = serde_json::json!({
+                "itag": itag,
+                "url": format!("https://rr1---sn-x.googlevideo.com/videoplayback?itag={itag}"),
+                "mimeType": mime,
+                "targetDurationSec": 5,
+            });
+            crate::innertube::player::parse_format(&format, false)
+                .unwrap()
+                .format
+        };
+        player.formats = vec![segmented(136, "video/mp4; codecs=\"avc1.4d401f\"")];
+        assert!(!is_full_quality(&player), "picture without sound");
+        player
+            .formats
+            .push(segmented(140, "audio/mp4; codecs=\"mp4a.40.2\""));
+        assert!(is_full_quality(&player));
+        player.is_live = false;
         assert!(
             is_full_quality(&player),
-            "live streams stop the chain with any stream"
+            "a broadcast that just ended plays from its segments"
         );
+        player.live = None;
+        assert!(!is_full_quality(&player));
     }
 
     #[test]
@@ -1894,6 +1947,25 @@ mod tests {
             aggregate_chain_errors(vec![unavailable(), YouTubeError::Network("x".into())]),
             YouTubeError::Playability { .. }
         ));
+        let reload = || YouTubeError::Playability {
+            status: "UNPLAYABLE".into(),
+            reason: "The page needs to be reloaded.".into(),
+        };
+        assert!(
+            matches!(
+                aggregate_chain_errors(vec![unavailable(), reload(), reload()]),
+                YouTubeError::NotFound(_)
+            ),
+            "a client that refuses to answer does not contradict the others"
+        );
+        assert_eq!(
+            aggregate_chain_errors(vec![reload(), YouTubeError::Network("x".into())]).kind(),
+            "network"
+        );
+        assert_eq!(
+            aggregate_chain_errors(vec![reload()]).http_status_hint(),
+            503
+        );
     }
 
     #[test]
@@ -1969,5 +2041,95 @@ mod tests {
         assert_eq!(engine.reset_client_breakers(), 4);
         assert!(!engine.player_under_pressure());
         assert!(engine.gate().is_available("visionos"));
+    }
+
+    /// Puts an extraction by `client` in the cache, as if it had just been made.
+    fn seed_player(
+        engine: &YouTubeEngine,
+        video_id: &str,
+        client: &str,
+        url_tag: &str,
+    ) -> MediaFormat {
+        let expire = Utc::now().timestamp() + 21_600;
+        let format = crate::innertube::player::parse_format(
+            &serde_json::json!({
+                "itag": 140,
+                "url": format!("https://rr1---sn-test.googlevideo.com/videoplayback?itag=140&expire={expire}&tag={url_tag}"),
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 128000,
+                "contentLength": "3400000",
+            }),
+            false,
+        )
+        .expect("format")
+        .format;
+        let session = engine.visitor_session().snapshot();
+        let player = ExtractedPlayer {
+            formats: vec![format.clone()],
+            expires_at: Utc::now() + chrono::Duration::seconds(21_600),
+            expires_in_secs: 21_600,
+            session_at: session.map(|s| s.updated_at),
+            client_used: client.into(),
+            ..Default::default()
+        };
+        engine.inner.players.insert(
+            (video_id.to_string(), client.to_string()),
+            Arc::new(player),
+            Duration::from_secs(60),
+        );
+        format
+    }
+
+    /// YouTube limits some anonymous sessions to the first part of every file.
+    #[tokio::test]
+    async fn refused_media_gets_a_new_session_and_then_another_client() {
+        let engine = offline_engine();
+        let visitor = engine.visitor_session();
+        assert!(visitor.seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now()));
+        let vid = "Refused0001";
+        let first = "visionos";
+        let limited = seed_player(&engine, vid, first, "limited");
+
+        // An expired URL, or one that was replaced already, only needs a fresh URL.
+        let mut expired = limited.clone();
+        expired.url = expired.url.replace("expire=", "expire=1&was=");
+        engine.note_media_refused(vid, first, &expired);
+        let mut replaced = limited.clone();
+        replaced.url.push_str("&replaced=1");
+        engine.note_media_refused(vid, first, &replaced);
+        engine.note_media_refused("Unknown0001", first, &limited);
+        assert!(!visitor.needs_rotation(Utc::now()));
+
+        // Refused while still valid: a new session, the same client.
+        engine.note_media_refused(vid, first, &limited);
+        assert!(visitor.needs_rotation(Utc::now()));
+        assert!(visitor.seed_visitor_data("CgtOZXdWaXNpdG9yMTIzNA", Utc::now()));
+        let chain = |engine: &YouTubeEngine| -> Vec<String> {
+            let (chain, _) = engine.inner.available_player_chain(vid).unwrap();
+            chain.into_iter().map(|p| p.key).collect()
+        };
+        assert_eq!(chain(&engine)[0], first);
+
+        // Refused in the new session too: that client goes last, for every video.
+        let again = seed_player(&engine, vid, first, "again");
+        engine.note_media_refused(vid, first, &again);
+        assert!(!visitor.needs_rotation(Utc::now()));
+        let after = chain(&engine);
+        assert_ne!(after[0], first);
+        assert_eq!(after.last().map(String::as_str), Some(first));
+    }
+
+    #[tokio::test]
+    async fn media_served_by_the_current_url_proves_the_session() {
+        let engine = offline_engine();
+        let visitor = engine.visitor_session();
+        assert!(visitor.seed_visitor_data("CgtUZXN0VmlzaXRvcjEyMw", Utc::now()));
+        let format = seed_player(&engine, "Served00001", "visionos", "a");
+        let mut other = format.clone();
+        other.url.push_str("&other=1");
+        engine.note_media_served("Served00001", "visionos", &other);
+        assert!(!visitor.is_media_proven());
+        engine.note_media_served("Served00001", "visionos", &format);
+        assert!(visitor.is_media_proven());
     }
 }

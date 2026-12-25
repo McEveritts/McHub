@@ -14,7 +14,7 @@ use leptos::ev;
 use leptos::prelude::*;
 use mchub_models::{
     MediaKind, MediaRef, SponsorAction, TubeArchiveJob, TubeArchiveRequest, TubeArchiveStatus,
-    TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
+    TubeBranding, TubeChannelDetail, TubeChannelGroup, TubeChannelGroupRequest, TubeChannelSummary,
     TubeCodecPref, TubeComment, TubeCommentsResponse, TubeCreatePlaylistRequest, TubeFeedHealth,
     TubeFeedResponse, TubeForYouItem, TubeForYouReason, TubeForYouResponse, TubeHistoryResponse,
     TubeImportHistoryEntry, TubeImportResult, TubeImportReview, TubeImportReviewCreateRequest,
@@ -39,6 +39,7 @@ use crate::api::{
 use crate::components::{Callout, EmptyState};
 use crate::icons::{Icon, IconName};
 use crate::pages::tube_import::PendingImportNotice;
+use crate::tube::branding::put_on;
 use crate::tube::importer::{
     chunk_history_batches, parse_import, TubeImportData, TubeImportParsed, IMPORT_MAX_BATCH_BYTES,
     IMPORT_MAX_BATCH_ITEMS,
@@ -446,7 +447,10 @@ pub(crate) fn load_playlist_queue(tube: TubeUiContext, list: String, video_id: S
         } else {
             api_get::<TubeRemotePlaylistDetail>(&format!("{API}/playlist/{encoded}"))
                 .await
-                .map(|d| d.items.iter().map(TubeQueueItem::from).collect())
+                .map(|d| {
+                    tube.ask_branding(&d.items);
+                    d.items.iter().map(|v| tube.queue_item(v)).collect()
+                })
         };
         match items {
             Ok(items) => {
@@ -890,6 +894,9 @@ pub(crate) fn VideoCard(
     #[prop(optional)] playlist_id: Option<String>,
     #[prop(optional)] compact: bool,
     #[prop(optional)] suggestion: Option<Suggestion>,
+    /// On a page of one channel or playlist, which shows everything whatever the filters say.
+    #[prop(optional)]
+    unfiltered: bool,
 ) -> impl IntoView {
     let app = crate::app();
     let tube = tube();
@@ -899,7 +906,11 @@ pub(crate) fn VideoCard(
     });
     let mode = Memo::new(move |_| tube.prefs.with(|e| e.prefs.filters.watched));
     let watched = Memo::new(move |_| progress.get().is_some_and(|f| f >= 0.9));
-    let hidden = Memo::new(move |_| mode.get() == TubeWatchedMode::Hide && watched.get());
+    let branding = late_branding(tube, &video);
+    let hidden = Memo::new(move |_| {
+        mode.get() == TubeWatchedMode::Hide && watched.get()
+            || !unfiltered && branding.with(|b| b.as_ref().is_some_and(|b| b.filtered))
+    });
     let dimmed = Memo::new(move |_| mode.get() == TubeWatchedMode::Dim && watched.get());
     let rejected = Memo::new({
         let id = video.video_id.clone();
@@ -919,12 +930,30 @@ pub(crate) fn VideoCard(
                 compact,
                 progress,
                 dimmed,
+                branding,
                 suggestion.clone(),
             )
             .into_any()
         })
     }
 }
+
+/// The community title and thumbnail of a card that was sent before they were known.
+fn late_branding(tube: TubeUiContext, video: &TubeVideoSummary) -> Memo<Option<TubeBranding>> {
+    tube.ask_branding(std::slice::from_ref(video));
+    let video = video.clone();
+    Memo::new(move |_| tube.late_branding(&video))
+}
+
+/// `srcset` for a thumbnail shown larger than its 320 pixels, or on a sharper screen. Only YouTube's
+/// own thumbnails come in two sizes.
+fn thumb_srcset(url: &str) -> Option<String> {
+    let resizable = url.starts_with("/api/hub/tube/img/vi/") && url.contains("?sig=");
+    resizable.then(|| format!("{url} 320w, {url}&q=sd 640w"))
+}
+
+/// Browsers that know `auto` use the width the lazy image really has.
+const THUMB_SIZES: &str = "auto, (max-width: 640px) 100vw, 320px";
 
 #[allow(clippy::too_many_arguments)]
 fn video_card_body(
@@ -935,22 +964,29 @@ fn video_card_body(
     compact: bool,
     progress: Memo<Option<f64>>,
     dimmed: Memo<bool>,
+    branding: Memo<Option<TubeBranding>>,
     suggestion: Option<Suggestion>,
 ) -> impl IntoView {
     let href = video_watch_href(&video, playlist_id.as_deref());
     let channel_href = tube_channel_href(&video.channel_id);
-    let title = Signal::derive({
+    let shown = Memo::new({
         let v = video.clone();
-        move || tube.display_title(&v)
+        move |_| {
+            let mut v = v.clone();
+            if let Some(late) = branding.get() {
+                put_on(&mut v, &late);
+            }
+            (tube.display_title(&v), tube.display_thumb(&v))
+        }
     });
-    let thumb = Signal::derive({
-        let v = video.clone();
-        move || tube.display_thumb(&v)
-    });
+    let title = Signal::derive(move || shown.with(|(title, _)| title.clone()));
+    let thumb = Signal::derive(move || shown.with(|(_, thumb)| thumb.clone()));
+    // Shorts are framed differently in the larger size, and beside the player 320 pixels are enough.
+    let larger_thumb = !compact && video.kind != TubeVideoKind::Short;
     let badge = card_badge(&video);
     let meta = meta_line([views_text(video.views), video.published_text.clone()]);
     let kind = video.kind.as_str();
-    let queue_item = TubeQueueItem::from(&video);
+    let queue_video = video.clone();
     let in_wl = RwSignal::new(false);
     let wl_busy = RwSignal::new(false);
     let menu_key = format!(
@@ -969,7 +1005,7 @@ fn video_card_body(
         move |()| toggle_builtin_flag(tube, "watch_later", wl_video.clone(), in_wl, wl_busy)
     });
     let on_enqueue = Callback::new(move |()| {
-        let _ = tube.enqueue(queue_item.clone());
+        let _ = tube.enqueue(tube.queue_item(&queue_video));
     });
     let suggested = suggestion.is_some();
     let place = suggestion.as_ref().map(|s| s.place.clone());
@@ -984,6 +1020,10 @@ fn video_card_body(
     let on_reject = Callback::new({
         let id = video.video_id.clone();
         move |()| tube.set_not_interested(id.clone(), true)
+    });
+    // Beside the player, pictures leave the connection to the video until it shows something.
+    let show_thumb = Memo::new(move |shown: Option<&bool>| {
+        !compact || shown == Some(&true) || tube.settled.get()
     });
     let card_ref = NodeRef::<leptos::html::Article>::new();
     if noted {
@@ -1025,12 +1065,20 @@ fn video_card_body(
                     aria-hidden="true"
                     on:click=go(app, href.clone())
                 >
+                    // `src` last: Safari and Firefox start loading as soon as it is set.
                     <img
                         class="mh-tube-thumb-img"
-                        src=move || thumb.get()
-                        alt=""
                         loading="lazy"
                         decoding="async"
+                        fetchpriority=compact.then_some("low")
+                        sizes=THUMB_SIZES
+                        srcset=move || {
+                            (larger_thumb && show_thumb.get())
+                                .then(|| thumb_srcset(&thumb.get()))
+                                .flatten()
+                        }
+                        src=move || show_thumb.get().then(|| thumb.get())
+                        alt=""
                     />
                     {badge}
                     {move || {
@@ -1330,9 +1378,11 @@ fn RemotePlaylistCard(
     }
 }
 
-fn search_item_view(item: TubeSearchItem) -> AnyView {
+fn search_item_view(item: TubeSearchItem, unfiltered: bool) -> AnyView {
     match item {
-        TubeSearchItem::Video(video) => view! { <VideoCard video=video /> }.into_any(),
+        TubeSearchItem::Video(video) => {
+            view! { <VideoCard video=video unfiltered=unfiltered /> }.into_any()
+        }
         TubeSearchItem::Channel(channel) => view! { <ChannelCard channel=channel /> }.into_any(),
         TubeSearchItem::Playlist(playlist) => {
             view! { <RemotePlaylistCard playlist=playlist /> }.into_any()
@@ -1998,7 +2048,7 @@ fn PersonalPicks(refresh: RwSignal<u32>) -> impl IntoView {
         }}
         <div class=move || layout_class(layout.get())>
             <For each=move || pager.items.get() key=|i| i.video.video_id.clone() let:item>
-                <VideoCard video=item.video suggestion=Suggestion::for_you(item.reason) />
+                <VideoCard video=item.video suggestion=Suggestion::for_you(item.reason) unfiltered=true />
             </For>
         </div>
         {pager_footer(pager, more, retry)}
@@ -2074,48 +2124,126 @@ pub(crate) fn WatchDetails(view: Memo<TubeView>) -> impl IntoView {
             _ => String::new(),
         })
     });
-    let has_watch = Memo::new(move |_| {
+    let page = Memo::new(move |_| {
+        let known = tube.page_known.get();
         let id = video_id.get();
         tube.watch
-            .with(|w| w.as_ref().is_some_and(|w| w.video.video_id == id))
+            .with(|w| page_state(known, w.as_ref().filter(|w| w.video.video_id == id)))
     });
-    move || {
-        if has_watch.get() {
-            match tube.watch.get_untracked() {
-                Some(watch) => view! { <WatchInfo watch=watch /> }.into_any(),
-                None => ().into_any(),
-            }
-        } else {
+    move || match (page.get(), tube.watch.get_untracked()) {
+        (PageState::Pending, _) | (_, None) => {
             view! { <WatchPending video_id=video_id /> }.into_any()
         }
+        (_, Some(watch)) => view! { <WatchInfo watch=watch /> }.into_any(),
+    }
+}
+
+/// How much of the page under the player is there. It is drawn anew when this changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PageState {
+    /// What `/play` knows is enough to start, but not to fill the page.
+    Pending,
+    /// `/watch` answered without what YouTube sends separately, such as the related videos.
+    Short,
+    Complete,
+}
+
+/// `known`: `/watch` has answered, however completely.
+fn page_state(known: bool, watch: Option<&TubeWatchResponse>) -> PageState {
+    match watch {
+        Some(watch) if !watch.partial => PageState::Complete,
+        Some(_) if known => PageState::Short,
+        _ => PageState::Pending,
+    }
+}
+
+/// Says that part of the page is missing, once that is certain.
+fn details_notice(tube: TubeUiContext) -> impl IntoView {
+    move || {
+        tube.details_error.get().map(|message| {
+            view! {
+                <Callout tone="warn" title="The details couldn't be loaded" body=message>
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        on:click=move |_| tube.retry_details()
+                    >
+                        <Icon name=IconName::RefreshCw />
+                        "Try again"
+                    </button>
+                </Callout>
+            }
+        })
     }
 }
 
 #[component]
 fn WatchPending(video_id: Memo<String>) -> impl IntoView {
     let tube = tube();
-    move || match tube.load_state.get() {
-        TubeLoadState::Failed(message) => view! {
-            <Callout tone="bad" title="This video couldn't be loaded" body=message>
-                <button
-                    type="button"
-                    class="af-v2-btn af-v2-btn--sm"
-                    on:click=move |_| tube.open_video(&video_id.get_untracked(), None, true)
-                >
-                    <Icon name=IconName::RefreshCw />
-                    "Try again"
-                </button>
-            </Callout>
+    let failed = Memo::new(move |_| tube.load_state.with(|s| s.error().map(str::to_string)));
+    // The video may already play while the rest of the page is still on its way.
+    let known = Memo::new(move |_| {
+        let id = video_id.get();
+        tube.watch.with(|w| {
+            w.as_ref()
+                .filter(|w| w.video.video_id == id && !w.video.title.trim().is_empty())
+                .map(|w| w.video.clone())
+        })
+    });
+    // The player says what it is waiting for; there may be nothing to add until it starts.
+    let waiting = Memo::new(move |_| {
+        tube.load_state
+            .with(|s| matches!(s, TubeLoadState::Waiting(_)))
+    });
+    let title = move || match known.get() {
+        Some(video) => {
+            let title = tube.display_title(&video);
+            let channel = video.channel_name.clone();
+            view! {
+                <h1>{title}</h1>
+                <span class="mh-tube-card-meta">{channel}</span>
+            }
+            .into_any()
+        }
+        None => view! {
+            <span class="mh-tube-card-title af-v2-skeleton">"\u{a0}"</span>
+            <span class="mh-tube-card-meta af-v2-skeleton">"\u{a0}"</span>
         }
         .into_any(),
-        _ => view! {
+    };
+    move || {
+        if let Some(message) = failed.get() {
+            return view! {
+                <Callout tone="bad" title="This video couldn't be loaded" body=message>
+                    <button
+                        type="button"
+                        class="af-v2-btn af-v2-btn--sm"
+                        on:click=move |_| tube.try_again()
+                    >
+                        <Icon name=IconName::RefreshCw />
+                        "Try again"
+                    </button>
+                </Callout>
+            }
+            .into_any();
+        }
+        if waiting.get() {
+            return known
+                .with(Option::is_some)
+                .then(|| view! { <div class="mh-tube-watch-main">{title}</div> })
+                .into_any();
+        }
+        if tube.details_error.with(Option::is_some) {
+            return view! { <div class="mh-tube-watch-main">{title} {details_notice(tube)}</div> }
+                .into_any();
+        }
+        view! {
             <div class="mh-tube-watch-main" aria-busy="true">
-                <span class="mh-tube-card-title af-v2-skeleton">"\u{a0}"</span>
-                <span class="mh-tube-card-meta af-v2-skeleton">"\u{a0}"</span>
+                {title}
                 <span class="mh-tube-card-meta af-v2-skeleton">"\u{a0}"</span>
             </div>
         }
-        .into_any(),
+        .into_any()
     }
 }
 
@@ -2124,9 +2252,36 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
     let app = crate::app();
     let tube = tube();
     let video = watch.video.clone();
+    // Titles, dislikes and the ad warning from the community may arrive after the page.
+    let latest = Memo::new({
+        let id = video.video_id.clone();
+        let first = (
+            video.dearrow_title.clone(),
+            watch.dislike_count,
+            watch.ssai_suspected,
+        );
+        move |known: Option<&(Option<String>, Option<u64>, bool)>| {
+            tube.watch
+                .with(|w| {
+                    w.as_ref().filter(|w| w.video.video_id == id).map(|w| {
+                        (
+                            w.video.dearrow_title.clone(),
+                            w.dislike_count,
+                            w.ssai_suspected,
+                        )
+                    })
+                })
+                .or_else(|| known.cloned())
+                .unwrap_or_else(|| first.clone())
+        }
+    });
     let title = Signal::derive({
-        let v = video.clone();
-        move || tube.display_title(&v)
+        let video = video.clone();
+        move || {
+            let mut v = video.clone();
+            v.dearrow_title = latest.with(|l| l.0.clone());
+            tube.display_title(&v)
+        }
     });
     let liked = RwSignal::new(watch.liked);
     let like_busy = RwSignal::new(false);
@@ -2147,7 +2302,6 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
             .or_else(|| video.published_text.clone()),
     ]);
     let like_count = watch.like_count;
-    let dislike_count = watch.dislike_count;
     let preview = description_preview(&watch.description);
     let description = watch.description.trim().to_string();
     let chapters = watch.chapters.clone();
@@ -2155,7 +2309,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
 
     let like_video = video.clone();
     let wl_video = video.clone();
-    let queue_item = TubeQueueItem::from(&video);
+    let queue_video = video.clone();
     let share_video = video.clone();
     let report_video = video.clone();
     let archive_video = video.clone();
@@ -2243,17 +2397,14 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
     let main = view! {
         <div class="mh-tube-watch-main">
             <h1>{move || title.get()}</h1>
-            {watch
-                .ssai_suspected
-                .then(|| {
-                    view! {
-                        <Callout
-                            tone="warn"
-                            title="Ads may be stitched into this stream"
-                            body="SponsorBlock timings can be off for this video."
-                        />
-                    }
-                })}
+            {details_notice(tube)}
+            <Show when=move || latest.with(|l| l.2)>
+                <Callout
+                    tone="warn"
+                    title="Ads may be stitched into this stream"
+                    body="SponsorBlock timings can be off for this video."
+                />
+            </Show>
             {watch
                 .quality_note
                 .clone()
@@ -2300,7 +2451,7 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                     </button>
                     {move || {
                         (show_dislikes.get())
-                            .then_some(dislike_count)
+                            .then(|| latest.with(|l| l.1))
                             .flatten()
                             .map(|n| {
                                 let formatted = fmt_count(n);
@@ -2339,7 +2490,14 @@ fn WatchInfo(watch: TubeWatchResponse) -> impl IntoView {
                     aria-label="Add to queue"
                     title="Add to queue"
                     on:click=move |_| {
-                        let _ = tube.enqueue(queue_item.clone());
+                        // Its community title may have come after the page.
+                        let latest = tube.watch.with_untracked(|w| {
+                            w.as_ref()
+                                .map(|w| w.video.clone())
+                                .filter(|v| v.video_id == queue_video.video_id)
+                        });
+                        let video = latest.as_ref().unwrap_or(&queue_video);
+                        let _ = tube.enqueue(tube.queue_item(video));
                     }
                 >
                     <Icon name=IconName::ListVideo />
@@ -3183,7 +3341,7 @@ pub(crate) fn SearchView(view: Memo<TubeView>) -> impl IntoView {
             }}
             <div class="mh-tube-list">
                 <For each=move || pager.items.get() key=search_item_key let:item>
-                    {search_item_view(item)}
+                    {search_item_view(item, false)}
                 </For>
             </div>
             {pager_footer(pager, move || fetch(true), move || fetch(false))}
@@ -3366,7 +3524,7 @@ pub(crate) fn ChannelView(view: Memo<TubeView>) -> impl IntoView {
                     }}
                     <div class=move || layout_class(layout.get())>
                         <For each=move || pager.items.get() key=search_item_key let:item>
-                            {search_item_view(item)}
+                            {search_item_view(item, true)}
                         </For>
                     </div>
                     {pager_footer(pager, move || fetch(true), move || fetch(false))}
@@ -4048,7 +4206,7 @@ fn RemotePlaylistView(id: Memo<String>) -> impl IntoView {
     let play_all = move |_| {
         let items: Vec<TubeQueueItem> = pager
             .items
-            .with_untracked(|list| list.iter().map(TubeQueueItem::from).collect());
+            .with_untracked(|list| list.iter().map(|v| tube.queue_item(v)).collect());
         tube.play_all(items, 0, Some(id.get_untracked()));
     };
 
@@ -4115,7 +4273,7 @@ fn RemotePlaylistView(id: Memo<String>) -> impl IntoView {
         }}
         <div class="mh-tube-list">
             <For each=move || pager.items.get() key=|v| v.video_id.clone() let:video>
-                <VideoCard video=video playlist_id=id.get_untracked() />
+                <VideoCard video=video playlist_id=id.get_untracked() unfiltered=true />
             </For>
         </div>
         {pager_footer(pager, move || fetch(true), move || fetch(false))}
@@ -6002,6 +6160,33 @@ mod tests {
             "3f2504e0x4f89-41d3-9a0c-0305e82c3301"
         ));
         assert!(!is_local_playlist_id(""));
+    }
+
+    #[test]
+    fn the_page_is_shown_with_whatever_watch_answered() {
+        let mut watch = TubeWatchResponse {
+            partial: true,
+            ..TubeWatchResponse::default()
+        };
+        assert_eq!(page_state(false, None), PageState::Pending);
+        assert_eq!(page_state(true, None), PageState::Pending);
+        assert_eq!(page_state(false, Some(&watch)), PageState::Pending);
+        assert_eq!(page_state(true, Some(&watch)), PageState::Short);
+        watch.partial = false;
+        assert_eq!(page_state(true, Some(&watch)), PageState::Complete);
+    }
+
+    #[test]
+    fn only_youtubes_own_thumbnails_have_a_larger_size() {
+        assert_eq!(
+            thumb_srcset("/api/hub/tube/img/vi/mcdAurora01?sig=abc").as_deref(),
+            Some(
+                "/api/hub/tube/img/vi/mcdAurora01?sig=abc 320w, \
+                 /api/hub/tube/img/vi/mcdAurora01?sig=abc&q=sd 640w"
+            )
+        );
+        assert_eq!(thumb_srcset("/api/hub/tube/img/remote/x?sig=abc"), None);
+        assert_eq!(thumb_srcset(""), None);
     }
 
     #[test]

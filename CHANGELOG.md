@@ -15,8 +15,13 @@ SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION
 - **Review a subscription import before it happens**: Importing a Google Takeout `subscriptions.csv` now opens a review instead of subscribing to everything. Channels are listed in groups with checkboxes and search, with a count against the 2,000 subscription limit. The auto-generated YouTube Music "Topic" channels and official artist channels start unticked and ordinary channels start ticked. An import that would not fit is refused as a whole, so nothing is silently dropped. The review is saved on the server: close the page, come back on any device, import what is ready and return for the rest.
 - **Official artist check**: McHub looks up each channel in the background, at a gentle pace, to see whether YouTube marks it as an official artist. A large file can take hours; progress is shown on the review, and lookups pause while YouTube is rate limiting.
 - **PO-token helper built into the Linux releases**: McHub now starts the helper by itself on servers with Node.js 22.13 or newer, so there is nothing to install or configure. It gives YouTube playback one more fallback, up to 360p, for when the normal players fail. It runs locked down, without access to McHub's settings, database or keys. The admin panel shows whether it is running or what is missing. A `TUBE_POT_PROVIDER_URL` you already set keeps working as before, and an empty one turns the helper off. Docker Compose keeps using its own container.
+- **Rewind YouTube broadcasts**: Live streams now have a seek bar over up to four hours, show how far behind live you are, and have a **LIVE** button that takes you back. Captions work on broadcasts that have them. A broadcast that has not started yet says so and begins to play by itself.
+- **`TUBE_MEDIA_CACHE_MB`**: How much memory McHub may use for YouTube video shared between viewers, rewinds and reading ahead (`192` by default, `0` turns it off).
 
 ### Fixed
+- **YouTube live streams that stopped or never started**: Broadcasts are now played from YouTube's own segments instead of its very large playlists. Streams that used to stop after some seconds with an error keep playing, and the end of a broadcast is recognised instead of ending in an error.
+- **YouTube playback after a fault**: Network drops, sleep, expired addresses and formats a device cannot decode are now repaired in steps, keeping your position, before McHub shows an error.
+- **Joining a running YouTube watch party**: Guests who joined while the video was playing did not start, and paused the host.
 - **Subscription changes from another device**: Open YouTube pages now refresh when your subscriptions change elsewhere. The server already sent the event, but the web app never passed it on.
 - **Outages, slow downloads and crashes in the web app**: McHub keeps you signed in and retries when the server can't be reached, shows a loading screen while it downloads, and explains a crash with a Reload button.
 - **Crashes from some text, and server crashes**: Accented and non-Latin text no longer crashes McHub, and a crash in one request or background job no longer stops the server.
@@ -28,6 +33,10 @@ SQLite upgrades automatically from schema v15 to v17 (`MIN_READER_SCHEMA_VERSION
 - **`release apply` and update channels**: It follows `MCHUB_UPDATE_CHANNEL` when neither `--channel` nor `--tag` is given, and reports an invalid value instead of using Stable.
 
 ### Changed
+- **YouTube videos start sooner**: The player no longer waits for the details, comments and suggestions of the page. McHub asks YouTube for the video alone first, loads its beginning on the server while the player is still opening, and fills in the page when it arrives. Resting the pointer on a video, or pressing it, prepares it ahead of the click, and the next video in line is loaded before the current one ends.
+- **YouTube streams go through a shared cache**: Two people watching the same video or broadcast, or one person jumping back, no longer download it from YouTube again. McHub reads a little ahead, continues a broken download where it stopped, and renews expired addresses without the player noticing.
+- **Lists no longer wait for DeArrow**: With community titles on, feeds, search and channel pages appear at once and the titles follow a moment later. Reopening a search, channel, playlist or comment page within a few minutes does not ask YouTube again.
+- **Smaller and sharper**: Lists are compressed, thumbnails are sent as WebP where the browser supports it, and large cards use a sharper picture on high-density screens.
 - **Tested releases**: Releases are now published only after the built containers have been started and answered a health check.
 - **Operations guide**: It now matches the current settings, database upgrades, backups and `systemd` install.
 - **Docker image**: The image built from `Dockerfile` uses the current Debian base.

@@ -17,8 +17,8 @@ use mchub_youtube::innertube::player::{
 use mchub_youtube::innertube::search::parse_search_response;
 use mchub_youtube::jsc::JscSolution;
 use mchub_youtube::{
-    normalize_youtube_vtt, parse_youtube_atom_feed, rewrite_hls_playlist, select_formats,
-    synthesize_dash_mpd, MediaFormat, MpdTextTrack,
+    normalize_youtube_vtt, parse_youtube_atom_feed, select_formats, synthesize_dash_mpd, HlsMaster,
+    MediaFormat, MpdTextTrack,
 };
 use quick_xml::events::Event;
 use quick_xml::Reader;
@@ -506,23 +506,20 @@ fn atom_feed_entries() {
 fn hls_rewrite_and_vtt_normalization() {
     let base = Url::parse("https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1781000000/id/o-SYNTH/file/index.m3u8")
         .unwrap();
-    let rewritten = rewrite_hls_playlist(&fixture("hls_master.m3u8"), &base, |abs| {
-        abs.starts_with("https://manifest.googlevideo.com/")
-            .then(|| format!("/api/hub/tube/hls?u={}", urlencoding::encode(abs)))
-    });
-    assert!(
-        rewritten.contains("URI=\"/api/hub/tube/hls?u=https%3A%2F%2Fmanifest.googlevideo.com"),
-        "{rewritten}"
-    );
-    assert!(
-        rewritten.contains("u=https%3A%2F%2Fmanifest.googlevideo.com%2Fapi%2Fmanifest%2Fhls_variant%2Fexpire%2F1781000000%2Fid%2Fo-SYNTH%2Ffile%2Frelative%2Fitag%2F231%2Findex.m3u8"),
-        "relative URIs resolve against the playlist URL: {rewritten}"
-    );
-    assert!(!rewritten.contains("tracker.example"), "{rewritten}");
+    let master = HlsMaster::parse(&fixture("hls_master.m3u8"), &base).unwrap();
+    let ids: Vec<&str> = master.renditions.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["234", "232", "231"], "{}", master.text);
     assert_eq!(
-        rewritten.matches("#EXT-X-STREAM-INF").count(),
+        master.rendition("231").unwrap().url.as_str(),
+        "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1781000000/id/o-SYNTH/file/relative/itag/231/index.m3u8",
+        "relative URIs resolve against the playlist URL"
+    );
+    assert!(!master.text.contains("https://"), "{}", master.text);
+    assert_eq!(
+        master.text.matches("#EXT-X-STREAM-INF").count(),
         2,
-        "orphaned STREAM-INF dropped: {rewritten}"
+        "orphaned STREAM-INF dropped: {}",
+        master.text
     );
 
     let vtt = normalize_youtube_vtt(&fixture("asr_captions.vtt"));
