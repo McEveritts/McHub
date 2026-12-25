@@ -1,3 +1,5 @@
 /node_modules/
 /.data/
+/.shots/
+/checks/
 /test-results/
