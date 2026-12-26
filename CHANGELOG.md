@@ -28,6 +28,7 @@ SQLite upgrades automatically from schema v15 to v18 (`MIN_READER_SCHEMA_VERSION
 
 ### Fixed
 - **YouTube live streams that stopped or never started**: Broadcasts are now played from YouTube's own segments instead of its very large playlists. Streams that used to stop after some seconds with an error keep playing, and the end of a broadcast is recognised instead of ending in an error.
+- **Lost or outdated Music queue**: Starting a video could empty the saved Music queue while it was still loading, and a second open tab could put its older queue back over the newer one. A video now saves the queue only when it really paused a song or a change was still unsaved, and McHub no longer sends the queue at all while Music is off.
 - **YouTube playback after a fault**: Network drops, sleep, expired addresses and formats a device cannot decode are now repaired in steps, keeping your position, before McHub shows an error.
 - **Joining a running YouTube watch party**: Guests who joined while the video was playing did not start, and paused the host.
 - **Videos that stop after a short time**: YouTube limits some anonymous sessions to the first part of every video, about a megabyte, and McHub kept using such a session for up to a day. It now starts a new session as soon as YouTube refuses a stream that should still work, and asks as another YouTube app if that is refused too.
