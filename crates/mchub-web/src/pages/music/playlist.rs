@@ -907,6 +907,7 @@ pub fn MusicPlaylistPageView(
     let add_source_tab = RwSignal::new("library");
     let add_search_q = RwSignal::new(String::new());
     let add_search_results = RwSignal::new(Vec::<MusicTrack>::new());
+    let add_search_err = RwSignal::new(None::<String>);
     let add_searching = RwSignal::new(false);
     let add_search_seq = StoredValue::new(0u64);
     let adding_track_ref = RwSignal::new(None::<String>);
@@ -1322,10 +1323,12 @@ pub fn MusicPlaylistPageView(
         let trimmed = query.trim().to_string();
         if trimmed.is_empty() && source == "catalogue" {
             add_searching.set(false);
+            add_search_err.set(None);
             add_search_results.set(Vec::new());
             return;
         }
         add_searching.set(true);
+        add_search_err.set(None);
         spawn_local(async move {
             TimeoutFuture::new(220).await;
             if add_search_seq.try_get_value() != Some(seq) {
@@ -1352,8 +1355,15 @@ pub fn MusicPlaylistPageView(
             };
             if add_search_seq.try_get_value() == Some(seq) {
                 let _ = add_searching.try_set(false);
-                if let Ok(list) = res {
-                    let _ = add_search_results.try_set(list);
+                match res {
+                    Ok(list) => {
+                        let _ = add_search_err.try_set(None);
+                        let _ = add_search_results.try_set(list);
+                    }
+                    Err(msg) => {
+                        let _ = add_search_err.try_set(Some(msg));
+                        let _ = add_search_results.try_set(Vec::new());
+                    }
                 }
             }
         });
@@ -2817,6 +2827,9 @@ pub fn MusicPlaylistPageView(
                                                 {move || {
                                                     if add_searching.get() {
                                                         return view! { <p class="mu-subtitle">"Searching…"</p> }.into_any();
+                                                    }
+                                                    if let Some(err) = add_search_err.get() {
+                                                        return view! { <p class="mu-subtitle" role="alert">{err}</p> }.into_any();
                                                     }
                                                     let list = add_search_results.get();
                                                     if list.is_empty() {
