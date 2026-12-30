@@ -728,6 +728,8 @@ impl MusicUiContext {
         self.load_current_track_at(true, 0, false);
         self.schedule_queue_save(false);
         self.notify_kept_manual_entries(kept_ids);
+        // Hydrate playback prefs immediately if playback starts before deferred hydration.
+        self.ensure_hydrated();
     }
 
     pub fn shuffle_play(&self, tracks: Vec<MusicTrack>, source: impl Into<String>) {
@@ -796,6 +798,8 @@ impl MusicUiContext {
         self.load_current_track_at(true, 0, false);
         self.schedule_queue_save(false);
         self.notify_kept_manual_entries(kept_ids);
+        // Hydrate playback prefs immediately if playback starts before deferred hydration.
+        self.ensure_hydrated();
     }
 
     fn notify_kept_manual_entries(&self, kept_ids: Vec<String>) {

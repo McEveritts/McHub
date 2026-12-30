@@ -98,6 +98,7 @@ impl LibrarySide {
 /// Call once in the signed-in shell.
 pub fn provide_library_side() {
     provide_context(LibrarySide::new());
+    crate::music::player_host::provide_music_stylesheet_state();
 }
 
 pub fn library_side() -> LibrarySide {

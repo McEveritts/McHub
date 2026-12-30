@@ -914,7 +914,16 @@ pub fn HomePage() -> impl IntoView {
         loading.set(true);
         load_error.set(None);
         spawn_local(async move {
-            let res = api_get::<MediaHomeResponse>("/api/hub/media/home").await;
+            let res = if seq == 1 {
+                match crate::startup::take_boot_json::<MediaHomeResponse>("/api/hub/media/home")
+                    .await
+                {
+                    crate::startup::BootPrefetch::Ready(Ok(data)) => Ok(data),
+                    _ => api_get::<MediaHomeResponse>("/api/hub/media/home").await,
+                }
+            } else {
+                api_get::<MediaHomeResponse>("/api/hub/media/home").await
+            };
             if home_seq.try_get_untracked() != Some(seq) {
                 return;
             }

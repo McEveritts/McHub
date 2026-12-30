@@ -274,3 +274,99 @@ fn offline_page_retries_with_growing_pauses_and_reloads_once_answered() {
     page.run(r#"fire("online", {})"#);
     assert_eq!(page.read("reloads"), "1");
 }
+
+#[test]
+fn boot_script_prefetches_startup_apis_and_loads_music_css_only_on_music_routes() {
+    let html = read_repo_file("index.html");
+    let script = between(&html, "<script>", "</script>");
+    let run_at = |pathname: &str, auth_ok: bool| {
+        let browser = Browser::new(&format!(
+            r#"
+            const node = () => ({{
+              attributes: {{}}, classes: [], textContent: "", listeners: {{}}, removed: false,
+              setAttribute(name, value) {{ this.attributes[name] = value; }},
+              getAttribute(name) {{ return this.attributes[name] ?? null; }},
+              get classList() {{ return {{ add: (name) => this.classes.push(name) }}; }},
+              addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+              remove() {{ this.removed = true; }},
+            }});
+            const root = node();
+            const musicMeta = node();
+            musicMeta.attributes.content = "/mchub-music-0123456789abcdef.css";
+            musicMeta.attributes["data-integrity"] = "sha384-test";
+            const appended = [];
+            globalThis.window = globalThis;
+            globalThis.document = {{
+              documentElement: root,
+              head: {{ appendChild: (el) => appended.push(el) }},
+              getElementById: () => node(),
+              querySelectorAll: () => [],
+              querySelector: (sel) => (sel.startsWith("meta") ? musicMeta : null),
+              createElement: (tag) => Object.assign(node(), {{ tag }}),
+            }};
+            const fetched = [];
+            globalThis.fetch = (url) => {{
+              fetched.push(url);
+              if (url === "/api/hub/auth/me") {{
+                return Promise.resolve({{ ok: {auth_ok}, status: {auth_status}, text: () => Promise.resolve("{{}}") }});
+              }}
+              return Promise.resolve({{ ok: true, status: 200, text: () => Promise.resolve("{{}}") }});
+            }};
+            globalThis.location = {{ origin: "https://hub.test", pathname: "{pathname}", reload: () => {{}} }};
+            globalThis.localStorage = {{ getItem: () => null }};
+            globalThis.performance = {{ now: () => 10 }};
+            globalThis.matchMedia = () => ({{ matches: false }});
+            "#,
+            auth_status = if auth_ok { 200 } else { 401 },
+        ));
+        browser.run(script);
+        browser
+    };
+
+    // Home when signed in: prefetches config, auth/me, and media/home; does NOT load Music CSS.
+    let home = run_at("/", true);
+    assert_eq!(
+        home.read("fetched.join(',')"),
+        "/api/hub/config,/api/hub/auth/me,/api/hub/media/home"
+    );
+    assert_eq!(home.read("appended.length"), "0");
+
+    // Home when signed out: does NOT prefetch media/home.
+    let signed_out = run_at("/", false);
+    assert_eq!(
+        signed_out.read("fetched.join(',')"),
+        "/api/hub/config,/api/hub/auth/me"
+    );
+
+    // Direct /music landing: synchronously injects Music stylesheet and prefetches config + auth/me.
+    let music = run_at("/music/library", true);
+    assert_eq!(music.read("appended.length"), "1");
+    assert_eq!(
+        music.read("appended[0].href"),
+        "/mchub-music-0123456789abcdef.css"
+    );
+    assert_eq!(music.read("appended[0].integrity"), "sha384-test");
+    assert_eq!(
+        music.read(r#"appended[0].attributes["data-mchub-music-css"]"#),
+        "loading"
+    );
+    music.run("appended[0].listeners.load.forEach((fn) => fn())");
+    assert_eq!(
+        music.read(r#"appended[0].attributes["data-mchub-music-css"]"#),
+        "loaded"
+    );
+    assert_eq!(
+        music.read("fetched.join(',')"),
+        "/api/hub/config,/api/hub/auth/me"
+    );
+
+    // Failed Music stylesheet load removes the <link> so Rust can retry later.
+    let music_err = run_at("/music", true);
+    assert_eq!(music_err.read("appended[0].removed"), "false");
+    music_err.run("appended[0].listeners.error.forEach((fn) => fn())");
+    assert_eq!(music_err.read("appended[0].removed"), "true");
+
+    // Sign-in page: skips startup API prefetch.
+    let login = run_at("/login", false);
+    assert_eq!(login.read("fetched.length"), "0");
+}

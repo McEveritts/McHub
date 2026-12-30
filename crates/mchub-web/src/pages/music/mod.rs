@@ -400,8 +400,14 @@ pub fn MusicPage() -> impl IntoView {
         });
     });
 
+    Effect::new(move |_| {
+        if music_allowed.get() {
+            crate::music::player_host::ensure_music_stylesheet();
+        }
+    });
+
     view! {
-        <Show when=move || music_allowed.get()>
+        <Show when=move || music_allowed.get() && crate::music::player_host::music_stylesheet_ready()>
             <div class="af-page mu-page">
                 <crate::music::components::MusicSubNav active=active_nav />
                 {move || match route.get() {
