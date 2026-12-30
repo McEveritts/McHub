@@ -3990,6 +3990,18 @@ fn raw_video_type_to_source_kind(vt: RawVideoType) -> TrackSourceKind {
     }
 }
 
+/// The row about `video_id` in its own queue: its own, or that of the song it is the other version
+/// of. Any other row is another song.
+fn row_of_video<'a>(next: &'a RawNextPage, video_id: &str) -> Option<&'a RawTrack> {
+    let row = |id: &str| next.tracks.iter().find(|t| t.video_id == id);
+    row(video_id).or_else(|| {
+        next.counterparts
+            .iter()
+            .filter(|(_, other)| other.video_id == video_id)
+            .find_map(|(primary, _)| row(primary))
+    })
+}
+
 /// Pure, testable order in which the playable audio id of a song is found:
 /// 1. Known `atv` source in `music_track_sources` (or `next` confirms ATV / ATV counterpart).
 /// 2. Album's `OLAK5uy_` audio playlist matched by position AND duration within 7 s, else by
@@ -4080,12 +4092,7 @@ pub(crate) async fn resolve_audio_with(
                 });
             }
 
-            if let Some(first) = next
-                .tracks
-                .iter()
-                .find(|t| t.video_id == orig_vid)
-                .or_else(|| next.tracks.first())
-            {
+            if let Some(first) = row_of_video(&next, &orig_vid) {
                 if first.video_id == orig_vid && first.video_type.is_audio_track() {
                     let dur = first.duration_ms.or(duration_ms);
                     return Ok(ResolvedAudio {
@@ -5175,6 +5182,64 @@ mod tests {
             r4.is_video_audio,
             "must refuse > 7s mismatch and fall back to video audio"
         );
+    }
+
+    #[tokio::test]
+    async fn a_video_missing_from_its_own_queue_is_not_taken_for_another_song() {
+        let (_dir, db, cache, _crypto) = setup_env();
+        // The queue starts with "Not Like Us", and the search would find that song.
+        let mock = MockUpstream::new(|key| {
+            if key.starts_with("next:") {
+                Ok(fixture("next_radio"))
+            } else if key.starts_with("search:") {
+                Ok(fixture("search_songs"))
+            } else {
+                Err(YouTubeError::NotFound(key.to_string()))
+            }
+        });
+        let found = resolve_audio_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(found.video_id, "OtherVideo1");
+        assert!(found.is_video_audio);
+        assert!(found.learned.iter().all(|s| s.video_id == "OtherVideo1"));
+    }
+
+    #[tokio::test]
+    async fn a_video_listed_as_the_other_version_of_a_song_is_that_song() {
+        let (_dir, db, cache, _crypto) = setup_env();
+        let row = |vid: &str| {
+            json!({ "playlistPanelVideoRenderer": {
+                "videoId": vid,
+                "title": { "runs": [{ "text": "Not Like Us" }] },
+                "longBylineText": { "runs": [{ "text": "Kendrick Lamar" }] },
+                "lengthText": { "runs": [{ "text": "4:35" }] },
+            } })
+        };
+        let wrapper = json!({ "playlistPanelVideoWrapperRenderer": {
+            "primaryRenderer": row("MainVersion"),
+            "counterpart": [{ "counterpartRenderer": row("OtherVideo1") }],
+        } });
+        let mock = MockUpstream::new(move |key| {
+            if key.starts_with("next:") {
+                let mut page = fixture("next_radio");
+                let rows = page
+                    .pointer_mut("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs/0/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents")
+                    .and_then(Value::as_array_mut)
+                    .unwrap();
+                *rows = vec![wrapper.clone()];
+                Ok(page)
+            } else if key.starts_with("search:") {
+                Ok(fixture("search_songs"))
+            } else {
+                Err(YouTubeError::NotFound(key.to_string()))
+            }
+        });
+        let found = resolve_audio_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(found.video_id, "phLb_SoPBlA");
+        assert!(!found.is_video_audio);
     }
 
     #[test]
