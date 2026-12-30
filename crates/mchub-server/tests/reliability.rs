@@ -1667,6 +1667,11 @@ async fn static_compression_caching_ready_health_auth_logout_me_and_issue_delete
         std::fs::create_dir_all(&bridges).expect("create snippets");
         std::fs::write(bridges.join("music-bridge.js"), "export const a = 1;")
             .expect("write bridge");
+        std::fs::write(
+            bridges.join("music-bridge-0123456789abcdef.js"),
+            "export const hashedBridge = true;\n".repeat(32),
+        )
+        .expect("write hashed bridge");
     })
     .await;
 
@@ -1696,6 +1701,7 @@ async fn static_compression_caching_ready_health_auth_logout_me_and_issue_delete
         "/mchub-web-0123456789abcdef.js",
         "/mchub-web-0123456789abcdef_bg.wasm",
         "/mchub-0123456789abcdef.css",
+        "/snippets/mchub-web-0123456789abcdef/js/music-bridge-0123456789abcdef.js",
     ] {
         let resp = raw
             .get(srv.url(path))

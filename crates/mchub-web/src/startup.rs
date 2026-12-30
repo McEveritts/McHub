@@ -65,9 +65,166 @@ async fn ask_until_answered<T>(
     }
 }
 
+pub(crate) enum BootPrefetch<T> {
+    Miss,
+    Canceled,
+    Ready(Result<T, ApiErr>),
+}
+
+#[cfg(target_arch = "wasm32")]
+struct AbortOnDrop(Option<web_sys::AbortController>);
+
+#[cfg(target_arch = "wasm32")]
+impl AbortOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(ctrl) = self.0.take() {
+            ctrl.abort();
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn network_err(message: &str) -> ApiErr {
+    ApiErr {
+        status: 0,
+        code: "network_error".to_string(),
+        message: message.to_string(),
+    }
+}
+
+/// Consumes an in-flight GET request started by the static boot script in `index.html` (if any).
+/// Each entry is removed on first read so retries and later navigations always hit the network.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn take_boot_json<T: DeserializeOwned>(path: &str) -> BootPrefetch<T> {
+    use mchub_models::ApiErrorResponse;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::JsValue;
+    use wasm_bindgen_futures::JsFuture;
+
+    let Some(window) = web_sys::window() else {
+        return BootPrefetch::Miss;
+    };
+    let Ok(map_val) = js_sys::Reflect::get(&window, &JsValue::from_str("__mhBootFetch")) else {
+        return BootPrefetch::Miss;
+    };
+    let Ok(map_obj) = map_val.dyn_into::<js_sys::Object>() else {
+        return BootPrefetch::Miss;
+    };
+    let key = JsValue::from_str(path);
+    let Ok(entry) = js_sys::Reflect::get(&map_obj, &key) else {
+        return BootPrefetch::Miss;
+    };
+    if !entry.is_object() {
+        return BootPrefetch::Miss;
+    }
+    let _ = js_sys::Reflect::delete_property(&map_obj, &key);
+
+    let Ok(promise_val) = js_sys::Reflect::get(&entry, &JsValue::from_str("promise")) else {
+        return BootPrefetch::Miss;
+    };
+    let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>() else {
+        return BootPrefetch::Miss;
+    };
+    let ctrl = js_sys::Reflect::get(&entry, &JsValue::from_str("ctrl"))
+        .ok()
+        .and_then(|v| v.dyn_into::<web_sys::AbortController>().ok());
+    let mut guard = AbortOnDrop(ctrl);
+
+    let Ok(res) = JsFuture::from(promise).await else {
+        guard.disarm();
+        return BootPrefetch::Ready(Err(network_err(
+            "Network request failed. Check your connection.",
+        )));
+    };
+    guard.disarm();
+
+    let is_abort = js_sys::Reflect::get(&res, &JsValue::from_str("abort"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_abort {
+        return BootPrefetch::Canceled;
+    }
+    let is_net_err = js_sys::Reflect::get(&res, &JsValue::from_str("networkError"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if is_net_err {
+        return BootPrefetch::Ready(Err(network_err(
+            "Network request failed. Check your connection.",
+        )));
+    }
+    let ok = js_sys::Reflect::get(&res, &JsValue::from_str("ok"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let status = js_sys::Reflect::get(&res, &JsValue::from_str("status"))
+        .ok()
+        .and_then(|v| v.as_f64())
+        .map(|n| n as u16)
+        .unwrap_or(0);
+    let text = js_sys::Reflect::get(&res, &JsValue::from_str("text"))
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+
+    if !ok {
+        let err = if let Ok(parsed) = serde_json::from_str::<ApiErrorResponse>(&text) {
+            ApiErr {
+                status,
+                code: parsed.code,
+                message: parsed.error,
+            }
+        } else {
+            let trimmed = text.trim();
+            let fallback = if !trimmed.is_empty()
+                && !trimmed.starts_with('<')
+                && !trimmed.starts_with('{')
+                && !trimmed.starts_with('[')
+                && trimmed.len() <= 240
+            {
+                trimmed.to_string()
+            } else {
+                format!("Something went wrong ({status}). Try again.")
+            };
+            ApiErr {
+                status,
+                code: format!("http_{status}"),
+                message: fallback,
+            }
+        };
+        return BootPrefetch::Ready(Err(err));
+    }
+
+    let decoded = serde_json::from_str::<T>(&text).map_err(|err| ApiErr {
+        status,
+        code: "decode_error".to_string(),
+        message: format!("Failed to parse server response: {err}"),
+    });
+    BootPrefetch::Ready(decoded)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) async fn take_boot_json<T: DeserializeOwned>(_path: &str) -> BootPrefetch<T> {
+    BootPrefetch::Miss
+}
+
 async fn get_in_time<T: DeserializeOwned>(path: &str) -> Result<T, ApiErr> {
     let canceler = RequestCanceler::new();
-    let request = pin!(api::get_json_cancellable(path, &canceler));
+    let request = pin!(async {
+        match take_boot_json::<T>(path).await {
+            BootPrefetch::Ready(result) => Some(result),
+            BootPrefetch::Canceled => None,
+            BootPrefetch::Miss => api::get_json_cancellable(path, &canceler).await,
+        }
+    });
     match select(request, TimeoutFuture::new(REQUEST_TIMEOUT_MS)).await {
         Either::Left((Some(result), _)) => result,
         _ => {
@@ -191,7 +348,16 @@ pub(crate) fn begin(ctx: AppContext) {
             }
         }
         ctx.auth_loading.set(false);
-        ctx.hydrate_hub_chrome();
+        // Yield briefly so the active page mounts and paints before the five background chrome
+        // requests compete for connections and main-thread work.
+        TimeoutFuture::new(80).await;
+        if ctx
+            .session
+            .try_with_untracked(Option::is_some)
+            .unwrap_or(false)
+        {
+            ctx.hydrate_hub_chrome();
+        }
     });
 }
 

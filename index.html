@@ -42,6 +42,74 @@
         // Already slow: show the loading screen at once instead of after its usual delay.
         if (performance.now() > 300) root.setAttribute("data-slow-start", "");
 
+        // Load the split Music stylesheet synchronously when landing directly on `/music*`.
+        var pathname = typeof location.pathname === "string" ? location.pathname : "";
+        if (
+          typeof document.querySelector === "function" &&
+          (pathname === "/music" || pathname.startsWith("/music/"))
+        ) {
+          var meta = document.querySelector('meta[name="mchub-music-css"]');
+          var href = meta && meta.getAttribute("content");
+          if (href && !document.querySelector("link[data-mchub-music-css]")) {
+            var link = document.createElement("link");
+            link.rel = "stylesheet";
+            link.href = href;
+            link.crossOrigin = "anonymous";
+            link.setAttribute("data-mchub-music-css", "1");
+            var sri = meta.getAttribute("data-integrity");
+            if (sri) link.integrity = sri;
+            if (document.head) document.head.appendChild(link);
+          }
+        }
+
+        // Start the initial session/config requests (and Home data on `/`) in parallel with WASM
+        // download and compilation. Promises never reject so offline starts go through startup.rs.
+        if (
+          typeof window === "object" &&
+          window &&
+          pathname &&
+          pathname !== "/login" &&
+          !pathname.startsWith("/login/") &&
+          typeof fetch === "function"
+        ) {
+          var bootFetch = (window.__mhBootFetch = {});
+          var startFetch = function (url) {
+            var ctrl = typeof AbortController === "function" ? new AbortController() : null;
+            var opts = {
+              credentials: "include",
+              cache: "no-store",
+              headers: { Accept: "application/json" },
+            };
+            if (ctrl) opts.signal = ctrl.signal;
+            var entry = {
+              ctrl: ctrl,
+              promise: fetch(url, opts)
+                .then(function (resp) {
+                  return resp.text().then(function (text) {
+                    return { ok: resp.ok, status: resp.status, text: text };
+                  });
+                })
+                .catch(function (err) {
+                  return {
+                    networkError: true,
+                    abort: Boolean(err && err.name === "AbortError"),
+                  };
+                }),
+            };
+            bootFetch[url] = entry;
+            return entry;
+          };
+          startFetch("/api/hub/config");
+          var authEntry = startFetch("/api/hub/auth/me");
+          if (pathname === "/") {
+            authEntry.promise.then(function (res) {
+              if (res && res.ok && location.pathname === "/" && !bootFetch["/api/hub/media/home"]) {
+                startFetch("/api/hub/media/home");
+              }
+            });
+          }
+        }
+
         // Until the app runs, any script error means it will not start. Of the files that can fail
         // to load, only the app's own module matters; the page works without a font or an icon.
         function onError(event) {

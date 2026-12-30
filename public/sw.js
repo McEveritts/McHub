@@ -13,6 +13,8 @@ const MAX_VENDOR_ENTRIES = 24;
 
 const HASHED_ASSET_RE =
   /^\/[^/]+-[0-9a-f]{16,64}(?:_bg\.wasm|\.(?:js|wasm|css))$/i;
+const HASHED_SNIPPET_RE =
+  /^\/snippets\/[^/]+\/js\/[^/]+-[0-9a-f]{16,64}\.(?:js|mjs)$/i;
 const FONT_ASSET_RE = /^\/fonts\/[^/]+\.woff2$/i;
 const VENDOR_ASSET_RE = /^\/player\/vendor\/.+\.(?:mjs|js|wasm|woff2)$/i;
 const ORIGIN_API_PREFIX = `${self.location.origin}/api/`;
@@ -306,7 +308,7 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (!url.search && HASHED_ASSET_RE.test(p)) {
+  if (!url.search && (HASHED_ASSET_RE.test(p) || HASHED_SNIPPET_RE.test(p))) {
     event.respondWith(handleCacheFirst(event, req, p, ASSET_CACHE, MAX_ASSET_ENTRIES));
     return;
   }

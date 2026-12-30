@@ -8,9 +8,11 @@
 
 use gloo_events::{EventListener, EventListenerOptions};
 use gloo_timers::callback::Interval;
+use gloo_timers::future::TimeoutFuture;
 use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
+use wasm_bindgen_futures::spawn_local;
 
 use crate::api::event_within;
 use crate::icons::{Icon, IconName};
@@ -270,9 +272,137 @@ fn handle_music_shortcut(
     }
 }
 
+/// Appends the split Music stylesheet (`<meta name="mchub-music-css">`) once when Music is first
+/// needed (direct `/music*` loads already inject it synchronously in the boot script).
+pub(crate) fn ensure_music_stylesheet() {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+            return;
+        };
+        if doc
+            .query_selector("link[data-mchub-music-css]")
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            return;
+        }
+        let Some(meta) = doc
+            .query_selector(r#"meta[name="mchub-music-css"]"#)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let Some(href) = meta.get_attribute("content").filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Ok(link) = doc.create_element("link") else {
+            return;
+        };
+        let _ = link.set_attribute("rel", "stylesheet");
+        let _ = link.set_attribute("href", &href);
+        let _ = link.set_attribute("crossorigin", "anonymous");
+        let _ = link.set_attribute("data-mchub-music-css", "1");
+        if let Some(sri) = meta
+            .get_attribute("data-integrity")
+            .filter(|s| !s.is_empty())
+        {
+            let _ = link.set_attribute("integrity", &sri);
+        }
+        if let Some(head) = doc.head() {
+            let _ = head.append_child(&link);
+        }
+    }
+}
+
+/// Lightweight startup gate for `<MusicPlayerHostActive/>`.
+///
+/// People who have Music disabled never mount audio decks, listeners, sheets, or fetch Music CSS.
+/// People with Music enabled who open a non-Music page (e.g. `/`) skip Music DOM/engine setup and
+/// defer saved-queue hydration until after the initial page has rendered; entering `/music*` or
+/// starting playback activates the full host immediately.
 #[component]
 pub fn MusicPlayerHost() -> impl IntoView {
     let music = music_ctx().unwrap_or_else(provide_music_context);
+    let app = use_context::<AppContext>();
+
+    let music_allowed = Memo::new(move |_| {
+        app.is_none_or(|a| {
+            a.session
+                .with(|s| s.as_ref().is_some_and(|sess| sess.music.allowed))
+        })
+    });
+
+    let needs_host = Memo::new(move |_| {
+        if !music_allowed.get() {
+            return false;
+        }
+        let on_music_route = app.is_some_and(|a| a.route.get() == crate::Route::Music);
+        let has_share = app.is_some_and(|a| a.music_share.with(Option::is_some));
+        on_music_route
+            || has_share
+            || music.mode.get() != MusicPlayerMode::Off
+            || music.now_playing_open.get()
+            || music.credits_track.with(Option::is_some)
+            || music.add_to_playlist.with(Option::is_some)
+            || music.audio_settings_open.get()
+            || music.remote_handoff.with(Option::is_some)
+            || music.party.with(Option::is_some)
+            || music.party_play_prompt.with(Option::is_some)
+    });
+
+    let activated = RwSignal::new(false);
+    Effect::new(move |_| {
+        if !music_allowed.get() {
+            activated.set(false);
+        } else if needs_host.get() {
+            ensure_music_stylesheet();
+            if !activated.get_untracked() {
+                activated.set(true);
+            }
+        }
+    });
+
+    // Hydrate Music prefs & saved queue immediately when Music is active, or defer until after the
+    // initial non-Music page has rendered so Music requests never contend with startup.
+    let deferred_scheduled = StoredValue::new(false);
+    if let Some(app) = app {
+        Effect::new(move |_| {
+            if !music_allowed.get() {
+                let _ = deferred_scheduled.try_set_value(false);
+                return;
+            }
+            if activated.get() {
+                music.ensure_hydrated();
+                return;
+            }
+            if !deferred_scheduled.try_get_value().unwrap_or(false) {
+                let _ = deferred_scheduled.try_set_value(true);
+                spawn_local(async move {
+                    TimeoutFuture::new(4_000).await;
+                    let still_allowed = app
+                        .session
+                        .try_with_untracked(|s| s.as_ref().is_some_and(|sess| sess.music.allowed))
+                        .unwrap_or(false);
+                    if still_allowed {
+                        music.ensure_hydrated();
+                    }
+                });
+            }
+        });
+    }
+
+    view! {
+        <Show when=move || music_allowed.get() && activated.get()>
+            <MusicPlayerHostActive music=music />
+        </Show>
+    }
+}
+
+#[component]
+fn MusicPlayerHostActive(music: MusicUiContext) -> impl IntoView {
     let app = use_context::<AppContext>();
     let is_ios = music.is_apple_mobile;
 
@@ -289,18 +419,6 @@ pub fn MusicPlayerHost() -> impl IntoView {
             music.pause_from_arbiter();
         });
         arbiter_guard.set_value(Some(guard));
-    }
-
-    // Hydrate Music prefs & saved queue once the user has Music access.
-    if let Some(app) = app {
-        Effect::new(move |_| {
-            let allowed = app
-                .session
-                .with(|s| s.as_ref().is_some_and(|sess| sess.music.allowed));
-            if allowed {
-                music.ensure_hydrated();
-            }
-        });
     }
 
     // Catch up on changes made elsewhere while the live connection was down.

@@ -649,15 +649,17 @@ async fn try_serve_contained_file(
                 ) if a == "player" && b == "vendor"
             )
         });
-    // `/snippets/<crate>-<hash>/js/*.js` are the JavaScript bridges. The hash is made from the crate
-    // name and version, not from the content, while `index.html` pins the content with `integrity`.
-    // A copy kept for even a minute therefore stops the app from starting after an update that
-    // changes a bridge without a new version number, so browsers must ask every time (304).
-    let is_bridge = canonical_file
+    // `/snippets/<crate>-<hash>/js/*.js` are the JavaScript bridges. The folder hash is made from
+    // the crate name and version, not from the content. `scripts/finalize_dist.py` appends a
+    // content hash to each bridge filename so browsers can cache it as immutable; any unhashed
+    // bridge file must still revalidate every time (`no-cache`) so an update cannot serve a stale
+    // copy.
+    let is_unhashed_bridge = canonical_file
         .strip_prefix(canonical_dist)
-        .is_ok_and(|rel| rel.starts_with("snippets"));
+        .is_ok_and(|rel| rel.starts_with("snippets"))
+        && !is_trunk_hashed_asset(file_name);
     let is_no_cache_asset =
-        is_html || is_sw || is_manifest || is_bridge || file_name == "pwa-register.js";
+        is_html || is_sw || is_manifest || is_unhashed_bridge || file_name == "pwa-register.js";
     let is_compressible = is_compressible_extension(ext.as_deref());
 
     let cache_control = if is_no_cache_asset {
