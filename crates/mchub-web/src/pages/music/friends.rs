@@ -60,20 +60,34 @@ pub fn MusicFriendsPage() -> impl IntoView {
     let sharing_on =
         Memo::new(move |_| music.is_some_and(|m| m.prefs.with(|env| env.prefs.share_listening)));
 
+    let activity_seq = StoredValue::new(0u64);
+    let collab_seq = StoredValue::new(0u64);
+
     // Load Friends activity & weekly Friends Mix; automatically refresh on live WS activity_revision.
     Effect::new(move |_| {
         reload.track();
         if let Some(m) = music {
             m.activity_revision.track();
         }
+        let seq = activity_seq
+            .try_update_value(|n| {
+                *n = n.wrapping_add(1);
+                *n
+            })
+            .unwrap_or(1);
         spawn_local(async move {
             let res = api_get::<Vec<MusicFriendActivity>>("/api/hub/music/friends/activity")
                 .await
                 .map_err(|e| e.message);
+            if activity_seq.try_get_value() != Some(seq) {
+                return;
+            }
             let _ = activity.try_set(Some(res));
 
             if let Ok(pl) = api_get::<MusicPlaylistPage>("/api/hub/music/friends/playlist").await {
-                let _ = playlist.try_set(Some(pl));
+                if activity_seq.try_get_value() == Some(seq) {
+                    let _ = playlist.try_set(Some(pl));
+                }
             }
         });
     });
@@ -85,14 +99,26 @@ pub fn MusicFriendsPage() -> impl IntoView {
             m.playlist_revision.track();
             m.library_revision.track();
         }
+        let seq = collab_seq
+            .try_update_value(|n| {
+                *n = n.wrapping_add(1);
+                *n
+            })
+            .unwrap_or(1);
         spawn_local(async move {
             match api_get::<Vec<MusicPlaylistSummary>>("/api/hub/music/playlists").await {
                 Ok(list) => {
+                    if collab_seq.try_get_value() != Some(seq) {
+                        return;
+                    }
                     let collabs = list.into_iter().filter(|p| p.collaborative).collect();
                     let _ = collab_playlists.try_set(Some(Ok(collabs)));
                 }
                 // A list that is already on the page stays there.
                 Err(e) => {
+                    if collab_seq.try_get_value() != Some(seq) {
+                        return;
+                    }
                     let _ = collab_playlists.try_update(|cur| {
                         if !matches!(cur, Some(Ok(_))) {
                             *cur = Some(Err(e.message));

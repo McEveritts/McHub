@@ -1859,6 +1859,7 @@ pub fn MusicPlaylistPageView(
         if !from_scroll {
             let _ = auto_load_halted.try_set(false);
         }
+        let gen = fetch_gen.try_get_value();
         let _ = loading_more.try_set(true);
         spawn_local(async move {
             let url = format!(
@@ -1866,7 +1867,12 @@ pub fn MusicPlaylistPageView(
                 encode_uri_component(&pid),
                 encode_uri_component(&cur)
             );
-            match api_get::<MusicPlaylistPage>(&url).await {
+            let res = api_get::<MusicPlaylistPage>(&url).await;
+            if fetch_gen.try_get_value() != gen {
+                let _ = loading_more.try_set(false);
+                return;
+            }
+            match res {
                 Ok(next) => {
                     let is_local_reply =
                         next.playlist.source != MusicPlaylistSource::Ytm && is_local_route;
