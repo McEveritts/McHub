@@ -907,6 +907,7 @@ pub fn MusicPlaylistPageView(
     let add_source_tab = RwSignal::new("library");
     let add_search_q = RwSignal::new(String::new());
     let add_search_results = RwSignal::new(Vec::<MusicTrack>::new());
+    let add_search_err = RwSignal::new(None::<String>);
     let add_searching = RwSignal::new(false);
     let add_search_seq = StoredValue::new(0u64);
     let adding_track_ref = RwSignal::new(None::<String>);
@@ -1322,10 +1323,12 @@ pub fn MusicPlaylistPageView(
         let trimmed = query.trim().to_string();
         if trimmed.is_empty() && source == "catalogue" {
             add_searching.set(false);
+            add_search_err.set(None);
             add_search_results.set(Vec::new());
             return;
         }
         add_searching.set(true);
+        add_search_err.set(None);
         spawn_local(async move {
             TimeoutFuture::new(220).await;
             if add_search_seq.try_get_value() != Some(seq) {
@@ -1352,8 +1355,15 @@ pub fn MusicPlaylistPageView(
             };
             if add_search_seq.try_get_value() == Some(seq) {
                 let _ = add_searching.try_set(false);
-                if let Ok(list) = res {
-                    let _ = add_search_results.try_set(list);
+                match res {
+                    Ok(list) => {
+                        let _ = add_search_err.try_set(None);
+                        let _ = add_search_results.try_set(list);
+                    }
+                    Err(msg) => {
+                        let _ = add_search_err.try_set(Some(msg));
+                        let _ = add_search_results.try_set(Vec::new());
+                    }
                 }
             }
         });
@@ -1448,8 +1458,8 @@ pub fn MusicPlaylistPageView(
                             "Playlist changed in another session. Refreshed and reapplied your order.",
                         );
                     } else if matches!(intent, ReorderIntent::CommitSort { .. }) {
-                        sort_field.set(PlaylistSortField::Custom);
-                        sort_dir.set(SortDir::Asc);
+                        let _ = sort_field.try_set(PlaylistSortField::Custom);
+                        let _ = sort_dir.try_set(SortDir::Asc);
                         app.show_toast("ok", "Saved new playlist order.");
                     }
                 }
@@ -1457,7 +1467,7 @@ pub fn MusicPlaylistPageView(
                     let _ = reordering.try_set(false);
                     let _ = pl_rev_gate.try_update_value(|g| g.finish_local_partial_mutation(None));
                     app.show_toast("bad", &msg);
-                    reload.update(|v| *v += 1);
+                    let _ = reload.try_update(|v| *v += 1);
                 }
             }
         });
@@ -1687,7 +1697,7 @@ pub fn MusicPlaylistPageView(
                 Err(e) => {
                     let _ = pl_rev_gate.try_update_value(|g| g.finish_local_partial_mutation(None));
                     app.show_toast("bad", &e.message);
-                    reload.update(|v| *v += 1);
+                    let _ = reload.try_update(|v| *v += 1);
                 }
             }
         });
@@ -1859,6 +1869,7 @@ pub fn MusicPlaylistPageView(
         if !from_scroll {
             let _ = auto_load_halted.try_set(false);
         }
+        let gen = fetch_gen.try_get_value();
         let _ = loading_more.try_set(true);
         spawn_local(async move {
             let url = format!(
@@ -1866,7 +1877,12 @@ pub fn MusicPlaylistPageView(
                 encode_uri_component(&pid),
                 encode_uri_component(&cur)
             );
-            match api_get::<MusicPlaylistPage>(&url).await {
+            let res = api_get::<MusicPlaylistPage>(&url).await;
+            if fetch_gen.try_get_value() != gen {
+                let _ = loading_more.try_set(false);
+                return;
+            }
+            match res {
                 Ok(next) => {
                     let is_local_reply =
                         next.playlist.source != MusicPlaylistSource::Ytm && is_local_route;
@@ -2811,6 +2827,9 @@ pub fn MusicPlaylistPageView(
                                                 {move || {
                                                     if add_searching.get() {
                                                         return view! { <p class="mu-subtitle">"Searching…"</p> }.into_any();
+                                                    }
+                                                    if let Some(err) = add_search_err.get() {
+                                                        return view! { <p class="mu-subtitle" role="alert">{err}</p> }.into_any();
                                                     }
                                                     let list = add_search_results.get();
                                                     if list.is_empty() {

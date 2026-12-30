@@ -214,12 +214,19 @@ def _optimize_stylesheets(dist_dir: Path, html: str) -> tuple[str, bool]:
 
     raw_css = css_path.read_text(encoding="utf-8")
     split_idx = raw_css.find(MUSIC_CSS_SPLIT_MARKER)
+    already_split = bool(MUSIC_CSS_META_RE.search(html)) and any(
+        p.is_file() and not p.is_symlink() for p in dist_dir.glob("mchub-music-*.css")
+    )
     if split_idx != -1:
         core_raw = raw_css[:split_idx]
         music_raw = raw_css[split_idx:]
-    else:
+    elif already_split:
         core_raw = raw_css
         music_raw = None
+    else:
+        raise RuntimeError(
+            f"missing Music CSS split marker {MUSIC_CSS_SPLIT_MARKER!r} in {css_path}"
+        )
 
     core_bytes = (_minify_css(core_raw) + "\n").encode("utf-8")
     core_name = f"mchub-{_short_hash(core_bytes)}.css"
@@ -338,7 +345,11 @@ def main() -> int:
 
     html = index_path.read_text(encoding="utf-8")
     html, bridges_hashed = _hash_snippet_bridges(dist_dir, html)
-    html, music_css_split = _optimize_stylesheets(dist_dir, html)
+    try:
+        html, music_css_split = _optimize_stylesheets(dist_dir, html)
+    except RuntimeError as err:
+        print(f"[finalize_dist] {err}", file=sys.stderr)
+        return 1
 
     extracted = 0
 
@@ -488,6 +499,23 @@ def self_test() -> int:
         light = gzip.compress(page.read_bytes(), compresslevel=1, mtime=0)
         assert page.with_name("40.js.gz").read_bytes() == light != sidecars[page.with_name("40.js.gz")]
         assert not list(dist.rglob("*.br"))
+
+    # Verify a missing Music CSS split marker fails the build loudly instead of shipping unsplit.
+    with tempfile.TemporaryDirectory() as bad_folder:
+        bad_dist = Path(bad_folder)
+        (bad_dist / "mchub-0123456789abcdef.css").write_text(".app { color: red; }\n", encoding="utf-8")
+        (bad_dist / "index.html").write_text(
+            '<!doctype html><html><head><link rel="stylesheet" href="/mchub-0123456789abcdef.css"/></head><body></body></html>',
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [sys.executable, __file__],
+            env={**os.environ, "TRUNK_STAGING_DIR": bad_folder, "TRUNK_PROFILE": "debug"},
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode != 0, "expected missing Music CSS split marker to fail"
+        assert "missing Music CSS split marker" in res.stderr
     print("OK")
     return 0
 

@@ -317,10 +317,22 @@ fn is_song_gone(err: &ApiError) -> bool {
         // YouTube refusing the request as a whole also says 404.
         ApiError::NotFound(message) => !message.contains("HTTP 404"),
         ApiError::Custom { code, message, .. } => {
-            *code == "tube_not_playable" && !looks_like_region_block(message)
+            *code == "tube_not_playable"
+                && !looks_like_region_block(message)
+                && !is_plain_sign_in_request(message)
         }
         _ => false,
     }
+}
+
+/// True if YouTube only asked to sign in, as it does with a limited session whatever the video is.
+/// For a private, members-only or age-restricted video it names that reason.
+fn is_plain_sign_in_request(message: &str) -> bool {
+    let message = message.to_lowercase();
+    message.contains("(login_required)")
+        && !["your age", "private", "member"]
+            .iter()
+            .any(|reason| message.contains(reason))
 }
 
 /// Answers a play that failed. A song that is gone is marked for everyone, which offers Find
@@ -1319,6 +1331,29 @@ mod tests {
             expires_at: Utc.timestamp_opt(exp, 0).single().unwrap(),
             from_cache: false,
         }
+    }
+
+    #[test]
+    fn a_request_to_sign_in_does_not_mean_that_the_song_is_gone() {
+        let gone = |status: &str, reason: &str| {
+            is_song_gone(&crate::tube::proxy::map_yt_error(
+                mchub_youtube::YouTubeError::Playability {
+                    status: status.into(),
+                    reason: reason.into(),
+                },
+            ))
+        };
+        // What a limited session is told, whatever the video is.
+        assert!(!gone("LOGIN_REQUIRED", "Please sign in"));
+        assert!(!gone("LOGIN_REQUIRED", "unknown reason"));
+        // These are about the video.
+        assert!(gone("LOGIN_REQUIRED", "Sign in to confirm your age"));
+        assert!(gone("LOGIN_REQUIRED", "This video is private"));
+        assert!(gone("UNPLAYABLE", "Video unavailable"));
+        assert!(!gone(
+            "UNPLAYABLE",
+            "The uploader has not made this video available in your country"
+        ));
     }
 
     #[tokio::test]

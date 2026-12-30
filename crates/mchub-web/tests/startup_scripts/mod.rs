@@ -283,11 +283,12 @@ fn boot_script_prefetches_startup_apis_and_loads_music_css_only_on_music_routes(
         let browser = Browser::new(&format!(
             r#"
             const node = () => ({{
-              attributes: {{}}, classes: [], textContent: "",
+              attributes: {{}}, classes: [], textContent: "", listeners: {{}}, removed: false,
               setAttribute(name, value) {{ this.attributes[name] = value; }},
               getAttribute(name) {{ return this.attributes[name] ?? null; }},
               get classList() {{ return {{ add: (name) => this.classes.push(name) }}; }},
-              addEventListener() {{}},
+              addEventListener(type, fn) {{ (this.listeners[type] ||= []).push(fn); }},
+              remove() {{ this.removed = true; }},
             }});
             const root = node();
             const musicMeta = node();
@@ -346,9 +347,24 @@ fn boot_script_prefetches_startup_apis_and_loads_music_css_only_on_music_routes(
     );
     assert_eq!(music.read("appended[0].integrity"), "sha384-test");
     assert_eq!(
+        music.read(r#"appended[0].attributes["data-mchub-music-css"]"#),
+        "loading"
+    );
+    music.run("appended[0].listeners.load.forEach((fn) => fn())");
+    assert_eq!(
+        music.read(r#"appended[0].attributes["data-mchub-music-css"]"#),
+        "loaded"
+    );
+    assert_eq!(
         music.read("fetched.join(',')"),
         "/api/hub/config,/api/hub/auth/me"
     );
+
+    // Failed Music stylesheet load removes the <link> so Rust can retry later.
+    let music_err = run_at("/music", true);
+    assert_eq!(music_err.read("appended[0].removed"), "false");
+    music_err.run("appended[0].listeners.error.forEach((fn) => fn())");
+    assert_eq!(music_err.read("appended[0].removed"), "true");
 
     // Sign-in page: skips startup API prefetch.
     let login = run_at("/login", false);

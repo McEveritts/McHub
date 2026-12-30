@@ -55,9 +55,15 @@
             link.rel = "stylesheet";
             link.href = href;
             link.crossOrigin = "anonymous";
-            link.setAttribute("data-mchub-music-css", "1");
+            link.setAttribute("data-mchub-music-css", "loading");
             var sri = meta.getAttribute("data-integrity");
             if (sri) link.integrity = sri;
+            link.addEventListener("load", function () {
+              link.setAttribute("data-mchub-music-css", "loaded");
+            });
+            link.addEventListener("error", function () {
+              if (typeof link.remove === "function") link.remove();
+            });
             if (document.head) document.head.appendChild(link);
           }
         }
