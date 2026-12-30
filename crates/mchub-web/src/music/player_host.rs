@@ -111,15 +111,80 @@ fn any_foreign_modal_open() -> bool {
         .is_some()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MusicEscapeTarget {
+    None,
+    /// `MusicAddToPlaylistSheet` checks its own busy state before closing; never dismiss sheets
+    /// underneath it.
+    HandledByChildModal,
+    MusicShare,
+    AudioSettings,
+    Credits,
+    PartyPlayPrompt,
+    QueueDrawer,
+    Lyrics,
+    NowPlaying,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_music_escape_target(
+    add_to_playlist_open: bool,
+    share_open: bool,
+    audio_settings_open: bool,
+    credits_open: bool,
+    party_prompt_open: bool,
+    queue_drawer_open: bool,
+    lyrics_open: bool,
+    now_playing_open: bool,
+) -> MusicEscapeTarget {
+    if add_to_playlist_open {
+        MusicEscapeTarget::HandledByChildModal
+    } else if share_open {
+        MusicEscapeTarget::MusicShare
+    } else if audio_settings_open {
+        MusicEscapeTarget::AudioSettings
+    } else if credits_open {
+        MusicEscapeTarget::Credits
+    } else if party_prompt_open {
+        MusicEscapeTarget::PartyPlayPrompt
+    } else if queue_drawer_open {
+        MusicEscapeTarget::QueueDrawer
+    } else if lyrics_open {
+        MusicEscapeTarget::Lyrics
+    } else if now_playing_open {
+        MusicEscapeTarget::NowPlaying
+    } else {
+        MusicEscapeTarget::None
+    }
+}
+
+fn allow_escape_over_editable(
+    music_modal_open: bool,
+    queue_drawer_open: bool,
+    lyrics_open: bool,
+    now_playing_open: bool,
+) -> bool {
+    music_modal_open || queue_drawer_open || lyrics_open || now_playing_open
+}
+
 fn handle_music_shortcut(
     music: MusicUiContext,
     app: Option<AppContext>,
     tube: Option<TubeUiContext>,
     ev: &web_sys::KeyboardEvent,
 ) {
-    if music.mode.get_untracked() == MusicPlayerMode::Off
-        && music.party_play_prompt.with_untracked(Option::is_none)
-        && music.credits_track.with_untracked(Option::is_none)
+    let share_open = app.is_some_and(|a| a.music_share.with_untracked(Option::is_some));
+    let audio_settings_open = music.audio_settings_open.get_untracked();
+    let credits_open = music.credits_track.with_untracked(Option::is_some);
+    let add_to_playlist_open = music.add_to_playlist.with_untracked(Option::is_some);
+    let party_prompt_open = music.party_play_prompt.with_untracked(Option::is_some);
+    let queue_drawer_open = music.queue_drawer_open.get_untracked();
+    let lyrics_open = music.lyrics_open.get_untracked();
+    let now_playing_open = music.now_playing_open.get_untracked();
+    let music_modal_open =
+        share_open || audio_settings_open || credits_open || add_to_playlist_open;
+
+    if music.mode.get_untracked() == MusicPlayerMode::Off && !party_prompt_open && !music_modal_open
     {
         return;
     }
@@ -138,13 +203,20 @@ fn handle_music_shortcut(
     }
     let key = ev.key();
     let is_media_key = audio::is_media_shortcut_key(&key);
+    let is_escape = key == "Escape";
     if !is_media_key {
         let tube_theater = tube.is_some_and(|t| t.mode.get_untracked() == TubePlayerMode::Theater);
+        let escape_over_editable = is_escape
+            && allow_escape_over_editable(
+                music_modal_open,
+                queue_drawer_open,
+                lyrics_open,
+                now_playing_open,
+            );
         if tube_theater
             || event_within(ev, ".mh-tube-host")
-            || music.credits_track.with_untracked(Option::is_some)
-            || music.add_to_playlist.with_untracked(Option::is_some)
-            || is_editable_target(ev)
+            || (!is_escape && music_modal_open)
+            || (!escape_over_editable && is_editable_target(ev))
         {
             return;
         }
@@ -192,21 +264,47 @@ fn handle_music_shortcut(
 
     match shortcut {
         MusicShortcut::Escape => {
-            if music.party_play_prompt.with_untracked(Option::is_some) {
-                music.dismiss_party_play_prompt();
-                ev.prevent_default();
-            } else if music.credits_track.with_untracked(Option::is_some) {
-                music.credits_track.set(None);
-                ev.prevent_default();
-            } else if music.queue_drawer_open.get_untracked() {
-                music.queue_drawer_open.set(false);
-                ev.prevent_default();
-            } else if music.lyrics_open.get_untracked() {
-                music.lyrics_open.set(false);
-                ev.prevent_default();
-            } else if music.now_playing_open.get_untracked() {
-                music.close_now_playing();
-                ev.prevent_default();
+            match resolve_music_escape_target(
+                add_to_playlist_open,
+                share_open,
+                audio_settings_open,
+                credits_open,
+                party_prompt_open,
+                queue_drawer_open,
+                lyrics_open,
+                now_playing_open,
+            ) {
+                MusicEscapeTarget::None | MusicEscapeTarget::HandledByChildModal => {}
+                MusicEscapeTarget::MusicShare => {
+                    if let Some(a) = app {
+                        a.music_share.set(None);
+                    }
+                    ev.prevent_default();
+                }
+                MusicEscapeTarget::AudioSettings => {
+                    music.audio_settings_open.set(false);
+                    ev.prevent_default();
+                }
+                MusicEscapeTarget::Credits => {
+                    music.credits_track.set(None);
+                    ev.prevent_default();
+                }
+                MusicEscapeTarget::PartyPlayPrompt => {
+                    music.dismiss_party_play_prompt();
+                    ev.prevent_default();
+                }
+                MusicEscapeTarget::QueueDrawer => {
+                    music.queue_drawer_open.set(false);
+                    ev.prevent_default();
+                }
+                MusicEscapeTarget::Lyrics => {
+                    music.lyrics_open.set(false);
+                    ev.prevent_default();
+                }
+                MusicEscapeTarget::NowPlaying => {
+                    music.close_now_playing();
+                    ev.prevent_default();
+                }
             }
         }
         MusicShortcut::TogglePlay => {
@@ -291,15 +389,22 @@ pub fn MusicPlayerHost() -> impl IntoView {
         arbiter_guard.set_value(Some(guard));
     }
 
-    // Hydrate Music prefs & saved queue once the user has Music access.
+    // Hydrate Music prefs & saved queue once the user has Music access; clear cached sidebar
+    // state if Music access is revoked on the same shell.
     if let Some(app) = app {
-        Effect::new(move |_| {
+        let side = use_context::<crate::music::library_side::LibrarySide>();
+        Effect::new(move |was_allowed: Option<bool>| {
             let allowed = app
                 .session
                 .with(|s| s.as_ref().is_some_and(|sess| sess.music.allowed));
             if allowed {
                 music.ensure_hydrated();
+            } else if was_allowed == Some(true) {
+                if let Some(side) = side {
+                    side.clear();
+                }
             }
+            allowed
         });
     }
 
@@ -607,5 +712,51 @@ pub fn MusicPlayerHost() -> impl IntoView {
             <MusicAudioSettingsSheet />
             <PartyReconnect />
         </div>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_closes_topmost_music_modal_before_now_playing() {
+        assert_eq!(
+            resolve_music_escape_target(true, true, true, true, true, true, true, true),
+            MusicEscapeTarget::HandledByChildModal
+        );
+        assert_eq!(
+            resolve_music_escape_target(false, true, true, true, false, false, false, true),
+            MusicEscapeTarget::MusicShare
+        );
+        assert_eq!(
+            resolve_music_escape_target(false, false, true, true, false, false, false, true),
+            MusicEscapeTarget::AudioSettings
+        );
+        assert_eq!(
+            resolve_music_escape_target(false, false, false, true, false, false, false, true),
+            MusicEscapeTarget::Credits
+        );
+        assert_eq!(
+            resolve_music_escape_target(false, false, false, false, false, true, false, true),
+            MusicEscapeTarget::QueueDrawer
+        );
+        assert_eq!(
+            resolve_music_escape_target(false, false, false, false, false, false, false, true),
+            MusicEscapeTarget::NowPlaying
+        );
+        assert_eq!(
+            resolve_music_escape_target(false, false, false, false, false, false, false, false),
+            MusicEscapeTarget::None
+        );
+    }
+
+    #[test]
+    fn escape_from_editable_field_requires_open_music_modal_or_sheet() {
+        assert!(!allow_escape_over_editable(false, false, false, false));
+        assert!(allow_escape_over_editable(true, false, false, false));
+        assert!(allow_escape_over_editable(false, true, false, false));
+        assert!(allow_escape_over_editable(false, false, true, false));
+        assert!(allow_escape_over_editable(false, false, false, true));
     }
 }

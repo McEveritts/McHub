@@ -1721,7 +1721,13 @@ pub fn TrackMenu(
                                                 on:click=move |ev| {
                                                     ev.stop_propagation();
                                                     close_menu();
-                                                    navigate_from_menu(&app, &format!("/watch?v={vid}"));
+                                                    navigate_from_menu(
+                                                        &app,
+                                                        &format!(
+                                                            "/watch?v={}",
+                                                            encode_uri_component(&vid)
+                                                        ),
+                                                    );
                                                 }
                                             >
                                                 <Icon name=IconName::Video class="af-icon--sm" />

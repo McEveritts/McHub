@@ -2401,17 +2401,25 @@ fn SongsLibraryView(
         start_local_mutation();
         spawn_local(async move {
             let mut ok_cnt = 0usize;
+            let mut first_err: Option<String> = None;
             let mut removed_refs = HashSet::new();
             for t in chosen {
                 let url = format!(
                     "/api/hub/music/library/tracks/{}",
                     encode_uri_component(&t.track_ref)
                 );
-                if let Ok(val) = api_delete::<serde_json::Value>(&url).await {
-                    ok_cnt += 1;
-                    removed_refs.insert(t.track_ref.clone());
-                    let rev = val.get("revision").and_then(serde_json::Value::as_i64);
-                    let _ = rev_gate.try_update_value(|g| g.record_partial_revision(rev));
+                match api_delete::<serde_json::Value>(&url).await {
+                    Ok(val) => {
+                        ok_cnt += 1;
+                        removed_refs.insert(t.track_ref.clone());
+                        let rev = val.get("revision").and_then(serde_json::Value::as_i64);
+                        let _ = rev_gate.try_update_value(|g| g.record_partial_revision(rev));
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err.message);
+                        }
+                    }
                 }
             }
             if !removed_refs.is_empty() {
@@ -2424,14 +2432,30 @@ fn SongsLibraryView(
                 .try_update_value(LibraryRevisionGate::end_in_flight_batch)
                 .unwrap_or(false);
             let _ = bulk_busy.try_set(false);
-            let _ = selection.try_update(SelectionState::clear);
             if ok_cnt > 0 {
+                let _ = selection.try_update(SelectionState::clear);
+            }
+            if ok_cnt == n {
                 app.show_toast(
                     "ok",
                     format!(
-                        "Removed {ok_cnt} of {n} {} from Library.",
+                        "Removed {ok_cnt} {} from Library.",
                         if n == 1 { "song" } else { "songs" }
                     ),
+                );
+            } else if ok_cnt > 0 {
+                let detail = first_err.unwrap_or_else(|| "Some removals failed.".to_string());
+                app.show_toast(
+                    "warn",
+                    format!(
+                        "Removed {ok_cnt} of {n} {} from Library. {detail}",
+                        if n == 1 { "song" } else { "songs" }
+                    ),
+                );
+            } else {
+                app.show_toast(
+                    "bad",
+                    first_err.unwrap_or_else(|| "Could not remove songs from Library.".to_string()),
                 );
             }
             if needs_refresh {
