@@ -3543,3 +3543,401 @@ async fn many_new_songs_are_saved_from_the_page_and_removed_in_one_step() {
     );
     assert_eq!(load().await.items.len(), 50);
 }
+
+#[tokio::test]
+async fn adding_album_includes_songs_already_known_from_another_album_with_right_order() {
+    let srv = spawn_server(true).await;
+    let client = http();
+    let (alex_cookie, alex) = login(&srv, "alex", "demo").await;
+
+    // Fetch demo album alb_09 ("Neon Overpass") from catalogue to learn its real tracks.
+    let catalog_alb: MusicAlbumPage = client
+        .get(srv.url("/api/hub/music/albums/alb_09"))
+        .header("Cookie", &alex_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let expected_len = catalog_alb.tracks.len();
+    assert!(
+        expected_len >= 4,
+        "alb_09 must have at least 4 tracks in demo catalog"
+    );
+    let shared_same_vid_trk = catalog_alb.tracks[1].clone(); // track #2 (same video_id case)
+    let shared_diff_vid_trk = catalog_alb.tracks[2].clone(); // track #3 (different video_id case)
+
+    // Remove alb_09 from local SQLite (as if the hub has not fetched alb_09 yet),
+    // and pre-store track #2 under a single (same video_id) and track #3 under a compilation
+    // (different video_id, same recording) with Alex's favorites & plays already on them.
+    let (prior_single_tid, prior_comp_tid) = {
+        let mut conn = srv.sqlite();
+        let tx = conn.transaction().unwrap();
+        let now = now_iso();
+        tx.execute("DELETE FROM music_tracks WHERE album_id = 'alb_09'", [])
+            .unwrap();
+        tx.execute("DELETE FROM music_albums WHERE id = 'alb_09'", [])
+            .unwrap();
+
+        let mut single_in = TrackMintInput::from_track(&shared_same_vid_trk);
+        single_in.track_ref = shared_same_vid_trk
+            .video_id
+            .as_ref()
+            .map(|v| format!("yt:{v}"));
+        single_in.album = Some(mchub_models::MusicAlbumRef {
+            id: Some("alb_prior_single".to_string()),
+            name: format!("{} - Single", shared_same_vid_trk.title),
+        });
+        single_in.album_kind = Some(MusicAlbumKind::Single);
+        single_in.disc_no = Some(1);
+        single_in.track_no = Some(1);
+        let single_tid =
+            mchub_server::music::store::resolve_or_mint_track(&tx, &single_in).unwrap();
+
+        let mut comp_in = TrackMintInput::from_track(&shared_diff_vid_trk);
+        comp_in.track_ref = Some("yt:CompAltVid9".to_string());
+        comp_in.sources = vec![TrackSourceInput {
+            video_id: "CompAltVid9".to_string(),
+            kind: TrackSourceKind::Atv,
+            duration_ms: shared_diff_vid_trk.duration_ms,
+            is_primary: true,
+        }];
+        comp_in.album = Some(mchub_models::MusicAlbumRef {
+            id: Some("alb_prior_comp".to_string()),
+            name: "Hits Compilation".to_string(),
+        });
+        comp_in.album_kind = Some(MusicAlbumKind::Compilation);
+        comp_in.is_compilation = true;
+        comp_in.disc_no = Some(2);
+        comp_in.track_no = Some(9);
+        let comp_tid = mchub_server::music::store::resolve_or_mint_track(&tx, &comp_in).unwrap();
+
+        for (tid, aid, plays) in [
+            (&single_tid, "alb_prior_single", 5i64),
+            (&comp_tid, "alb_prior_comp", 9i64),
+        ] {
+            tx.execute(
+                "INSERT OR IGNORE INTO music_library_albums (user_id, album_id, added_at) VALUES (?1, ?2, ?3)",
+                params![&alex.user.id, aid, &now],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT OR IGNORE INTO music_library_tracks (user_id, track_id, added_at) VALUES (?1, ?2, ?3)",
+                params![&alex.user.id, tid, &now],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO music_track_user (user_id, track_id, favorite, play_count) VALUES (?1, ?2, 1, ?3)",
+                params![&alex.user.id, tid, plays],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        (single_tid, comp_tid)
+    };
+
+    // Now Alex adds alb_09 to their library.
+    let add_resp = client
+        .put(srv.url("/api/hub/music/library/albums/alb_09"))
+        .header("Cookie", &alex_cookie)
+        .header("Origin", &srv.origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(add_resp.status(), StatusCode::OK);
+    let added: MusicAlbumPage = add_resp.json().await.unwrap();
+
+    // Every song of alb_09 must be present, in order, with alb_09 as album and the right track_no.
+    assert_eq!(
+        added.tracks.len(),
+        expected_len,
+        "adding album must include songs already known from a single or compilation"
+    );
+    assert!(!added.complete_available);
+    assert_eq!(added.album.library_track_count, Some(expected_len as u32));
+    for (idx, trk) in added.tracks.iter().enumerate() {
+        assert_eq!(
+            trk.album.as_ref().and_then(|a| a.id.as_deref()),
+            Some("alb_09"),
+            "track {} in alb_09 view must show alb_09 as its album",
+            idx + 1
+        );
+        assert_eq!(
+            trk.track_no,
+            Some((idx + 1) as u16),
+            "track {} in alb_09 view must keep alb_09 track number",
+            idx + 1
+        );
+    }
+
+    // Both previously known songs kept their canonical trk_ id, favorite mark, and play counts.
+    assert_eq!(added.tracks[1].track_ref, prior_single_tid);
+    assert!(added.tracks[1].state.favorite);
+    assert_eq!(added.tracks[1].play_count, 5);
+
+    assert_eq!(added.tracks[2].track_ref, prior_comp_tid);
+    assert!(added.tracks[2].state.favorite);
+    assert_eq!(added.tracks[2].play_count, 9);
+
+    // And the earlier single view STILL shows its own album & track number (1)!
+    let single_page: MusicAlbumPage = client
+        .get(srv.url("/api/hub/music/library/albums/alb_prior_single"))
+        .header("Cookie", &alex_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(single_page.tracks.len(), 1);
+    assert_eq!(single_page.tracks[0].track_ref, prior_single_tid);
+    assert_eq!(
+        single_page.tracks[0]
+            .album
+            .as_ref()
+            .and_then(|a| a.id.as_deref()),
+        Some("alb_prior_single")
+    );
+    assert_eq!(single_page.tracks[0].track_no, Some(1));
+
+    // Removing the single removes it from Library -> Albums without punching a hole in alb_09!
+    let del_single = client
+        .delete(srv.url("/api/hub/music/library/albums/alb_prior_single"))
+        .header("Cookie", &alex_cookie)
+        .header("Origin", &srv.origin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_single.status(), StatusCode::OK);
+    assert_eq!(
+        client
+            .get(srv.url("/api/hub/music/library/albums/alb_prior_single"))
+            .header("Cookie", &alex_cookie)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let alb_after_single_del: MusicAlbumPage = client
+        .get(srv.url("/api/hub/music/library/albums/alb_09"))
+        .header("Cookie", &alex_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(alb_after_single_del.tracks.len(), expected_len);
+    assert_eq!(alb_after_single_del.tracks[1].track_ref, prior_single_tid);
+}
+
+#[tokio::test]
+async fn startup_automatically_repairs_preexisting_duplicate_songs_without_data_loss() {
+    // 1. Create a pre-populated SQLite database with duplicate songs before starting AppState.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    let dist_dir = temp.path().join("dist");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&dist_dir).unwrap();
+    std::fs::write(dist_dir.join("index.html"), "<!doctype html><html></html>").unwrap();
+
+    let db_path = data_dir.join("mchub.sqlite");
+    {
+        let _db = mchub_server::db::Db::open(&db_path).expect("open db");
+        let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .unwrap();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, is_admin, primary_image_tag, created_at, updated_at)
+             VALUES ('u_rep', 'repuser', 'Rep User', 0, NULL, ?1, ?1)",
+            params![&now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO music_albums (id, title, sort_title, kind, is_compilation, primary_artist, sort_artist, updated_at)
+             VALUES ('alb_r1', 'Single Release', 'single release', 'single', 0, 'Neon Tide', 'neon tide', ?1),
+                    ('alb_r2', 'Full Album', 'full album', 'album', 0, 'Neon Tide', 'neon tide', ?1)",
+            params![&now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO music_tracks (id, title, sort_title, sort_artist, album_id, disc_no, track_no, duration_ms, explicit, created_at, updated_at)
+             VALUES ('trk_dup_1', 'Starlight', 'starlight', 'neon tide', 'alb_r1', 1, 1, 200000, 0, '2026-01-01T00:00:00.000Z', ?1),
+                    ('trk_dup_2', 'Starlight (Official Music Video)', 'starlight (official music video)', 'neon tide', 'alb_r2', 1, 3, 201000, 0, '2026-01-02T00:00:00.000Z', ?1)",
+            params![&now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO music_track_artists (track_id, position, artist_id, name, role)
+             VALUES ('trk_dup_1', 0, NULL, 'Neon Tide', 'primary'),
+                    ('trk_dup_2', 0, NULL, 'Neon Tide', 'primary')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO music_track_sources (video_id, track_id, kind, duration_ms, is_primary, checked_at)
+             VALUES ('StarVid0001', 'trk_dup_1', 'atv', 200000, 1, ?1),
+                    ('StarVid0002', 'trk_dup_2', 'omv', 201000, 1, ?1)",
+            params![&now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO music_library_tracks (user_id, track_id, added_at)
+             VALUES ('u_rep', 'trk_dup_1', ?1), ('u_rep', 'trk_dup_2', ?1)",
+            params![&now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO music_track_user (user_id, track_id, favorite, rating, play_count)
+             VALUES ('u_rep', 'trk_dup_1', 1, NULL, 4), ('u_rep', 'trk_dup_2', 0, 5, 6)",
+            [],
+        )
+        .unwrap();
+    }
+
+    // 2. Starting AppState must automatically repair the duplicates on startup.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = Config::default_for_tests(addr, data_dir, dist_dir);
+    config.public_origin = Some(format!("http://{addr}"));
+    config.session_secret = Some("0123456789abcdef0123456789abcdef".to_string());
+    config.demo_mode = false;
+    config.music.enabled = true;
+
+    let _state = AppState::new(config).expect("init AppState with preexisting duplicates");
+    let conn = rusqlite::Connection::open(&db_path).expect("open raw sqlite");
+    let track_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM music_tracks", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        track_count, 1,
+        "startup repair must merge duplicates into one track"
+    );
+    let (fav, rating, plays): (i64, Option<i64>, i64) = conn
+        .query_row(
+            "SELECT favorite, rating, play_count FROM music_track_user WHERE user_id = 'u_rep'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((fav, rating, plays), (1, Some(5), 10));
+}
+
+#[tokio::test]
+async fn same_recording_across_playlist_library_and_favorites_shares_one_canonical_song() {
+    let srv = spawn_server(false).await;
+    let client = http();
+
+    let cookie = {
+        let conn = srv.sqlite();
+        let now = now_iso();
+        conn.execute(
+            "INSERT INTO users (id, username, display_name, is_admin, primary_image_tag, created_at, updated_at)
+             VALUES ('u_dedup', 'dedupuser', 'Dedup User', 0, NULL, ?1, ?1)",
+            params![&now],
+        )
+        .unwrap();
+        let token = "dedup-test-token";
+        conn.execute(
+            "INSERT INTO sessions (token_hash, user_id, jf_token_enc, jf_device_id, created_at, expires_at)
+             VALUES (?1, 'u_dedup', ?3, 'dev', ?2, '2099-01-01T00:00:00.000Z')",
+            params![
+                mchub_server::crypto::Crypto::hash_token(token),
+                &now,
+                srv.state.crypto.encrypt_str("dedup-media-token").unwrap()
+            ],
+        )
+        .unwrap();
+        format!("mchub_session={token}")
+    };
+
+    let seen_songs: Vec<mchub_youtube::music::RawTrack> = vec![
+        serde_json::from_value(json!({
+            "video_id": "SameRecAtv1",
+            "video_type": "atv",
+            "title": "Echoes in Amber",
+            "artists": [{ "id": "UCechoArtist0000000001", "name": "Glass Meridian" }],
+            "duration_ms": 214000,
+            "explicit": false,
+            "thumbnails": [{ "url": "https://lh3.googleusercontent.com/c", "width": 60, "height": 60 }],
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "video_id": "SameRecOmv2",
+            "video_type": "omv",
+            "title": "Glass Meridian - Echoes in Amber (Official Music Video)",
+            "artists": [{ "name": "Glass Meridian - Topic" }],
+            "duration_ms": 216000,
+            "explicit": false,
+            "thumbnails": [{ "url": "https://lh3.googleusercontent.com/c", "width": 60, "height": 60 }],
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "video_id": "SameRecLiv3",
+            "video_type": "omv",
+            "title": "Echoes in Amber (Live)",
+            "artists": [{ "id": "UCechoArtist0000000001", "name": "Glass Meridian" }],
+            "duration_ms": 214000,
+            "explicit": false,
+            "thumbnails": [{ "url": "https://lh3.googleusercontent.com/c", "width": 60, "height": 60 }],
+        }))
+        .unwrap(),
+    ];
+    srv.state.tube.cache.note_seen_songs(&seen_songs);
+
+    let created: MusicPlaylistSummary = client
+        .post(srv.url("/api/hub/music/playlists"))
+        .header("Cookie", &cookie)
+        .header("Origin", &srv.origin)
+        .json(&MusicCreatePlaylistRequest {
+            title: "Dedup Check".to_string(),
+            track_refs: vec![
+                "yt:SameRecAtv1".to_string(),
+                "yt:SameRecOmv2".to_string(),
+                "yt:SameRecLiv3".to_string(),
+            ],
+            ..Default::default()
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let page: MusicPlaylistPage = client
+        .get(srv.url(&format!("/api/hub/music/playlists/{}", created.id)))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 3);
+    assert_eq!(
+        page.items[0].track.track_ref, page.items[1].track.track_ref,
+        "ATV and OMV of the same recording must resolve to one canonical track_ref"
+    );
+    assert_ne!(
+        page.items[0].track.track_ref, page.items[2].track.track_ref,
+        "live recording must stay separate"
+    );
+
+    let fav_trk: MusicTrack = client
+        .put(srv.url("/api/hub/music/tracks/yt:SameRecOmv2/favorite"))
+        .header("Cookie", &cookie)
+        .header("Origin", &srv.origin)
+        .json(&MusicTrackFavoriteRequest { favorite: true })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fav_trk.track_ref, page.items[0].track.track_ref);
+    assert!(fav_trk.state.favorite);
+}

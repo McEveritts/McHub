@@ -462,7 +462,13 @@ async fn run_import_job(
             .items
             .iter()
             .take(remaining)
-            .map(|item| TrackMintInput::from_track(&item.track))
+            .map(|item| {
+                // Playlist row order is not an album track number.
+                let mut input = TrackMintInput::from_track(&item.track);
+                input.disc_no = None;
+                input.track_no = None;
+                input
+            })
             .collect();
         let truncated_skipped = page.items.len().saturating_sub(items_to_add.len()) as u32;
 

@@ -4,6 +4,7 @@
 
 pub mod admin;
 pub mod catalog;
+pub mod dedup;
 pub mod demo;
 mod demo_art;
 pub mod importer;
@@ -120,8 +121,24 @@ pub struct MusicService {
 
 impl MusicService {
     pub fn new(config: &Config, db: Db) -> Self {
+        let store = store::MusicStore::new(db);
+        if config.music.enabled && config.tube.enabled {
+            match store.repair_duplicates() {
+                Ok(report) if report.tracks_removed > 0 => {
+                    tracing::info!(
+                        groups_merged = report.groups_merged,
+                        tracks_removed = report.tracks_removed,
+                        "Repaired duplicate music tracks on startup"
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to repair duplicate music tracks on startup");
+                }
+            }
+        }
         Self {
-            store: store::MusicStore::new(db),
+            store,
             party: party::MusicPartyHub::new(),
             song_cache: song_cache::MusicSongCache::new(&config.music, &config.data_dir),
             personal: Arc::new(personal::PersonalRefreshCoordinator::new()),
