@@ -18,6 +18,15 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// radio edits, extended mixes, and skits).
 pub const RECORDING_DURATION_TOLERANCE_MS: u64 = 5_000;
 
+/// Album placement context for a recording (album ID, album title, disc/track position).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AlbumPlacement {
+    pub album_id: Option<String>,
+    pub album_title: Option<String>,
+    pub disc_no: Option<u16>,
+    pub track_no: Option<u16>,
+}
+
 /// Summary returned by [`repair_duplicate_tracks`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DuplicateRepairReport {
@@ -453,12 +462,168 @@ pub fn build_recording_identity(
     })
 }
 
+/// Extracts a canonical album-version signature when an album title names a distinct recording
+/// version (live, unplugged, acoustic, remaster, instrumental, remix, re-recorded, commentary,
+/// karaoke, demo, cover/tribute, slowed/sped-up, etc.). Plain studio albums, singles, EPs,
+/// deluxe editions, and compilations return `None` so identical studio recordings converge across
+/// them, while versioned albums stay separate from studio recordings and from other versioned
+/// albums.
+pub fn album_version_signature(album_title: &str) -> Option<String> {
+    let norm = normalize_text_tokens(album_title);
+    if norm.is_empty() {
+        return None;
+    }
+    let has_single_qualifier = norm.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "live"
+                | "unplugged"
+                | "acoustic"
+                | "stripped"
+                | "remix"
+                | "remixes"
+                | "remixed"
+                | "remaster"
+                | "remastered"
+                | "instrumental"
+                | "instrumentals"
+                | "karaoke"
+                | "acapella"
+                | "cappella"
+                | "demo"
+                | "demos"
+                | "rerecorded"
+                | "orchestral"
+                | "symphonic"
+                | "commentary"
+                | "tribute"
+                | "cover"
+                | "covers"
+                | "nightcore"
+                | "slowed"
+                | "concert"
+                | "concerts"
+                | "sessions"
+                | "bootleg"
+                | "mashup"
+                | "dub"
+                | "chopped"
+                | "screwed"
+                | "lofi"
+        )
+    });
+    let padded = format!(" {norm} ");
+    let has_phrase_qualifier = [
+        " in concert ",
+        " live lounge ",
+        " tiny desk ",
+        " bbc radio ",
+        " sped up ",
+        " re recorded ",
+        " a capella ",
+        " a cappella ",
+        " lo fi ",
+        " radio edit ",
+        " clean version ",
+        " clean edition ",
+        " edited version ",
+        " piano version ",
+        " piano versions ",
+        " guitar version ",
+        " alternate version ",
+        " taylors version ",
+        " from the vault ",
+        " club mix ",
+        " extended mix ",
+    ]
+    .iter()
+    .any(|phrase| padded.contains(phrase));
+
+    (has_single_qualifier || has_phrase_qualifier).then_some(norm)
+}
+
+/// Checks whether two tracks' album titles carry compatible version qualifiers.
+fn albums_version_compatible(a: &[AlbumPlacement], b: &[AlbumPlacement]) -> bool {
+    let a_sigs: BTreeSet<String> = a
+        .iter()
+        .filter_map(|p| p.album_title.as_deref())
+        .filter_map(album_version_signature)
+        .collect();
+    let b_sigs: BTreeSet<String> = b
+        .iter()
+        .filter_map(|p| p.album_title.as_deref())
+        .filter_map(album_version_signature)
+        .collect();
+
+    if a_sigs.is_empty() && b_sigs.is_empty() {
+        return true;
+    }
+    if a_sigs.is_empty() || b_sigs.is_empty() {
+        return false;
+    }
+    a_sigs == b_sigs
+}
+
+/// Checks whether two tracks' album placements avoid same-album track collisions.
+///
+/// - Two entries on the same album with differing known disc/track positions NEVER match.
+/// - Generic structural titles (`intro`, `outro`, `interlude`, `skit`, `untitled`, `prologue`)
+///   ONLY match when they share the exact same `album_id` AND the exact same known
+///   `(disc_no, track_no)` position.
+fn albums_placement_compatible(
+    a: &[AlbumPlacement],
+    b: &[AlbumPlacement],
+    is_generic_title: bool,
+) -> bool {
+    let mut matched_same_album_pos = false;
+    for pa in a {
+        let Some(aid_a) = pa
+            .album_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        for pb in b {
+            let Some(aid_b) = pb
+                .album_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if aid_a != aid_b {
+                continue;
+            }
+            if matches!((pa.disc_no, pb.disc_no), (Some(da), Some(db)) if da != db) {
+                return false;
+            }
+            match (pa.track_no, pb.track_no) {
+                (Some(ta), Some(tb)) => {
+                    if (pa.disc_no.unwrap_or(1), ta) != (pb.disc_no.unwrap_or(1), tb) {
+                        return false;
+                    }
+                    matched_same_album_pos = true;
+                }
+                _ if is_generic_title => return false,
+                _ => {}
+            }
+        }
+    }
+    if is_generic_title {
+        return matched_same_album_pos;
+    }
+    true
+}
+
 /// Returns true iff `a` and `b` represent the same recording under strict safety rules.
 pub fn same_recording(
     a: &RecordingIdentity,
-    a_album_id: Option<&str>,
+    a_albums: &[AlbumPlacement],
     b: &RecordingIdentity,
-    b_album_id: Option<&str>,
+    b_albums: &[AlbumPlacement],
 ) -> bool {
     if a.explicit != b.explicit {
         return false;
@@ -480,11 +645,11 @@ pub fn same_recording(
             return false;
         }
     }
-    if a.is_generic_title || b.is_generic_title {
-        match (a_album_id, b_album_id) {
-            (Some(al_a), Some(al_b)) if al_a == al_b => {}
-            _ => return false,
-        }
+    if !albums_version_compatible(a_albums, b_albums) {
+        return false;
+    }
+    if !albums_placement_compatible(a_albums, b_albums, a.is_generic_title || b.is_generic_title) {
+        return false;
     }
     true
 }
@@ -526,11 +691,131 @@ fn load_track_artists_map(
     Ok(map)
 }
 
+fn load_track_placements_map(
+    conn: &Connection,
+    track_ids: &[String],
+) -> ApiResult<HashMap<String, Vec<AlbumPlacement>>> {
+    let mut map: HashMap<String, Vec<AlbumPlacement>> = HashMap::new();
+    for chunk in track_ids.chunks(400) {
+        let ph = std::iter::repeat_n("?", chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        // Load placements from both `music_album_tracks` and `music_tracks.album_id` together
+        // with each album's title for S3/S4 checks.
+        let sql = format!(
+            "SELECT t.id, t.album_id, a.title, t.disc_no, t.track_no
+             FROM music_tracks t
+             LEFT JOIN music_albums a ON a.id = t.album_id
+             WHERE t.id IN ({ph}) AND t.album_id IS NOT NULL"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                AlbumPlacement {
+                    album_id: r.get(1)?,
+                    album_title: r.get(2)?,
+                    disc_no: r
+                        .get::<_, Option<i64>>(3)?
+                        .and_then(|v| u16::try_from(v).ok()),
+                    track_no: r
+                        .get::<_, Option<i64>>(4)?
+                        .and_then(|v| u16::try_from(v).ok()),
+                },
+            ))
+        })?;
+        for row in rows {
+            let (tid, placement) = row?;
+            let entry = map.entry(tid).or_default();
+            if !entry.contains(&placement) {
+                entry.push(placement);
+            }
+        }
+
+        let sql_mat = format!(
+            "SELECT mat.track_id, mat.album_id, a.title, mat.disc_no, mat.track_no
+             FROM music_album_tracks mat
+             LEFT JOIN music_albums a ON a.id = mat.album_id
+             WHERE mat.track_id IN ({ph})"
+        );
+        let mut stmt_mat = conn.prepare(&sql_mat)?;
+        let rows_mat = stmt_mat.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                AlbumPlacement {
+                    album_id: r.get(1)?,
+                    album_title: r.get(2)?,
+                    disc_no: r
+                        .get::<_, Option<i64>>(3)?
+                        .and_then(|v| u16::try_from(v).ok()),
+                    track_no: r
+                        .get::<_, Option<i64>>(4)?
+                        .and_then(|v| u16::try_from(v).ok()),
+                },
+            ))
+        })?;
+        for row in rows_mat {
+            let (tid, placement) = row?;
+            let entry = map.entry(tid).or_default();
+            if let Some(existing) = entry.iter_mut().find(|p| p.album_id == placement.album_id) {
+                if existing.album_title.is_none() {
+                    existing.album_title = placement.album_title;
+                }
+                if existing.disc_no.is_none() {
+                    existing.disc_no = placement.disc_no;
+                }
+                if existing.track_no.is_none() {
+                    existing.track_no = placement.track_no;
+                }
+            } else {
+                entry.push(placement);
+            }
+        }
+    }
+    Ok(map)
+}
+
+fn input_placements(
+    conn: &Connection,
+    album: Option<&mchub_models::MusicAlbumRef>,
+    disc_no: Option<u16>,
+    track_no: Option<u16>,
+) -> ApiResult<Vec<AlbumPlacement>> {
+    let Some(alb) = album else {
+        return Ok(Vec::new());
+    };
+    let aid = alb
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut title = (!alb.name.trim().is_empty()).then(|| alb.name.trim().to_string());
+    if let (None, Some(album_id)) = (title.as_ref(), aid.as_ref()) {
+        title = conn
+            .query_row(
+                "SELECT title FROM music_albums WHERE id = ?1",
+                params![album_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|t| !t.trim().is_empty());
+    }
+    if aid.is_none() && title.is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(vec![AlbumPlacement {
+        album_id: aid,
+        album_title: title,
+        disc_no,
+        track_no,
+    }])
+}
+
 #[derive(Clone, Debug)]
 struct CandidateTrackRow {
     id: String,
     title: String,
-    album_id: Option<String>,
     explicit: bool,
     duration_ms: Option<u64>,
 }
@@ -566,7 +851,7 @@ fn load_candidates_for_identity(
     for prefix in &prefixes {
         let upper = prefix_upper_bound(prefix);
         let mut stmt = conn.prepare(
-            "SELECT id, title, album_id, explicit, duration_ms
+            "SELECT id, title, explicit, duration_ms
              FROM music_tracks
              WHERE sort_title >= ?1 AND sort_title < ?2
                AND explicit = ?3
@@ -577,10 +862,9 @@ fn load_candidates_for_identity(
             Ok(CandidateTrackRow {
                 id: r.get(0)?,
                 title: r.get(1)?,
-                album_id: r.get(2)?,
-                explicit: r.get::<_, i64>(3)? != 0,
+                explicit: r.get::<_, i64>(2)? != 0,
                 duration_ms: r
-                    .get::<_, Option<i64>>(4)?
+                    .get::<_, Option<i64>>(3)?
                     .and_then(|d| u64::try_from(d).ok()),
             })
         })?;
@@ -595,7 +879,7 @@ fn load_candidates_for_identity(
     // 2. Indexed lookup by `music_track_artists.artist_id` (catches "Artist - Title" stored rows).
     if let Some(ref aid) = ident.primary_artist_id {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT t.id, t.title, t.album_id, t.explicit, t.duration_ms
+            "SELECT DISTINCT t.id, t.title, t.explicit, t.duration_ms
              FROM music_track_artists mta
              JOIN music_tracks t ON t.id = mta.track_id
              WHERE mta.artist_id = ?1
@@ -607,10 +891,9 @@ fn load_candidates_for_identity(
             Ok(CandidateTrackRow {
                 id: r.get(0)?,
                 title: r.get(1)?,
-                album_id: r.get(2)?,
-                explicit: r.get::<_, i64>(3)? != 0,
+                explicit: r.get::<_, i64>(2)? != 0,
                 duration_ms: r
-                    .get::<_, Option<i64>>(4)?
+                    .get::<_, Option<i64>>(3)?
                     .and_then(|d| u64::try_from(d).ok()),
             })
         })?;
@@ -625,10 +908,30 @@ fn load_candidates_for_identity(
     Ok(out)
 }
 
+/// Checks whether every pair in `matched` satisfies [`same_recording`].
+fn all_matched_pairwise_compatible(
+    matched: &[(String, RecordingIdentity, Vec<AlbumPlacement>)],
+) -> bool {
+    for i in 0..matched.len() {
+        for j in (i + 1)..matched.len() {
+            if !same_recording(&matched[i].1, &matched[i].2, &matched[j].1, &matched[j].2) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Finds all existing canonical `music_tracks.id`s matching `input`'s recording identity.
+///
+/// Requires every pair of matched stored candidates to be mutually compatible; if the match
+/// is ambiguous or non-transitive (e.g. an incoming song without an artist ID matching two
+/// same-named artists with different IDs, or a 205 s input bridging 200 s and 209 s rows),
+/// returns an empty list so nothing is chained or falsely merged.
 pub fn find_matching_track_ids_tx(
     tx: &Transaction<'_>,
     input: &TrackMintInput,
+    exclude_ids: &HashSet<String>,
 ) -> ApiResult<Vec<String>> {
     let Some(ident) = build_recording_identity(
         &input.title,
@@ -638,22 +941,29 @@ pub fn find_matching_track_ids_tx(
     ) else {
         return Ok(Vec::new());
     };
-    let input_album_id = input
-        .album
-        .as_ref()
-        .and_then(|a| a.id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let in_placements = input_placements(tx, input.album.as_ref(), input.disc_no, input.track_no)?;
 
     let candidates = load_candidates_for_identity(tx, &ident)?;
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let cand_ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
+    let cand_ids: Vec<String> = candidates
+        .iter()
+        .filter(|c| !exclude_ids.contains(&c.id))
+        .map(|c| c.id.clone())
+        .collect();
+    if cand_ids.is_empty() {
+        return Ok(Vec::new());
+    }
     let artists_map = load_track_artists_map(tx, &cand_ids)?;
+    let placements_map = load_track_placements_map(tx, &cand_ids)?;
+    let empty_placements: Vec<AlbumPlacement> = Vec::new();
 
-    let mut matches = Vec::new();
+    let mut matched: Vec<(String, RecordingIdentity, Vec<AlbumPlacement>)> = Vec::new();
     for cand in &candidates {
+        if exclude_ids.contains(&cand.id) {
+            continue;
+        }
         let Some(cand_artists) = artists_map.get(&cand.id) else {
             continue;
         };
@@ -662,26 +972,185 @@ pub fn find_matching_track_ids_tx(
         else {
             continue;
         };
-        if same_recording(
-            &ident,
-            input_album_id,
-            &cand_ident,
-            cand.album_id.as_deref(),
-        ) {
-            matches.push(cand.id.clone());
+        let cand_placements = placements_map.get(&cand.id).unwrap_or(&empty_placements);
+        if same_recording(&ident, &in_placements, &cand_ident, cand_placements) {
+            matched.push((cand.id.clone(), cand_ident, cand_placements.clone()));
         }
     }
-    Ok(matches)
+
+    if matched.len() > 1 && !all_matched_pairwise_compatible(&matched) {
+        return Ok(Vec::new());
+    }
+
+    Ok(matched.into_iter().map(|(id, _, _)| id).collect())
+}
+
+/// Checks whether a set of already-stored `music_tracks.id`s (e.g. linked via `sources` or
+/// `track_ref` during playback audio resolution) are safe to merge.
+///
+/// Missing metadata on a placeholder row (empty artists or `NULL` duration) is permitted, but
+/// any conflicting `explicit` flag, normalized title, artist set, primary artist ID, duration
+/// (> 5 s), album-title version qualifier, or same-album disc/track position refuses the merge.
+pub fn are_stored_tracks_link_compatible(conn: &Connection, ids: &[String]) -> ApiResult<bool> {
+    let mut unique_ids: Vec<String> = Vec::with_capacity(ids.len());
+    for id in ids {
+        if !unique_ids.contains(id) {
+            unique_ids.push(id.clone());
+        }
+    }
+    if unique_ids.len() < 2 {
+        return Ok(true);
+    }
+
+    struct StoredLinkMeta {
+        title: String,
+        explicit: bool,
+        duration_ms: Option<u64>,
+        artists: BTreeSet<String>,
+        primary_artist: String,
+        primary_artist_id: Option<String>,
+        placements: Vec<AlbumPlacement>,
+    }
+
+    let artists_map = load_track_artists_map(conn, &unique_ids)?;
+    let placements_map = load_track_placements_map(conn, &unique_ids)?;
+
+    let mut rows: Vec<StoredLinkMeta> = Vec::with_capacity(unique_ids.len());
+    for id in &unique_ids {
+        let row: Option<(String, bool, Option<u64>)> = conn
+            .query_row(
+                "SELECT title, explicit, duration_ms FROM music_tracks WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get::<_, i64>(1)? != 0,
+                        r.get::<_, Option<i64>>(2)?
+                            .and_then(|d| u64::try_from(d).ok())
+                            .filter(|&d| d > 0),
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((title, explicit, duration_ms)) = row else {
+            return Ok(false);
+        };
+        let mut artist_set: BTreeSet<String> = BTreeSet::new();
+        let mut primary_artist = String::new();
+        let mut primary_artist_id: Option<String> = None;
+        if let Some(arts) = artists_map.get(id) {
+            for (idx, a) in arts.iter().enumerate() {
+                let norm = normalize_artist_name(&a.name);
+                if is_generic_artist_name(&norm) {
+                    continue;
+                }
+                if idx == 0 || primary_artist.is_empty() {
+                    primary_artist = norm.clone();
+                    primary_artist_id =
+                        a.id.as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "art_various")
+                            .map(str::to_string);
+                }
+                artist_set.insert(norm);
+            }
+        }
+        let (_cleaned, featured) = clean_title_and_extract_featured(&title, &primary_artist);
+        for feat in featured {
+            artist_set.insert(feat);
+        }
+        rows.push(StoredLinkMeta {
+            title,
+            explicit,
+            duration_ms,
+            artists: artist_set,
+            primary_artist,
+            primary_artist_id,
+            placements: placements_map.get(id).cloned().unwrap_or_default(),
+        });
+    }
+
+    for i in 0..rows.len() {
+        for j in (i + 1)..rows.len() {
+            let a = &rows[i];
+            let b = &rows[j];
+            if a.explicit != b.explicit {
+                return Ok(false);
+            }
+            if matches!(
+                (a.duration_ms, b.duration_ms),
+                (Some(da), Some(db)) if da.abs_diff(db) > RECORDING_DURATION_TOLERANCE_MS
+            ) {
+                return Ok(false);
+            }
+            if !a.artists.is_empty() && !b.artists.is_empty() {
+                if a.artists != b.artists {
+                    return Ok(false);
+                }
+                if matches!(
+                    (a.primary_artist_id.as_deref(), b.primary_artist_id.as_deref()),
+                    (Some(id_a), Some(id_b)) if id_a != id_b
+                ) {
+                    return Ok(false);
+                }
+            }
+            let artist_hint_a = if !a.primary_artist.is_empty() {
+                a.primary_artist.as_str()
+            } else {
+                b.primary_artist.as_str()
+            };
+            let artist_hint_b = if !b.primary_artist.is_empty() {
+                b.primary_artist.as_str()
+            } else {
+                a.primary_artist.as_str()
+            };
+            let (clean_a, _) = clean_title_and_extract_featured(&a.title, artist_hint_a);
+            let (clean_b, _) = clean_title_and_extract_featured(&b.title, artist_hint_b);
+            let norm_a = normalize_text_tokens(&clean_a);
+            let norm_b = normalize_text_tokens(&clean_b);
+            let a_titled = !norm_a.is_empty() && norm_a != "untitled" && norm_a != "untitled track";
+            let b_titled = !norm_b.is_empty() && norm_b != "untitled" && norm_b != "untitled track";
+            if a_titled && b_titled && norm_a != norm_b {
+                return Ok(false);
+            }
+            if !albums_version_compatible(&a.placements, &b.placements) {
+                return Ok(false);
+            }
+            let is_generic = (a_titled && is_generic_song_title(&norm_a))
+                || (b_titled && is_generic_song_title(&norm_b));
+            if !albums_placement_compatible(&a.placements, &b.placements, is_generic) {
+                return Ok(false);
+            }
+        }
+    }
+
+    Ok(true)
 }
 
 /// Read-only resolution for [`crate::music::store::annotate`]: maps unresolved `yt:` tracks to an
-/// existing canonical `trk_` row when their recording identity matches, without writing to SQLite.
+/// existing canonical `trk_` row when their recording identity matches unambiguously, without
+/// writing to SQLite.
 pub fn resolve_tracks_by_recording_ro(
     conn: &Connection,
     tracks: &[MusicTrack],
     resolved_ids: &mut [Option<String>],
 ) -> ApiResult<Vec<String>> {
     let mut newly_found: Vec<String> = Vec::new();
+    // Prevent two distinct entries on the same album page from resolving to the same `track_id`.
+    let mut used_on_album: HashSet<(String, String)> = HashSet::new();
+    for (idx, trk) in tracks.iter().enumerate() {
+        if let (Some(cid), Some(aid)) = (
+            resolved_ids[idx].as_ref(),
+            trk.album
+                .as_ref()
+                .and_then(|a| a.id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            used_on_album.insert((aid.to_string(), cid.clone()));
+        }
+    }
+
     for (idx, trk) in tracks.iter().enumerate() {
         if resolved_ids[idx].is_some() {
             continue;
@@ -691,12 +1160,11 @@ pub fn resolve_tracks_by_recording_ro(
         else {
             continue;
         };
-        let trk_album_id = trk
-            .album
-            .as_ref()
-            .and_then(|a| a.id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let trk_placements = input_placements(conn, trk.album.as_ref(), trk.disc_no, trk.track_no)?;
+        let trk_album_id = trk_placements
+            .first()
+            .and_then(|p| p.album_id.as_deref())
+            .map(str::to_string);
 
         let candidates = load_candidates_for_identity(conn, &ident)?;
         if candidates.is_empty() {
@@ -704,9 +1172,17 @@ pub fn resolve_tracks_by_recording_ro(
         }
         let cand_ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
         let artists_map = load_track_artists_map(conn, &cand_ids)?;
+        let placements_map = load_track_placements_map(conn, &cand_ids)?;
+        let empty_placements: Vec<AlbumPlacement> = Vec::new();
 
-        let mut matching_ids = Vec::new();
+        let mut matched: Vec<(String, RecordingIdentity, Vec<AlbumPlacement>)> = Vec::new();
         for cand in &candidates {
+            if trk_album_id
+                .as_ref()
+                .is_some_and(|aid| used_on_album.contains(&(aid.clone(), cand.id.clone())))
+            {
+                continue;
+            }
             let Some(cand_artists) = artists_map.get(&cand.id) else {
                 continue;
             };
@@ -718,16 +1194,24 @@ pub fn resolve_tracks_by_recording_ro(
             ) else {
                 continue;
             };
-            if same_recording(&ident, trk_album_id, &cand_ident, cand.album_id.as_deref()) {
-                matching_ids.push(cand.id.clone());
+            let cand_placements = placements_map.get(&cand.id).unwrap_or(&empty_placements);
+            if same_recording(&ident, &trk_placements, &cand_ident, cand_placements) {
+                matched.push((cand.id.clone(), cand_ident, cand_placements.clone()));
             }
         }
-        if !matching_ids.is_empty() {
-            let winner = choose_canonical_winner(conn, &matching_ids)?;
-            if let Some(id) = winner {
-                resolved_ids[idx] = Some(id.clone());
-                newly_found.push(id);
+        if matched.is_empty() {
+            continue;
+        }
+        if matched.len() > 1 && !all_matched_pairwise_compatible(&matched) {
+            continue;
+        }
+        let matching_ids: Vec<String> = matched.into_iter().map(|(id, _, _)| id).collect();
+        if let Some(id) = choose_canonical_winner(conn, &matching_ids)? {
+            if let Some(aid) = trk_album_id {
+                used_on_album.insert((aid, id.clone()));
             }
+            resolved_ids[idx] = Some(id.clone());
+            newly_found.push(id);
         }
     }
     Ok(newly_found)
@@ -859,6 +1343,7 @@ pub fn merge_track_into_tx(
         disc_no: Option<i64>,
         track_no: Option<i64>,
         duration_ms: Option<i64>,
+        explicit: i64,
         year: Option<i64>,
         genre: Option<String>,
         composer: Option<String>,
@@ -868,7 +1353,7 @@ pub fn merge_track_into_tx(
     }
     let loser_meta: Option<LoserTrackMeta> = tx
         .query_row(
-            "SELECT album_id, disc_no, track_no, duration_ms, year, genre, composer, art_url, unavailable_at, created_at
+            "SELECT album_id, disc_no, track_no, duration_ms, explicit, year, genre, composer, art_url, unavailable_at, created_at
              FROM music_tracks WHERE id = ?1",
             params![loser_id],
             |r| {
@@ -877,12 +1362,13 @@ pub fn merge_track_into_tx(
                     disc_no: r.get(1)?,
                     track_no: r.get(2)?,
                     duration_ms: r.get(3)?,
-                    year: r.get(4)?,
-                    genre: r.get(5)?,
-                    composer: r.get(6)?,
-                    art_url: r.get(7)?,
-                    unavailable_at: r.get(8)?,
-                    created_at: r.get(9)?,
+                    explicit: r.get(4)?,
+                    year: r.get(5)?,
+                    genre: r.get(6)?,
+                    composer: r.get(7)?,
+                    art_url: r.get(8)?,
+                    unavailable_at: r.get(9)?,
+                    created_at: r.get(10)?,
                 })
             },
         )
@@ -892,6 +1378,7 @@ pub fn merge_track_into_tx(
         disc_no: l_disc_no,
         track_no: l_track_no,
         duration_ms: l_duration_ms,
+        explicit: l_explicit,
         year: l_year,
         genre: l_genre,
         composer: l_composer,
@@ -969,24 +1456,32 @@ pub fn merge_track_into_tx(
         params![winner_id, loser_id],
     )?;
 
-    // 3. Backfill missing shared metadata onto `winner_id`.
+    // 3. Backfill missing shared metadata onto `winner_id` without pairing one album's `album_id`
+    //    with a different album's `disc_no`/`track_no`, and always preserve `explicit = 1`.
     tx.execute(
         "UPDATE music_tracks SET
              album_id = COALESCE(album_id, ?2),
-             disc_no = COALESCE(disc_no, ?3),
-             track_no = COALESCE(track_no, ?4),
-             duration_ms = COALESCE(duration_ms, ?5),
-             year = COALESCE(year, ?6),
-             genre = COALESCE(genre, ?7),
-             composer = COALESCE(composer, ?8),
-             art_url = COALESCE(art_url, ?9),
-             unavailable_at = CASE
-                 WHEN unavailable_at IS NULL OR ?10 IS NULL THEN NULL
-                 WHEN unavailable_at <= ?10 THEN unavailable_at
-                 ELSE ?10
+             disc_no = CASE
+                 WHEN album_id IS NULL OR album_id = ?2 THEN COALESCE(disc_no, ?3)
+                 ELSE disc_no
              END,
-             created_at = CASE WHEN created_at <= ?11 THEN created_at ELSE ?11 END,
-             updated_at = ?12
+             track_no = CASE
+                 WHEN album_id IS NULL OR album_id = ?2 THEN COALESCE(track_no, ?4)
+                 ELSE track_no
+             END,
+             duration_ms = COALESCE(duration_ms, ?5),
+             explicit = MAX(explicit, ?6),
+             year = COALESCE(year, ?7),
+             genre = COALESCE(genre, ?8),
+             composer = COALESCE(composer, ?9),
+             art_url = COALESCE(art_url, ?10),
+             unavailable_at = CASE
+                 WHEN unavailable_at IS NULL OR ?11 IS NULL THEN NULL
+                 WHEN unavailable_at <= ?11 THEN unavailable_at
+                 ELSE ?11
+             END,
+             created_at = CASE WHEN created_at <= ?12 THEN created_at ELSE ?12 END,
+             updated_at = ?13
          WHERE id = ?1",
         params![
             winner_id,
@@ -994,6 +1489,7 @@ pub fn merge_track_into_tx(
             l_disc_no,
             l_track_no,
             l_duration_ms,
+            l_explicit,
             l_year,
             l_genre,
             l_composer,
@@ -1119,7 +1615,7 @@ pub fn merge_track_into_tx(
                  WHEN excluded.rating IS NULL THEN music_track_user.rating
                  ELSE MAX(music_track_user.rating, excluded.rating)
              END,
-             hidden = MIN(music_track_user.hidden, excluded.hidden),
+             hidden = MAX(music_track_user.hidden, excluded.hidden),
              play_count = music_track_user.play_count + excluded.play_count,
              skip_count = music_track_user.skip_count + excluded.skip_count,
              last_played_at = CASE
@@ -1215,7 +1711,7 @@ pub fn merge_track_into_tx(
 #[derive(Clone, Debug)]
 struct ScanTrack {
     id: String,
-    album_id: Option<String>,
+    placements: Vec<AlbumPlacement>,
     identity: RecordingIdentity,
 }
 
@@ -1237,7 +1733,7 @@ pub(crate) fn repair_duplicate_tracks_with_limit(
     let clusters: Vec<Vec<String>> = {
         let conn = db.conn()?;
         let mut stmt = conn.prepare(
-            "SELECT id, title, album_id, explicit, duration_ms
+            "SELECT id, title, explicit, duration_ms
              FROM music_tracks
              WHERE duration_ms IS NOT NULL AND duration_ms > 0
              ORDER BY created_at ASC, id ASC",
@@ -1247,10 +1743,9 @@ pub(crate) fn repair_duplicate_tracks_with_limit(
                 Ok(CandidateTrackRow {
                     id: r.get(0)?,
                     title: r.get(1)?,
-                    album_id: r.get(2)?,
-                    explicit: r.get::<_, i64>(3)? != 0,
+                    explicit: r.get::<_, i64>(2)? != 0,
                     duration_ms: r
-                        .get::<_, Option<i64>>(4)?
+                        .get::<_, Option<i64>>(3)?
                         .and_then(|d| u64::try_from(d).ok()),
                 })
             })?
@@ -1260,6 +1755,7 @@ pub(crate) fn repair_duplicate_tracks_with_limit(
         }
         let all_ids: Vec<String> = raw_tracks.iter().map(|t| t.id.clone()).collect();
         let artists_map = load_track_artists_map(&conn, &all_ids)?;
+        let placements_map = load_track_placements_map(&conn, &all_ids)?;
 
         let mut buckets: HashMap<(bool, String, BTreeSet<String>), Vec<ScanTrack>> = HashMap::new();
         for row in raw_tracks {
@@ -1276,15 +1772,17 @@ pub(crate) fn repair_duplicate_tracks_with_limit(
                 identity.norm_title.clone(),
                 identity.artists.clone(),
             );
+            let placements = placements_map.get(&row.id).cloned().unwrap_or_default();
             buckets.entry(key).or_default().push(ScanTrack {
                 id: row.id,
-                album_id: row.album_id,
+                placements,
                 identity,
             });
         }
 
         // Complete-linkage clustering within each bucket: every pair in a cluster must satisfy
-        // `same_recording`, preventing transitive duration chaining or artist-ID conflation.
+        // `same_recording`, preventing transitive duration chaining, artist-ID conflation,
+        // same-album track merging, or album-version conflation.
         let mut out_clusters: Vec<Vec<String>> = Vec::new();
         for (_key, items) in buckets {
             if items.len() < 2 {
@@ -1296,9 +1794,9 @@ pub(crate) fn repair_duplicate_tracks_with_limit(
                     cluster.iter().all(|member| {
                         same_recording(
                             &member.identity,
-                            member.album_id.as_deref(),
+                            &member.placements,
                             &item.identity,
-                            item.album_id.as_deref(),
+                            &item.placements,
                         )
                     })
                 });
@@ -1400,6 +1898,20 @@ mod tests {
         }
     }
 
+    fn placement(
+        album_id: Option<&str>,
+        album_title: Option<&str>,
+        disc_no: Option<u16>,
+        track_no: Option<u16>,
+    ) -> Vec<AlbumPlacement> {
+        vec![AlbumPlacement {
+            album_id: album_id.map(str::to_string),
+            album_title: album_title.map(str::to_string),
+            disc_no,
+            track_no,
+        }]
+    }
+
     #[test]
     fn recording_identity_matches_same_recording_and_separates_versions_and_ambiguous_cases() {
         let weeknd = vec![artist(Some("UCweeknd00000000000001"), "The Weeknd")];
@@ -1418,8 +1930,33 @@ mod tests {
             Some(200_500),
         )
         .unwrap();
-        assert!(same_recording(&a, Some("alb_s"), &b, Some("alb_a")));
-        assert!(same_recording(&a, Some("alb_s"), &c, Some("alb_c")));
+        assert!(same_recording(
+            &a,
+            &placement(
+                Some("alb_s"),
+                Some("Blinding Lights - Single"),
+                Some(1),
+                Some(1)
+            ),
+            &b,
+            &placement(Some("alb_a"), Some("After Hours"), Some(1), Some(9)),
+        ));
+        assert!(same_recording(
+            &a,
+            &placement(
+                Some("alb_s"),
+                Some("Blinding Lights - Single"),
+                Some(1),
+                Some(1)
+            ),
+            &c,
+            &placement(
+                Some("alb_c"),
+                Some("After Hours (Deluxe Edition)"),
+                Some(1),
+                Some(9)
+            ),
+        ));
 
         // Featured artists in title vs artists list converge.
         let sb_list = build_recording_identity(
@@ -1439,7 +1976,7 @@ mod tests {
             Some(231_000),
         )
         .unwrap();
-        assert!(same_recording(&sb_list, None, &sb_title, None));
+        assert!(same_recording(&sb_list, &[], &sb_title, &[]));
 
         // Solo vs guest duet MUST stay separate.
         let solo =
@@ -1451,7 +1988,7 @@ mod tests {
             Some(215_000),
         )
         .unwrap();
-        assert!(!same_recording(&solo, None, &duet, None));
+        assert!(!same_recording(&solo, &[], &duet, &[]));
 
         // Diacritics & apostrophes converge; leading articles are preserved.
         let elan_1 = build_recording_identity(
@@ -1468,10 +2005,10 @@ mod tests {
             Some(180_000),
         )
         .unwrap();
-        assert!(same_recording(&elan_1, None, &elan_2, None));
+        assert!(same_recording(&elan_1, &[], &elan_2, &[]));
         let the_man = build_recording_identity("The Man", &weeknd, false, Some(200_000)).unwrap();
         let man = build_recording_identity("Man", &weeknd, false, Some(200_000)).unwrap();
-        assert!(!same_recording(&the_man, None, &man, None));
+        assert!(!same_recording(&the_man, &[], &man, &[]));
 
         // Live, remix, acoustic, clean, explicit, remaster, official live video stay separate.
         for (title, explicit, dur) in [
@@ -1489,7 +2026,7 @@ mod tests {
         ] {
             let other = build_recording_identity(title, &weeknd, explicit, Some(dur)).unwrap();
             assert!(
-                !same_recording(&a, None, &other, None),
+                !same_recording(&a, &[], &other, &[]),
                 "'{title}' (explicit={explicit}, dur={dur}) must stay separate"
             );
         }
@@ -1502,7 +2039,7 @@ mod tests {
             Some(200_000),
         )
         .unwrap();
-        assert!(!same_recording(&a, None, &cover, None));
+        assert!(!same_recording(&a, &[], &cover, &[]));
 
         let ghost_a = build_recording_identity(
             "Ritual",
@@ -1518,22 +2055,35 @@ mod tests {
             Some(240_000),
         )
         .unwrap();
-        assert!(!same_recording(&ghost_a, None, &ghost_b, None));
+        assert!(!same_recording(&ghost_a, &[], &ghost_b, &[]));
 
-        // Generic title ("Intro") across different albums stays separate; missing metadata yields None.
+        // Generic title ("Intro") across different albums OR different/unknown positions on the
+        // same album stays separate; only the exact same album + known disc/track matches.
         let intro_a = build_recording_identity("Intro", &weeknd, false, Some(45_000)).unwrap();
         let intro_b = build_recording_identity("Intro", &weeknd, false, Some(45_000)).unwrap();
         assert!(!same_recording(
             &intro_a,
-            Some("alb_1"),
+            &placement(Some("alb_1"), Some("Album 1"), Some(1), Some(1)),
             &intro_b,
-            Some("alb_2")
+            &placement(Some("alb_2"), Some("Album 2"), Some(1), Some(1)),
+        ));
+        assert!(!same_recording(
+            &intro_a,
+            &placement(Some("alb_1"), Some("Album 1"), Some(1), Some(1)),
+            &intro_b,
+            &placement(Some("alb_1"), Some("Album 1"), Some(1), Some(8)),
+        ));
+        assert!(!same_recording(
+            &intro_a,
+            &placement(Some("alb_1"), Some("Album 1"), None, None),
+            &intro_b,
+            &placement(Some("alb_1"), Some("Album 1"), None, None),
         ));
         assert!(same_recording(
             &intro_a,
-            Some("alb_1"),
+            &placement(Some("alb_1"), Some("Album 1"), Some(1), Some(1)),
             &intro_b,
-            Some("alb_1")
+            &placement(Some("alb_1"), Some("Album 1"), Some(1), Some(1)),
         ));
         assert!(build_recording_identity("Blinding Lights", &weeknd, false, None).is_none());
         assert!(build_recording_identity("Blinding Lights", &[], false, Some(200_000)).is_none());
@@ -2145,5 +2695,528 @@ mod tests {
             )
             .unwrap();
         assert_eq!((fav, plays), (1, 8));
+    }
+
+    #[test]
+    fn s1_live_path_refuses_chaining_incompatible_stored_candidates() {
+        let (_dir, db) = open_test_db();
+        let store = MusicStore::new(db.clone());
+
+        // Case A: Two different artists sharing the name "Ghost" with distinct channel IDs.
+        let ghost_1 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Ritual".to_string(),
+                artists: vec![artist(Some("UCghostA00000000000001"), "Ghost")],
+                duration_ms: Some(240_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "GhostVid001".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(240_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let ghost_2 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Ritual".to_string(),
+                artists: vec![artist(Some("UCghostB00000000000002"), "Ghost")],
+                duration_ms: Some(240_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "GhostVid002".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(240_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(ghost_1, ghost_2);
+
+        // Incoming song without an artist ID matches both individually, but they conflict with
+        // each other — must NOT merge them and must stay separate.
+        let ghost_ambig = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Ritual".to_string(),
+                artists: vec![artist(None, "Ghost")],
+                duration_ms: Some(240_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "GhostVid003".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(240_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(ghost_ambig, ghost_1);
+        assert_ne!(ghost_ambig, ghost_2);
+        assert_eq!(
+            store.resolve_existing_track_id("yt:GhostVid001").unwrap(),
+            Some(ghost_1.clone())
+        );
+        assert_eq!(
+            store.resolve_existing_track_id("yt:GhostVid002").unwrap(),
+            Some(ghost_2.clone())
+        );
+
+        // Annotating an unseen video_id with no artist ID must also stay unresolved.
+        let mut ambig_list = vec![MusicTrack {
+            track_ref: "yt:GhostVid004".to_string(),
+            video_id: Some("GhostVid004".to_string()),
+            title: "Ritual".to_string(),
+            artists: vec![artist(None, "Ghost")],
+            duration_ms: Some(240_000),
+            ..Default::default()
+        }];
+        store.annotate("u1", &mut ambig_list).unwrap();
+        assert_eq!(ambig_list[0].track_ref, "yt:GhostVid004");
+
+        // Case B: Duration bridge — 200 s and 209 s stored rows (> 5 s apart) must NOT be chained
+        // by an incoming 205 s upload.
+        let dur_200 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Drift".to_string(),
+                artists: vec![artist(Some("UCdrift000000000000001"), "Horizon")],
+                duration_ms: Some(200_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "DriftVid200".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(200_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let dur_209 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Drift".to_string(),
+                artists: vec![artist(Some("UCdrift000000000000001"), "Horizon")],
+                duration_ms: Some(209_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "DriftVid209".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(209_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(dur_200, dur_209);
+
+        let dur_205 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Drift".to_string(),
+                artists: vec![artist(Some("UCdrift000000000000001"), "Horizon")],
+                duration_ms: Some(205_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "DriftVid205".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(205_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(dur_205, dur_200);
+        assert_ne!(dur_205, dur_209);
+        assert_eq!(
+            store.resolve_existing_track_id("yt:DriftVid200").unwrap(),
+            Some(dur_200)
+        );
+        assert_eq!(
+            store.resolve_existing_track_id("yt:DriftVid209").unwrap(),
+            Some(dur_209)
+        );
+    }
+
+    #[test]
+    fn s2_linked_video_ids_refuse_incompatible_merge_and_preserve_explicit_flag() {
+        let (_dir, db) = open_test_db();
+        {
+            let conn = db.conn().unwrap();
+            insert_user(&conn, "u1", "alice");
+        }
+        let store = MusicStore::new(db.clone());
+
+        // Clean OMV vs Explicit ATV stored as distinct tracks.
+        let clean_omv = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Nocturne".to_string(),
+                artists: vec![artist(Some("UCnoc00000000000000001"), "Night Pulse")],
+                duration_ms: Some(210_000),
+                explicit: false,
+                sources: vec![TrackSourceInput {
+                    video_id: "NocCleanOmv".to_string(),
+                    kind: TrackSourceKind::Omv,
+                    duration_ms: Some(210_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let explicit_atv = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Nocturne".to_string(),
+                artists: vec![artist(Some("UCnoc00000000000000001"), "Night Pulse")],
+                duration_ms: Some(210_000),
+                explicit: true,
+                sources: vec![TrackSourceInput {
+                    video_id: "NocExplAtv1".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(210_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(clean_omv, explicit_atv);
+
+        // Playback linking `NocCleanOmv` with `NocExplAtv1` must NOT merge clean and explicit!
+        let res = store
+            .resolve_or_mint(&TrackMintInput {
+                track_ref: Some(clean_omv.clone()),
+                title: "Nocturne".to_string(),
+                sources: vec![
+                    TrackSourceInput {
+                        video_id: "NocExplAtv1".to_string(),
+                        kind: TrackSourceKind::Atv,
+                        duration_ms: Some(210_000),
+                        is_primary: true,
+                    },
+                    TrackSourceInput {
+                        video_id: "NocCleanOmv".to_string(),
+                        kind: TrackSourceKind::Omv,
+                        duration_ms: Some(210_000),
+                        is_primary: false,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res, clean_omv);
+        assert_eq!(
+            store.resolve_existing_track_id("yt:NocExplAtv1").unwrap(),
+            Some(explicit_atv.clone())
+        );
+
+        // Linking a 7s-longer or live counterpart belonging to another stored track must also
+        // refuse to merge.
+        let live_omv = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Nocturne (Live)".to_string(),
+                artists: vec![artist(Some("UCnoc00000000000000001"), "Night Pulse")],
+                duration_ms: Some(217_000),
+                explicit: false,
+                sources: vec![TrackSourceInput {
+                    video_id: "NocLiveOmv1".to_string(),
+                    kind: TrackSourceKind::Omv,
+                    duration_ms: Some(217_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let res_live = store
+            .resolve_or_mint(&TrackMintInput {
+                track_ref: Some(live_omv.clone()),
+                title: "Nocturne (Live)".to_string(),
+                sources: vec![
+                    TrackSourceInput {
+                        video_id: "NocCleanOmv".to_string(),
+                        kind: TrackSourceKind::Atv,
+                        duration_ms: Some(210_000),
+                        is_primary: true,
+                    },
+                    TrackSourceInput {
+                        video_id: "NocLiveOmv1".to_string(),
+                        kind: TrackSourceKind::Omv,
+                        duration_ms: Some(217_000),
+                        is_primary: false,
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(res_live, live_omv);
+        assert_eq!(
+            store.resolve_existing_track_id("yt:NocCleanOmv").unwrap(),
+            Some(clean_omv.clone())
+        );
+
+        // Defense-in-depth: `merge_track_into_tx` preserves `explicit = MAX(explicit, loser.explicit)`,
+        // does not pair winner's album_id with loser's disc_no/track_no, and preserves `hidden = MAX`.
+        {
+            let mut conn = db.conn().unwrap();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            let now = "2026-02-01T00:00:00.000Z";
+            tx.execute(
+                "INSERT INTO music_albums (id, title, sort_title, kind, is_compilation, primary_artist, sort_artist, updated_at) VALUES
+                 ('alb_w', 'Winner Album', 'winner album', 'album', 0, 'Night Pulse', 'night pulse', ?1),
+                 ('alb_l', 'Loser Album', 'loser album', 'album', 0, 'Night Pulse', 'night pulse', ?1)",
+                params![now],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE music_tracks SET album_id = 'alb_w', disc_no = NULL, track_no = NULL WHERE id = ?1",
+                params![&clean_omv],
+            )
+            .unwrap();
+            tx.execute(
+                "UPDATE music_tracks SET album_id = 'alb_l', disc_no = 2, track_no = 9 WHERE id = ?1",
+                params![&explicit_atv],
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO music_track_user (user_id, track_id, hidden) VALUES ('u1', ?1, 0), ('u1', ?2, 1)",
+                params![&clean_omv, &explicit_atv],
+            )
+            .unwrap();
+            merge_track_into_tx(&tx, &explicit_atv, &clean_omv, now).unwrap();
+            tx.commit().unwrap();
+        }
+        let conn = db.conn().unwrap();
+        let (expl, alb_id, disc_no, track_no): (i64, Option<String>, Option<i64>, Option<i64>) =
+            conn.query_row(
+                "SELECT explicit, album_id, disc_no, track_no FROM music_tracks WHERE id = ?1",
+                params![&clean_omv],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(expl, 1, "loser's explicit=1 flag must never be dropped");
+        assert_eq!(alb_id.as_deref(), Some("alb_w"));
+        assert_eq!(
+            (disc_no, track_no),
+            (None, None),
+            "winner's album_id must not be paired with loser's disc_no/track_no from a different album"
+        );
+        let hidden: i64 = conn
+            .query_row(
+                "SELECT hidden FROM music_track_user WHERE user_id = 'u1' AND track_id = ?1",
+                params![&clean_omv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hidden, 1, "hidden song must stay hidden after merge");
+    }
+
+    #[test]
+    fn s3_two_different_tracks_on_same_album_never_merge_live_or_on_repair() {
+        let (_dir, db) = open_test_db();
+        let store = MusicStore::new(db.clone());
+        let alb = mchub_models::MusicAlbumRef {
+            id: Some("MPREb_samealb01".to_string()),
+            name: "Concept Record".to_string(),
+        };
+        let arts = vec![artist(Some("UCconc0000000000000001"), "Concept Band")];
+
+        // Track 1 and Track 8 share the exact title "Interlude" and similar duration on the same album.
+        let t1 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Interlude".to_string(),
+                artists: arts.clone(),
+                album: Some(alb.clone()),
+                disc_no: Some(1),
+                track_no: Some(1),
+                duration_ms: Some(45_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "InterVid001".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(45_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let t8 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Interlude".to_string(),
+                artists: arts.clone(),
+                album: Some(alb.clone()),
+                disc_no: Some(1),
+                track_no: Some(8),
+                duration_ms: Some(46_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "InterVid008".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(46_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(
+            t1, t8,
+            "distinct track numbers on same album must never merge"
+        );
+
+        // Non-generic same title across Disc 1 Track 2 vs Disc 2 Track 2 on the same album.
+        let d1 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Reprise".to_string(),
+                artists: arts.clone(),
+                album: Some(alb.clone()),
+                disc_no: Some(1),
+                track_no: Some(2),
+                duration_ms: Some(180_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "ReprVid0001".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(180_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let d2 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Reprise".to_string(),
+                artists: arts,
+                album: Some(alb),
+                disc_no: Some(2),
+                track_no: Some(2),
+                duration_ms: Some(181_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "ReprVid0002".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(181_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_ne!(d1, d2, "different discs on same album must never merge");
+
+        // Startup repair must also keep all 4 rows intact.
+        let report = repair_duplicate_tracks(&db).unwrap();
+        assert_eq!(report, DuplicateRepairReport::default());
+        let conn = db.conn().unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM music_tracks", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn s4_album_title_version_qualifiers_stay_separate_from_studio_recordings() {
+        let (_dir, db) = open_test_db();
+        let store = MusicStore::new(db.clone());
+        let arts = vec![artist(Some("UCstud0000000000000001"), "Silver Harbor")];
+
+        // Studio album recording.
+        let studio_id = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Harbor Bell".to_string(),
+                artists: arts.clone(),
+                album: Some(mchub_models::MusicAlbumRef {
+                    id: Some("MPREb_studio_sh".to_string()),
+                    name: "Silver Harbor".to_string(),
+                }),
+                track_no: Some(2),
+                duration_ms: Some(220_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "ShStudio001".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(220_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Plain Deluxe / Single / Compilation versions still converge onto the studio recording.
+        let deluxe_id = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Harbor Bell".to_string(),
+                artists: arts.clone(),
+                album: Some(mchub_models::MusicAlbumRef {
+                    id: Some("MPREb_deluxe_sh".to_string()),
+                    name: "Silver Harbor (Deluxe Edition)".to_string(),
+                }),
+                track_no: Some(2),
+                duration_ms: Some(220_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "ShDeluxe001".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(220_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(deluxe_id, studio_id);
+
+        // Plain-titled tracks on Live / Remastered / Instrumental / Acoustic / Re-Recorded albums
+        // MUST stay separate on `annotate`, `resolve_or_mint`, and `repair`.
+        let versioned_albums = [
+            ("MPREb_live_wemb", "Live at Wembley", "ShLiveWemb1"),
+            ("MPREb_live_rr", "Live at Red Rocks", "ShLiveRedR1"),
+            (
+                "MPREb_remast24",
+                "Silver Harbor (2024 Remaster)",
+                "ShRemast001",
+            ),
+            ("MPREb_instr", "Silver Harbor (Instrumental)", "ShInstr0001"),
+            ("MPREb_acoust", "Acoustic Sessions", "ShAcoust001"),
+            (
+                "MPREb_tv",
+                "Silver Harbor (Taylor's Version)",
+                "ShRerec0001",
+            ),
+        ];
+        let mut ids = HashSet::from([studio_id.clone()]);
+        for (aid, alb_title, vid) in versioned_albums {
+            let mut preview = vec![MusicTrack {
+                track_ref: format!("yt:{vid}"),
+                video_id: Some(vid.to_string()),
+                title: "Harbor Bell".to_string(),
+                artists: arts.clone(),
+                album: Some(mchub_models::MusicAlbumRef {
+                    id: Some(aid.to_string()),
+                    name: alb_title.to_string(),
+                }),
+                track_no: Some(2),
+                duration_ms: Some(220_000),
+                ..Default::default()
+            }];
+            store.annotate("u1", &mut preview).unwrap();
+            assert_eq!(
+                preview[0].track_ref,
+                format!("yt:{vid}"),
+                "annotate must not map '{alb_title}' onto studio track"
+            );
+            assert_eq!(preview[0].video_id.as_deref(), Some(vid));
+
+            let tid = store
+                .resolve_or_mint(&TrackMintInput {
+                    track_ref: Some(format!("yt:{vid}")),
+                    title: "Harbor Bell".to_string(),
+                    artists: arts.clone(),
+                    album: Some(mchub_models::MusicAlbumRef {
+                        id: Some(aid.to_string()),
+                        name: alb_title.to_string(),
+                    }),
+                    track_no: Some(2),
+                    duration_ms: Some(220_000),
+                    sources: vec![TrackSourceInput {
+                        video_id: vid.to_string(),
+                        kind: TrackSourceKind::Atv,
+                        duration_ms: Some(220_000),
+                        is_primary: true,
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                ids.insert(tid),
+                "versioned album '{alb_title}' must stay separate from studio and other versioned albums"
+            );
+        }
+
+        // Startup repair must keep all 7 distinct recordings separate.
+        let report = repair_duplicate_tracks(&db).unwrap();
+        assert_eq!(report, DuplicateRepairReport::default());
     }
 }

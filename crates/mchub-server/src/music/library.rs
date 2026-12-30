@@ -3561,6 +3561,7 @@ async fn ensure_album_and_tracks_in_db(state: &Arc<AppState>, album_id: &str) ->
                         &now,
                     ],
                 )?;
+                let mut seen_track_ids: HashSet<String> = HashSet::with_capacity(page.tracks.len());
                 for (idx, trk) in page.tracks.iter().enumerate() {
                     let mut input = TrackMintInput::from_track(trk);
                     input.album = Some(MusicAlbumRef {
@@ -3572,7 +3573,9 @@ async fn ensure_album_and_tracks_in_db(state: &Arc<AppState>, album_id: &str) ->
                     if input.track_no.is_none() {
                         input.track_no = u16::try_from(idx + 1).ok();
                     }
-                    let _ = store::resolve_or_mint_track(&tx, &input)?;
+                    let tid =
+                        store::resolve_or_mint_track_excluding(&tx, &input, &seen_track_ids)?;
+                    seen_track_ids.insert(tid);
                 }
                 tx.commit()?;
                 Ok(())

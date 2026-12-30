@@ -170,6 +170,17 @@ fn clean_opt(raw: Option<&str>) -> Option<String> {
 /// possible (see [`MusicStore::resolve_or_mint`]). Because `music_track_sources.video_id` is
 /// the PRIMARY KEY, two writers can never mint duplicate `trk_` rows for the same video ID.
 pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> ApiResult<String> {
+    resolve_or_mint_track_excluding(tx, input, &HashSet::new())
+}
+
+/// Variant of [`resolve_or_mint_track`] that refuses metadata-based convergence onto any track ID
+/// in `exclude_ids` (used while ingesting an album page so two distinct rows on the same album
+/// can never collapse into one track).
+pub fn resolve_or_mint_track_excluding(
+    tx: &Transaction<'_>,
+    input: &TrackMintInput,
+    exclude_ids: &HashSet<String>,
+) -> ApiResult<String> {
     let now = now_iso();
 
     // 1. Collect all known video IDs from `sources` + `yt:<id>` track_ref.
@@ -200,9 +211,11 @@ pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> Ap
     }
 
     // 2. Look up existing canonical `track_id` by explicit `trk_` ref, any video_id, or matching
-    //    recording identity. If multiple existing rows prove to be the same recording, merge them
-    //    atomically onto the canonical winner.
-    let mut matched_ids: Vec<String> = Vec::new();
+    //    recording identity. Multiple stored rows are merged ONLY when every pair is proven
+    //    compatible (refusing conflicting title, artist, duration, explicit flag, album version,
+    //    or same-album position).
+    let mut source_matched_ids: Vec<String> = Vec::new();
+    let mut explicit_ref_id: Option<String> = None;
     fn push_matched(matched: &mut Vec<String>, id: String) {
         if !matched.contains(&id) {
             matched.push(id);
@@ -218,7 +231,20 @@ pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> Ap
                 )
                 .optional()?
             {
-                push_matched(&mut matched_ids, found);
+                explicit_ref_id = Some(found.clone());
+                push_matched(&mut source_matched_ids, found);
+            }
+        } else if let Some(vid) = tref.strip_prefix("yt:").filter(|v| is_valid_yt_video_id(v)) {
+            if let Some(found) = tx
+                .query_row(
+                    "SELECT track_id FROM music_track_sources WHERE video_id = ?1",
+                    params![vid],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                explicit_ref_id = Some(found.clone());
+                push_matched(&mut source_matched_ids, found);
             }
         }
     }
@@ -231,38 +257,72 @@ pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> Ap
             )
             .optional()?
         {
-            push_matched(&mut matched_ids, found);
-        }
-    }
-    if matched_ids.is_empty() {
-        for found in crate::music::dedup::find_matching_track_ids_tx(tx, input)? {
-            push_matched(&mut matched_ids, found);
-        }
-    } else if matched_ids.len() == 1 && !input.artists.is_empty() {
-        // A placeholder row stored earlier without artists can now converge once metadata arrives.
-        let had_artists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM music_track_artists WHERE track_id = ?1)",
-            params![&matched_ids[0]],
-            |r| r.get(0),
-        )?;
-        if !had_artists {
-            for found in crate::music::dedup::find_matching_track_ids_tx(tx, input)? {
-                push_matched(&mut matched_ids, found);
-            }
+            push_matched(&mut source_matched_ids, found);
         }
     }
 
-    let existing_id: Option<String> = if matched_ids.len() > 1 {
-        let winner = crate::music::dedup::choose_canonical_winner(tx, &matched_ids)?
-            .unwrap_or_else(|| matched_ids[0].clone());
-        for other in &matched_ids {
-            if other != &winner {
-                crate::music::dedup::merge_track_into_tx(tx, other, &winner, &now)?;
+    let existing_id: Option<String> = if source_matched_ids.len() > 1 {
+        if crate::music::dedup::are_stored_tracks_link_compatible(tx, &source_matched_ids)? {
+            let winner = crate::music::dedup::choose_canonical_winner(tx, &source_matched_ids)?
+                .unwrap_or_else(|| source_matched_ids[0].clone());
+            for other in &source_matched_ids {
+                if other != &winner {
+                    crate::music::dedup::merge_track_into_tx(tx, other, &winner, &now)?;
+                }
+            }
+            Some(winner)
+        } else {
+            // Incompatible stored tracks linked via upstream video IDs must stay separate.
+            explicit_ref_id.or_else(|| source_matched_ids.into_iter().next())
+        }
+    } else if source_matched_ids.len() == 1 {
+        let only_id = source_matched_ids.into_iter().next().unwrap();
+        let mut target_id = only_id.clone();
+        if !input.artists.is_empty() {
+            // A placeholder row stored earlier without artists can converge once metadata arrives,
+            // provided all matched rows are mutually compatible.
+            let had_artists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM music_track_artists WHERE track_id = ?1)",
+                params![&only_id],
+                |r| r.get(0),
+            )?;
+            if !had_artists {
+                let mut ex = exclude_ids.clone();
+                ex.insert(only_id.clone());
+                let meta_matches = crate::music::dedup::find_matching_track_ids_tx(tx, input, &ex)?;
+                if !meta_matches.is_empty() {
+                    let mut combined = vec![only_id.clone()];
+                    for m in meta_matches {
+                        push_matched(&mut combined, m);
+                    }
+                    if crate::music::dedup::are_stored_tracks_link_compatible(tx, &combined)? {
+                        let winner = crate::music::dedup::choose_canonical_winner(tx, &combined)?
+                            .unwrap_or_else(|| only_id.clone());
+                        for other in &combined {
+                            if other != &winner {
+                                crate::music::dedup::merge_track_into_tx(tx, other, &winner, &now)?;
+                            }
+                        }
+                        target_id = winner;
+                    }
+                }
             }
         }
-        Some(winner)
+        Some(target_id)
     } else {
-        matched_ids.into_iter().next()
+        let meta_matches = crate::music::dedup::find_matching_track_ids_tx(tx, input, exclude_ids)?;
+        if meta_matches.len() > 1 {
+            let winner = crate::music::dedup::choose_canonical_winner(tx, &meta_matches)?
+                .unwrap_or_else(|| meta_matches[0].clone());
+            for other in &meta_matches {
+                if other != &winner {
+                    crate::music::dedup::merge_track_into_tx(tx, other, &winner, &now)?;
+                }
+            }
+            Some(winner)
+        } else {
+            meta_matches.into_iter().next()
+        }
     };
 
     // 3. Upsert shared artists and album rows when IDs are supplied.
@@ -358,8 +418,14 @@ pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> Ap
                      THEN ?4 ELSE sort_artist
                  END,
                  album_id = COALESCE(album_id, ?5),
-                 disc_no = COALESCE(disc_no, ?6),
-                 track_no = COALESCE(track_no, ?7),
+                 disc_no = CASE
+                     WHEN album_id IS NULL OR album_id = ?5 THEN COALESCE(disc_no, ?6)
+                     ELSE disc_no
+                 END,
+                 track_no = CASE
+                     WHEN album_id IS NULL OR album_id = ?5 THEN COALESCE(track_no, ?7)
+                     ELSE track_no
+                 END,
                  duration_ms = COALESCE(duration_ms, ?8),
                  explicit = CASE WHEN explicit = 1 OR ?9 = 1 THEN 1 ELSE 0 END,
                  year = COALESCE(year, ?10),
