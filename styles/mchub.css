@@ -32784,6 +32784,11 @@ html:has(.af-shell--music-mini.af-shell--tube-mini) {
   .af-sidebar-expanded ~ .af-shell-main .mu-party-prompt-banner {
     left: 10px;
     right: 10px;
+  }
+
+  .mu-handoff-banner,
+  .mu-still-listening-banner,
+  .mu-party-prompt-banner {
     bottom: calc(var(--mh-dock-h) + 10px + env(safe-area-inset-bottom, 0px));
   }
 

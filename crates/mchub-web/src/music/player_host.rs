@@ -158,6 +158,15 @@ fn resolve_music_escape_target(
     }
 }
 
+fn allow_escape_over_editable(
+    music_modal_open: bool,
+    queue_drawer_open: bool,
+    lyrics_open: bool,
+    now_playing_open: bool,
+) -> bool {
+    music_modal_open || queue_drawer_open || lyrics_open || now_playing_open
+}
+
 fn handle_music_shortcut(
     music: MusicUiContext,
     app: Option<AppContext>,
@@ -169,6 +178,9 @@ fn handle_music_shortcut(
     let credits_open = music.credits_track.with_untracked(Option::is_some);
     let add_to_playlist_open = music.add_to_playlist.with_untracked(Option::is_some);
     let party_prompt_open = music.party_play_prompt.with_untracked(Option::is_some);
+    let queue_drawer_open = music.queue_drawer_open.get_untracked();
+    let lyrics_open = music.lyrics_open.get_untracked();
+    let now_playing_open = music.now_playing_open.get_untracked();
     let music_modal_open =
         share_open || audio_settings_open || credits_open || add_to_playlist_open;
 
@@ -194,9 +206,17 @@ fn handle_music_shortcut(
     let is_escape = key == "Escape";
     if !is_media_key {
         let tube_theater = tube.is_some_and(|t| t.mode.get_untracked() == TubePlayerMode::Theater);
+        let escape_over_editable = is_escape
+            && allow_escape_over_editable(
+                music_modal_open,
+                queue_drawer_open,
+                lyrics_open,
+                now_playing_open,
+            );
         if tube_theater
             || event_within(ev, ".mh-tube-host")
-            || (!is_escape && (music_modal_open || is_editable_target(ev)))
+            || (!is_escape && music_modal_open)
+            || (!escape_over_editable && is_editable_target(ev))
         {
             return;
         }
@@ -250,9 +270,9 @@ fn handle_music_shortcut(
                 audio_settings_open,
                 credits_open,
                 party_prompt_open,
-                music.queue_drawer_open.get_untracked(),
-                music.lyrics_open.get_untracked(),
-                music.now_playing_open.get_untracked(),
+                queue_drawer_open,
+                lyrics_open,
+                now_playing_open,
             ) {
                 MusicEscapeTarget::None | MusicEscapeTarget::HandledByChildModal => {}
                 MusicEscapeTarget::MusicShare => {
@@ -729,5 +749,14 @@ mod tests {
             resolve_music_escape_target(false, false, false, false, false, false, false, false),
             MusicEscapeTarget::None
         );
+    }
+
+    #[test]
+    fn escape_from_editable_field_requires_open_music_modal_or_sheet() {
+        assert!(!allow_escape_over_editable(false, false, false, false));
+        assert!(allow_escape_over_editable(true, false, false, false));
+        assert!(allow_escape_over_editable(false, true, false, false));
+        assert!(allow_escape_over_editable(false, false, true, false));
+        assert!(allow_escape_over_editable(false, false, false, true));
     }
 }
