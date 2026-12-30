@@ -71,6 +71,13 @@ struct QueueBackupRef<'a> {
 }
 
 impl QueueBackup {
+    /// A copy without songs is worth nothing, and restoring it would empty the saved queue.
+    fn parse(raw: &str) -> Option<Self> {
+        serde_json::from_str::<Self>(raw)
+            .ok()
+            .filter(|backup| !backup.queue.items.is_empty())
+    }
+
     /// True when the server never got this version and nobody changed the queue since.
     fn is_newer_than(&self, server: &MusicQueueState) -> bool {
         !self.queue.items.is_empty()
@@ -385,6 +392,16 @@ impl MusicUiContext {
     /// True when currently connected to a Listen Together room.
     pub fn in_party(&self) -> bool {
         self.party.with_untracked(Option::is_some)
+    }
+
+    /// True when the personal queue may be sent now: the server refuses it while Music is off for
+    /// this person, and a room's queue is not theirs.
+    fn may_send_queue(&self) -> bool {
+        let allowed = self.app.is_some_and(|app| {
+            app.session
+                .with_untracked(|s| s.as_ref().is_some_and(|sess| sess.music.allowed))
+        });
+        allowed && !self.in_party()
     }
 
     /// Returns the shell [`AppContext`] stored at context creation.
@@ -1303,9 +1320,7 @@ impl MusicUiContext {
             self.party_local_hold.set(true);
         }
         self.silence();
-        let pos = self.position_ms.get_untracked();
-        self.queue.update(|q| q.position_ms = pos);
-        self.schedule_queue_save(true);
+        self.save_paused_queue();
         self.refresh_engine_metrics();
     }
 
@@ -1346,9 +1361,18 @@ impl MusicUiContext {
                 ms.set_playback_state("paused");
             }
         });
+        self.save_paused_queue();
+    }
+
+    /// Saves where the song was paused, unless the server already has all of it. A video pauses
+    /// Music even when nothing plays or the saved queue is still loading, and what this device
+    /// holds then must not replace the saved queue.
+    fn save_paused_queue(&self) {
         let pos = self.position_ms.get_untracked();
         self.queue.update(|q| q.position_ms = pos);
-        self.schedule_queue_save(true);
+        if self.queue_differs_from_saved() {
+            self.schedule_queue_save(true);
+        }
     }
 
     pub fn next(&self) {
@@ -3581,7 +3605,7 @@ impl MusicUiContext {
                 bridge::send_music_beacon("/api/hub/music/plays", &json);
             }
         }
-        if self.in_party() || self.queue.with_untracked(|q| q.items.is_empty()) {
+        if !self.may_send_queue() || self.queue.with_untracked(|q| q.items.is_empty()) {
             return;
         }
         let position_ms = self.position_ms.get_untracked();
@@ -3589,7 +3613,7 @@ impl MusicUiContext {
         if !self.queue_has_unsaved_edits() {
             // Only the position moved. A closing page may send no more than 64 KB, which a long
             // queue exceeds.
-            if self.queue_saved_position_ms.try_get_value() != Some(position_ms) {
+            if self.queue_differs_from_saved() {
                 let body = serde_json::json!({ "revision": revision, "position_ms": position_ms });
                 bridge::send_music_beacon("/api/hub/music/queue/position", &body.to_string());
                 let _ = self.queue_saved_position_ms.try_set_value(position_ms);
@@ -3622,6 +3646,14 @@ impl MusicUiContext {
 
     fn queue_has_unsaved_edits(&self) -> bool {
         self.queue_edit_seq.try_get_value() != self.queue_saved_seq.try_get_value()
+    }
+
+    /// True when the server lacks a change of the queue or the place within the song.
+    fn queue_differs_from_saved(&self) -> bool {
+        self.queue_has_unsaved_edits()
+            || (self.queue.with_untracked(|q| !q.items.is_empty())
+                && self.queue_saved_position_ms.try_get_value()
+                    != Some(self.position_ms.get_untracked()))
     }
 
     // -- Internal playback pipeline -----------------------------------------------------------
@@ -4591,7 +4623,7 @@ impl MusicUiContext {
     fn read_local_queue_backup(&self) -> Option<QueueBackup> {
         let uid = self.current_user_id()?;
         let raw = storage_get(&format!("{STORAGE_QUEUE_PREFIX}{uid}"))?;
-        serde_json::from_str::<QueueBackup>(&raw).ok()
+        QueueBackup::parse(&raw)
     }
 
     fn schedule_queue_save(&self, immediate: bool) {
@@ -4608,7 +4640,8 @@ impl MusicUiContext {
         let delay = if immediate { 0 } else { QUEUE_SAVE_DEBOUNCE_MS };
         let this = *self;
         let send_now = move || {
-            if this.in_party() {
+            if !this.may_send_queue() {
+                // The change stays noted as unsaved, for the next save.
                 return;
             }
             let mut payload = this.queue.get_untracked();
@@ -4622,7 +4655,7 @@ impl MusicUiContext {
             let still_wanted = move || {
                 this.alive()
                     && this.session_generation.try_get_value() == session
-                    && !this.in_party()
+                    && this.may_send_queue()
             };
             spawn_local(async move {
                 let reply =
@@ -4845,6 +4878,89 @@ mod tests {
         ));
         assert_eq!(arbiter.active_owner(), Some(PlayerSource::Tube));
         assert!(tube_lease.is_current());
+    }
+
+    /// A paused queue as the server keeps it, two songs long.
+    fn saved_queue(position_ms: u64) -> MusicQueueState {
+        MusicQueueState {
+            items: vec![Default::default(); 2],
+            current: Some(1),
+            position_ms,
+            revision: 7,
+            ..Default::default()
+        }
+    }
+
+    /// Runs `check` with Music as nobody is signed in, so nothing is sent, and with a function that
+    /// starts a video and tells how often the queue was to be saved until now.
+    fn with_videos(check: impl FnOnce(MusicUiContext, &dyn Fn() -> u64)) {
+        Owner::new().with(|| {
+            let music = provide_music_context();
+            let arbiter = PlaybackArbiter::new();
+            let _guard = arbiter.register(PlayerSource::Music, move || music.pause_from_arbiter());
+            check(music, &|| {
+                arbiter.claim(PlayerSource::Tube);
+                music.queue_edit_seq.get_value()
+            });
+        });
+    }
+
+    #[test]
+    fn a_video_that_pauses_nothing_new_saves_no_queue() {
+        with_videos(|music, start_video| {
+            assert_eq!(
+                start_video(),
+                0,
+                "Music is off, or its queue has yet to load"
+            );
+
+            music.apply_restored_queue_paused(saved_queue(40_000));
+            assert_eq!(start_video(), 0, "the queue is as it was saved");
+
+            music.position_ms.set(41_000);
+            assert_eq!(start_video(), 1, "the song went on");
+        });
+        with_videos(|music, start_video| {
+            music.apply_restored_queue_paused(MusicQueueState {
+                position_ms: 40_000,
+                ..Default::default()
+            });
+            assert_eq!(start_video(), 0, "a position without a song");
+        });
+    }
+
+    #[test]
+    fn a_queue_that_was_not_saved_is_saved_by_the_next_pause() {
+        with_videos(|music, start_video| {
+            music.apply_restored_queue_paused(saved_queue(40_000));
+
+            // Nobody is signed in, so this save is refused before it is sent.
+            music.schedule_queue_save(true);
+            assert!(music.queue_has_unsaved_edits());
+            assert_eq!(start_video(), 2, "the next pause tries again");
+            assert_eq!(start_video(), 3, "and so does the one after it");
+
+            music.on_queue_saved(saved_queue(40_000), 3);
+            assert_eq!(start_video(), 3, "until the server has it");
+        });
+    }
+
+    #[test]
+    fn a_local_copy_without_songs_is_not_restored() {
+        let read = |songs: usize| {
+            let queue = MusicQueueState {
+                items: vec![Default::default(); songs],
+                ..Default::default()
+            };
+            let unsaved = true;
+            let raw = serde_json::to_string(&QueueBackupRef {
+                queue: &queue,
+                unsaved,
+            });
+            QueueBackup::parse(&raw.unwrap())
+        };
+        assert!(read(0).is_none());
+        assert!(read(1).is_some_and(|backup| backup.unsaved));
     }
 
     #[test]
