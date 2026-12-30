@@ -4,6 +4,8 @@ into content-hashed .js files (so dist/index.html complies with strict
 `script-src 'self' 'wasm-unsafe-eval'` CSP without 'unsafe-inline') and emits
 precompressed deterministic `.gz` (and, when brotli is available, `.br`)
 sidecars for eligible static assets.
+
+`python3 scripts/finalize_dist.py --self-test` tests this script. It needs no build.
 """
 
 from __future__ import annotations
@@ -16,7 +18,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 INLINE_MODULE_RE = re.compile(
@@ -28,6 +32,9 @@ COMPRESSIBLE_SUFFIXES = frozenset(
     {".js", ".mjs", ".wasm", ".css", ".svg", ".html", ".json", ".webmanifest"}
 )
 MIN_COMPRESS_BYTES = 256
+# Brotli takes longer for the app's WASM than for all other files together, so more threads would not
+# make it faster.
+COMPRESS_THREADS = 2
 
 
 def _resolve_brotli_compressor() -> tuple[Callable[[Path, bytes], bytes] | None, str]:
@@ -64,11 +71,9 @@ def _write_or_remove_sidecar(sidecar: Path, compressed: bytes | None, raw_len: i
     return False
 
 
-def _generate_sidecars(dist_dir: Path) -> tuple[int, int, str]:
-    compress_br, br_backend = _resolve_brotli_compressor()
-    gz_written = 0
-    br_written = 0
-
+def _compressible_files(dist_dir: Path) -> list[Path]:
+    """The files that get sidecars, the largest first."""
+    files = []
     for root, dirnames, filenames in os.walk(dist_dir, followlinks=False):
         root_path = Path(root)
         dirnames[:] = sorted(
@@ -80,26 +85,28 @@ def _generate_sidecars(dist_dir: Path) -> tuple[int, int, str]:
             path = root_path / filename
             if path.is_symlink() or not path.is_file():
                 continue
-            if path.suffix.lower() not in COMPRESSIBLE_SUFFIXES:
-                continue
+            if path.suffix.lower() in COMPRESSIBLE_SUFFIXES:
+                files.append(path)
+    return sorted(files, key=lambda path: path.stat().st_size, reverse=True)
 
-            raw = path.read_bytes()
-            gz_path = path.with_name(f"{path.name}.gz")
-            br_path = path.with_name(f"{path.name}.br")
-            if len(raw) < MIN_COMPRESS_BYTES:
-                _write_or_remove_sidecar(gz_path, None, len(raw))
-                _write_or_remove_sidecar(br_path, None, len(raw))
-                continue
 
+def _generate_sidecars(dist_dir: Path) -> tuple[int, int, str]:
+    compress_br, br_backend = _resolve_brotli_compressor()
+
+    def compress(path: Path) -> tuple[bool, bool]:
+        raw = path.read_bytes()
+        gz_bytes = br_bytes = None
+        if len(raw) >= MIN_COMPRESS_BYTES:
             gz_bytes = gzip.compress(raw, compresslevel=9, mtime=0)
-            if _write_or_remove_sidecar(gz_path, gz_bytes, len(raw)):
-                gz_written += 1
-
             br_bytes = compress_br(path, raw) if compress_br is not None else None
-            if _write_or_remove_sidecar(br_path, br_bytes, len(raw)):
-                br_written += 1
+        return (
+            _write_or_remove_sidecar(path.with_name(f"{path.name}.gz"), gz_bytes, len(raw)),
+            _write_or_remove_sidecar(path.with_name(f"{path.name}.br"), br_bytes, len(raw)),
+        )
 
-    return gz_written, br_written, br_backend
+    with ThreadPoolExecutor(COMPRESS_THREADS) as pool:
+        written = list(pool.map(compress, _compressible_files(dist_dir)))
+    return sum(gz for gz, _ in written), sum(br for _, br in written), br_backend
 
 
 def main() -> int:
@@ -147,5 +154,42 @@ def main() -> int:
     return 0
 
 
+def self_test() -> int:
+    """Check that files compressed side by side are the same as files compressed one at a time."""
+    compress_br, _ = _resolve_brotli_compressor()
+    with tempfile.TemporaryDirectory() as folder:
+        dist = Path(folder)
+        (dist / "player").mkdir()
+        inline = "<script type='module'>" + "start();\n" * 99 + "</script>"
+        (dist / "index.html").write_text(inline, encoding="utf-8")
+        for number in range(1, 41):
+            numbers = " ".join(str(number * i % 1009) for i in range(number**2))
+            (dist / "player" / f"{number}.js").write_text(numbers, encoding="utf-8")
+        (dist / "player" / "1.js.br").write_bytes(b"left from an earlier build")
+        (dist / "noise.wasm").write_bytes(os.urandom(5000))  # Compressing would make it larger.
+        (dist / "picture.png").write_bytes(b"\0" * 5000)
+
+        env = {**os.environ, "TRUNK_STAGING_DIR": folder}
+        subprocess.run([sys.executable, __file__], env=env, check=True)
+
+        found = {path: path.read_bytes() for path in dist.rglob("*") if path.is_file()}
+        sidecars = {path: data for path, data in found.items() if path.suffix in (".gz", ".br")}
+        expected = {}
+        for path, raw in found.items():
+            if path.suffix not in COMPRESSIBLE_SUFFIXES or len(raw) < MIN_COMPRESS_BYTES:
+                continue
+            alone = {".gz": gzip.compress(raw, compresslevel=9, mtime=0)}
+            if compress_br is not None:
+                alone[".br"] = compress_br(path, raw)
+            for suffix, data in alone.items():
+                if len(data) < len(raw):
+                    expected[path.with_name(path.name + suffix)] = data
+        assert len(expected) > 30
+        assert sidecars == expected
+        assert b"start();" not in found[dist / "index.html"]
+    print("OK")
+    return 0
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(self_test() if sys.argv[1:] == ["--self-test"] else main())

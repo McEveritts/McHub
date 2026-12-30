@@ -188,7 +188,7 @@ For the full security model, trusted-proxy handling, rate limits, and private vu
 - [`site/`](site) — Static AetherFlow UI v2 GitHub Pages project site deployed by [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
 - [`deploy/`](deploy) — Hardened `systemd` unit and Caddy/Nginx reverse-proxy examples.
 - [`helpers/pot-provider/`](helpers/pot-provider) — Build recipe for the PO-token helper shipped in the Linux release archives.
-- [`scripts/`](scripts) — `build.sh`, `dev.sh`, `lean.py` (builds with less work, see [`docs/BUILDING.md`](docs/BUILDING.md)), `build_pot_helper.sh`, `finalize_dist.py`, `stage_pages.sh`, and reproducible player vendor scripts.
+- [`scripts/`](scripts) — `build.sh`, `dev.sh`, `gate.py` (every check of CI with one command), `web_dist.py` (gets the web app from CI, or builds it), `lean.py` (builds with less work, see [`docs/BUILDING.md`](docs/BUILDING.md)), `build_pot_helper.sh`, `finalize_dist.py`, `stage_pages.sh`, and reproducible player vendor scripts.
 
 ### Local Checks
 

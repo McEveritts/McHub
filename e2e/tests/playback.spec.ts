@@ -9,9 +9,12 @@ test('a movie plays, pauses, and returns to its page', async ({ page }) => {
   await expect(page).toHaveURL(/\/watch\/demo-movie-wildrobot/);
   await expectPlaying(page);
 
-  // Moving the mouse brings back the controls, which hide during playback.
-  await page.mouse.move(400, 300);
-  await page.getByRole('group', { name: 'Playback controls' }).getByRole('button', { name: 'Pause' }).click();
+  // The controls hide during playback, but stay while the movie is paused.
+  await page.keyboard.press('Space');
+  await expect(playerVideo(page)).toHaveJSProperty('paused', true);
+  await page.getByRole('group', { name: 'Playback controls' }).getByRole('button', { name: 'Play', exact: true }).click();
+  await expectPlaying(page);
+  await page.keyboard.press('Space');
   await expect(playerVideo(page)).toHaveJSProperty('paused', true);
 
   await page.getByRole('button', { name: 'Back', exact: true }).click();

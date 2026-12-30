@@ -4,7 +4,9 @@
   "type": "module",
   "description": "Browser smoke tests for McHub. See README.md.",
   "scripts": {
-    "test": "playwright test"
+    "test": "playwright test",
+    "check": "playwright test -c check.config.ts",
+    "shots": "node shots/cli.mjs"
   },
   "engines": {
     "node": ">=20.11"
