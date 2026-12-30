@@ -574,8 +574,13 @@ impl MusicUiContext {
     fn apply_restored_queue_paused(&self, saved: MusicQueueState) {
         let pre_pos = self.live_position_ms_for_tracker();
         self.finalize_play(PlayExitReason::NonSkipExit, pre_pos, false);
+        self.clear_preload();
+        bridge::engine_stop_and_clear();
+        let _ = self.playback.try_set(None);
+        let _ = self.load_state.try_set(MusicLoadState::Idle);
+        let _ = self.autoplay_blocked.try_set(false);
         let has_items = !saved.items.is_empty();
-        let pos = saved.position_ms;
+        let pos = if has_items { saved.position_ms } else { 0 };
         let dur = saved
             .current
             .and_then(|i| saved.items.get(i as usize))
@@ -594,12 +599,17 @@ impl MusicUiContext {
         self.note_queue_saved(self.queue_edit_seq.try_get_value().unwrap_or(0), pos);
         let _ = self.queue.try_set(saved);
         let _ = self.queue_ended.try_set(false);
+        let _ = self.position_ms.try_set(pos);
+        let _ = self.duration_ms.try_set(dur);
         if has_items {
-            let _ = self.position_ms.try_set(pos);
-            let _ = self.duration_ms.try_set(dur);
             if self.mode.get_untracked() == MusicPlayerMode::Off {
                 let _ = self.mode.try_set(MusicPlayerMode::Mini);
             }
+        } else if self.mode.get_untracked() != MusicPlayerMode::Off {
+            let _ = self.now_playing_open.try_set(false);
+            let _ = self.queue_drawer_open.try_set(false);
+            let _ = self.lyrics_open.try_set(false);
+            let _ = self.mode.try_set(MusicPlayerMode::Off);
         }
     }
 
@@ -1527,9 +1537,7 @@ impl MusicUiContext {
             q.repeat = repeat;
             q.revision = q.revision.saturating_add(1);
         });
-        if repeat == MusicRepeatMode::One {
-            self.clear_preload();
-        }
+        self.clear_preload();
         self.schedule_queue_save(false);
     }
 
@@ -2781,12 +2789,9 @@ impl MusicUiContext {
                     self.apply_prefs_sync_decision(decision, None);
                 }
             }
-            WsServerEvent::MusicQueueChanged {
-                revision,
-                origin_device_id,
-            } => {
+            WsServerEvent::MusicQueueChanged { revision, .. } => {
                 let known = self.server_queue_revision.try_get_value().unwrap_or(0);
-                if origin_device_id != &self.local_device_id() && *revision > known {
+                if should_pull_queue_revision(*revision, known, self.is_queue_idle()) {
                     self.pull_queue_from_other_device();
                 }
             }
@@ -2841,21 +2846,22 @@ impl MusicUiContext {
             if saved.revision <= known {
                 return;
             }
-            if saved.updated_by_device_id == this.local_device_id() {
-                let _ = this.server_queue_revision.try_set_value(saved.revision);
-                return;
-            }
-            let summary = saved
-                .current
-                .and_then(|i| saved.items.get(i as usize))
-                .map(|e| {
-                    let artists = e.track.artist_display();
-                    if artists.is_empty() {
-                        e.track.title.clone()
-                    } else {
-                        format!("{} by {artists}", e.track.title)
-                    }
-                });
+            let from_other_device = saved.updated_by_device_id != this.local_device_id();
+            let summary = from_other_device
+                .then(|| {
+                    saved
+                        .current
+                        .and_then(|i| saved.items.get(i as usize))
+                        .map(|e| {
+                            let artists = e.track.artist_display();
+                            if artists.is_empty() {
+                                e.track.title.clone()
+                            } else {
+                                format!("{} by {artists}", e.track.title)
+                            }
+                        })
+                })
+                .flatten();
             this.apply_restored_queue_paused(saved);
             if let Some(summary) = summary {
                 if this.remote_handoff.with_untracked(Option::is_none) {
@@ -4720,6 +4726,13 @@ impl MusicUiContext {
     }
 }
 
+/// Whether a `MusicQueueChanged` WebSocket event should pull the server queue.
+/// Tabs in the same browser share one `device_id`, so an idle sibling tab still pulls newer
+/// revisions while the tab that wrote the revision ignores its own echo.
+fn should_pull_queue_revision(revision: i64, known_revision: i64, idle: bool) -> bool {
+    idle && revision > known_revision
+}
+
 /// Provides the single [`MusicUiContext`] inside `AuthenticatedShell`.
 pub fn provide_music_context() -> MusicUiContext {
     let ctx = MusicUiContext {
@@ -4996,5 +5009,45 @@ mod tests {
         assert_eq!(MusicSleepTimer::default(), MusicSleepTimer::Off);
         assert_ne!(MusicSleepTimer::UntilEpochMs(1234), MusicSleepTimer::Off);
         assert_ne!(MusicSleepTimer::EndOfTrack, MusicSleepTimer::EndOfAlbum);
+    }
+
+    #[test]
+    fn queue_sync_pulls_newer_revisions_for_idle_sibling_tabs_only() {
+        assert!(should_pull_queue_revision(6, 5, true));
+        assert!(!should_pull_queue_revision(5, 5, true));
+        assert!(!should_pull_queue_revision(4, 5, true));
+        assert!(!should_pull_queue_revision(6, 5, false));
+    }
+
+    #[test]
+    fn restore_paused_clears_stale_playback_error_and_hides_empty_mini_player() {
+        Owner::new().with(|| {
+            let music = provide_music_context();
+            music.mode.set(MusicPlayerMode::Mini);
+            music.playback.set(Some(MusicPlayback {
+                track_ref: "trk_old".to_string(),
+                url: "/stream/old".to_string(),
+                ..Default::default()
+            }));
+            music
+                .load_state
+                .set(MusicLoadState::Failed("old error".to_string()));
+            music.autoplay_blocked.set(true);
+
+            music.apply_restored_queue_paused(saved_queue(95_000));
+            assert!(music.playback.get_untracked().is_none());
+            assert_eq!(music.load_state.get_untracked(), MusicLoadState::Idle);
+            assert!(!music.autoplay_blocked.get_untracked());
+            assert_eq!(music.position_ms.get_untracked(), 95_000);
+            assert_eq!(music.mode.get_untracked(), MusicPlayerMode::Mini);
+
+            music.apply_restored_queue_paused(MusicQueueState {
+                revision: 8,
+                ..Default::default()
+            });
+            assert_eq!(music.mode.get_untracked(), MusicPlayerMode::Off);
+            assert_eq!(music.position_ms.get_untracked(), 0);
+            assert_eq!(music.duration_ms.get_untracked(), 0);
+        });
     }
 }
