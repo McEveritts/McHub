@@ -609,12 +609,19 @@ pub fn MusicAddToPlaylistSheet() -> impl IntoView {
         }
 
         let pid = pl.id.clone();
+        let req_open_seq = open_seq.try_get_value();
         adding_id.set(Some(pid.clone()));
         duplicate_prompt.set(None);
         err_msg.set(None);
 
         spawn_local(async move {
-            match fetch_all_playlist_items(&pid).await {
+            let res = fetch_all_playlist_items(&pid).await;
+            if open_seq.try_get_value() != req_open_seq
+                || !open.try_get_untracked().unwrap_or(false)
+            {
+                return;
+            }
+            match res {
                 Ok(existing_items) => {
                     let existing_item_ids: HashSet<String> =
                         existing_items.iter().map(|i| i.item_id.clone()).collect();

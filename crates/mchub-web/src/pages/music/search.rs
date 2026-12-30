@@ -718,6 +718,7 @@ pub fn MusicSearchPage(query: String) -> impl IntoView {
     let suggestions_open = RwSignal::new(false);
     let highlighted_idx = RwSignal::new(None::<usize>);
     let resolving_link = RwSignal::new(false);
+    let resolve_seq = StoredValue::new(0u64);
     let last_resolved_url = RwSignal::new(None::<String>);
 
     let data = RwSignal::new(None::<Result<MusicSearchResponse, String>>);
@@ -811,8 +812,15 @@ pub fn MusicSearchPage(query: String) -> impl IntoView {
     });
 
     let resolve_and_open_link = move |raw_url: String| {
+        let seq = resolve_seq
+            .try_update_value(|n| {
+                *n = n.wrapping_add(1);
+                *n
+            })
+            .unwrap_or(1);
         let trimmed = raw_url.trim().to_string();
         if trimmed.starts_with("/music") {
+            resolving_link.set(false);
             suggestions_open.set(false);
             app.navigate(&trimmed);
             return;
@@ -825,7 +833,9 @@ pub fn MusicSearchPage(query: String) -> impl IntoView {
                 encode_uri_component(&trimmed)
             );
             let res = api_get::<MusicResolveResponse>(&url).await;
-            let _ = resolving_link.try_set(false);
+            if resolve_seq.try_get_value() != Some(seq) || resolving_link.try_set(false).is_some() {
+                return;
+            }
             match res {
                 Ok(resolved) if resolved.path.starts_with("/music") => {
                     app.replace_path(&resolved.path);
@@ -841,6 +851,8 @@ pub fn MusicSearchPage(query: String) -> impl IntoView {
     };
 
     let run_search_query = move |raw: String| {
+        let _ = resolve_seq.try_update_value(|n| *n = n.wrapping_add(1));
+        resolving_link.set(false);
         let q = raw.trim().to_string();
         suggestions_open.set(false);
         highlighted_idx.set(None);

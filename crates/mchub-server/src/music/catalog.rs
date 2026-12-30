@@ -73,6 +73,8 @@ const TTL_CHARTS_NEW_SECS: i64 = 6 * 3_600;
 const TTL_ARTIST_MOOD_SECS: i64 = 24 * 3_600;
 const TTL_ALBUM_SECS: i64 = 7 * 86_400;
 const TTL_LYRICS_CREDITS_SECS: i64 = 30 * 86_400;
+/// Plain lyrics, while it is not known whether there are synced ones.
+const TTL_LYRICS_UNSURE_SECS: i64 = 3_600;
 const TTL_NEGATIVE_SECS: i64 = 5 * 60;
 const TTL_NETWORK_ERROR_SECS: i64 = 30;
 /// Expired positive entries remain persisted for up to 7 extra days so stale-while-error
@@ -393,6 +395,24 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, YouTubeError>>,
 {
+    cached_fetch_with_ttl(cache, cache_key, kind, || async move {
+        Ok((fetch_fn().await?, ttl_secs))
+    })
+    .await
+}
+
+/// [`cached_fetch`] for an answer that itself decides how many seconds it is kept.
+async fn cached_fetch_with_ttl<T, F, Fut>(
+    cache: &TubeCache,
+    cache_key: &str,
+    kind: &str,
+    fetch_fn: F,
+) -> ApiResult<CachedFetch<T>>
+where
+    T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(T, i64), YouTubeError>>,
+{
     let now = now_unix();
 
     // 1. Unlocked fast path.
@@ -446,7 +466,7 @@ where
 
     // 3. Call upstream.
     match fetch_fn().await {
-        Ok(fresh_val) => {
+        Ok((fresh_val, ttl_secs)) => {
             let write_now = now_unix();
             let env = KvEnvelope {
                 fresh_until: write_now.saturating_add(ttl_secs),
@@ -889,13 +909,24 @@ fn annotate_album_summaries(
                 favs.insert(row?);
             }
         }
-        // Per-album library track count
+        // Per-album library track count (including tracks shared across releases)
         {
+            let numbered_ph = (2..=(chunk.len() + 1))
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             let sql = format!(
-                "SELECT t.album_id, COUNT(*) FROM music_library_tracks lt
-                 JOIN music_tracks t ON t.id = lt.track_id
-                 WHERE lt.user_id = ?1 AND t.album_id IN ({ph})
-                 GROUP BY t.album_id"
+                "SELECT aid, COUNT(DISTINCT track_id) FROM (
+                     SELECT mat.album_id AS aid, lt.track_id
+                     FROM music_library_tracks lt
+                     JOIN music_album_tracks mat ON mat.track_id = lt.track_id
+                     WHERE lt.user_id = ?1 AND mat.album_id IN ({numbered_ph})
+                     UNION
+                     SELECT t.album_id AS aid, lt.track_id
+                     FROM music_library_tracks lt
+                     JOIN music_tracks t ON t.id = lt.track_id
+                     WHERE lt.user_id = ?1 AND t.album_id IN ({numbered_ph})
+                 ) GROUP BY aid"
             );
             let mut stmt = conn.prepare(&sql)?;
             for row in stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
@@ -988,13 +1019,23 @@ fn annotate_and_filter_shelves(
 ) -> ApiResult<()> {
     let allow_explicit = load_allow_explicit(conn, user_id);
     let mut tracks: Vec<MusicTrack> = Vec::new();
+    let mut orig_track_nos: Vec<Option<u16>> = Vec::new();
     let mut albums: Vec<MusicAlbumSummary> = Vec::new();
     let mut artists: Vec<MusicArtistSummary> = Vec::new();
 
     for shelf in shelves.iter() {
         for item in &shelf.items {
             match item {
-                MusicItem::Track(t) | MusicItem::Video(t) => tracks.push(t.clone()),
+                MusicItem::Track(t) | MusicItem::Video(t) => {
+                    // Chart / shelf rankings in `track_no` are display positions, not album
+                    // track numbers; strip them before recording-identity annotation and
+                    // restore them afterwards unless the user has a Get Info override.
+                    orig_track_nos.push(t.track_no);
+                    let mut clean = t.clone();
+                    clean.track_no = None;
+                    clean.disc_no = None;
+                    tracks.push(clean);
+                }
                 MusicItem::Album(a) => albums.push(a.clone()),
                 MusicItem::Artist(a) => artists.push(a.clone()),
                 _ => {}
@@ -1003,6 +1044,11 @@ fn annotate_and_filter_shelves(
     }
 
     store::annotate(conn, user_id, &mut tracks)?;
+    for (trk, orig_no) in tracks.iter_mut().zip(orig_track_nos) {
+        if trk.track_no.is_none() {
+            trk.track_no = orig_no;
+        }
+    }
     annotate_album_summaries(conn, user_id, &mut albums)?;
     annotate_artist_summaries(conn, user_id, &mut artists)?;
 
@@ -1073,6 +1119,21 @@ fn shelf_songs(shelves: &[RawShelf]) -> impl Iterator<Item = &RawTrack> {
         })
 }
 
+/// Records non-album tracks (playlists, charts, shelves, search, radio) in the seen-song cache
+/// without their row/chart index in `track_no`, so playlist/chart positions are never stored as
+/// album track numbers.
+fn note_seen_non_album_songs<'a>(cache: &TubeCache, songs: impl IntoIterator<Item = &'a RawTrack>) {
+    let cleaned: Vec<RawTrack> = songs
+        .into_iter()
+        .map(|s| {
+            let mut c = s.clone();
+            c.track_no = None;
+            c
+        })
+        .collect();
+    cache.note_seen_songs(&cleaned);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_browse_raw(
     cache: &TubeCache,
@@ -1110,7 +1171,7 @@ async fn fetch_browse_raw(
         Ok(parsed)
     })
     .await?;
-    cache.note_seen_songs(shelf_songs(&page.value.shelves));
+    note_seen_non_album_songs(cache, shelf_songs(&page.value.shelves));
     Ok(page)
 }
 
@@ -1222,7 +1283,7 @@ async fn fetch_artist_raw(
         Ok(parsed)
     })
     .await?;
-    cache.note_seen_songs(shelf_songs(&page.value.shelves));
+    note_seen_non_album_songs(cache, shelf_songs(&page.value.shelves));
     Ok(page)
 }
 
@@ -1315,7 +1376,7 @@ async fn fetch_playlist_raw(
         Ok(parsed)
     })
     .await?;
-    cache.note_seen_songs(&page.value.tracks);
+    note_seen_non_album_songs(cache, &page.value.tracks);
     Ok(page)
 }
 
@@ -1366,9 +1427,9 @@ async fn fetch_search_raw(
         Ok(parse_search(&json, norm_filter.as_deref()))
     })
     .await?;
-    cache.note_seen_songs(page.value.songs.iter().chain(&page.value.videos));
+    note_seen_non_album_songs(cache, page.value.songs.iter().chain(&page.value.videos));
     if let Some(RawItem::Track(song) | RawItem::Video(song)) = &page.value.top {
-        cache.note_seen_songs([song]);
+        note_seen_non_album_songs(cache, [song]);
     }
     Ok(page)
 }
@@ -1467,7 +1528,7 @@ async fn fetch_next_radio_raw(
         Ok(parsed)
     })
     .await?;
-    cache.note_seen_songs(&page.value.tracks);
+    note_seen_non_album_songs(cache, &page.value.tracks);
     Ok(page)
 }
 
@@ -1478,9 +1539,9 @@ async fn fetch_lyrics_raw(
     lane: Lane,
 ) -> ApiResult<CachedFetch<RawLyricsPage>> {
     let key = format!("v1:lyrics:{}", compact_key_part(lyrics_browse_id));
-    cached_fetch(cache, &key, "lyrics", TTL_LYRICS_CREDITS_SECS, || async {
+    cached_fetch_with_ttl(cache, &key, "lyrics", || async {
         // 1. Prefer line-synced lyrics via ANDROID_MUSIC.
-        if let Ok(timed_json) = upstream
+        let plain_ttl = match upstream
             .browse(
                 Some(lyrics_browse_id),
                 None,
@@ -1490,11 +1551,16 @@ async fn fetch_lyrics_raw(
             )
             .await
         {
-            let timed = parse_lyrics_timed(&timed_json);
-            if !timed.lines.is_empty() {
-                return Ok(timed);
+            Ok(timed_json) => {
+                let timed = parse_lyrics_timed(&timed_json);
+                if !timed.lines.is_empty() {
+                    return Ok((timed, TTL_LYRICS_CREDITS_SECS));
+                }
+                TTL_LYRICS_CREDITS_SECS
             }
-        }
+            Err(YouTubeError::NotFound(_)) => TTL_LYRICS_CREDITS_SECS,
+            Err(_) => TTL_LYRICS_UNSURE_SECS,
+        };
         // 2. Fallback to plain lyrics via WEB_REMIX.
         let web_json = upstream
             .browse(
@@ -1509,7 +1575,7 @@ async fn fetch_lyrics_raw(
         if plain.lines.is_empty() {
             return Err(YouTubeError::NotFound("Lyrics not available".into()));
         }
-        Ok(plain)
+        Ok((plain, plain_ttl))
     })
     .await
 }
@@ -3493,7 +3559,17 @@ async fn ytm_playlist_with(
     )
     .await?;
     let raw = cached.value;
-    let mut tracks: Vec<MusicTrack> = raw.tracks.iter().map(|t| map_track(crypto, t)).collect();
+    // Playlist row numbers are playlist positions, not album track numbers.
+    let mut tracks: Vec<MusicTrack> = raw
+        .tracks
+        .iter()
+        .map(|t| {
+            let mut trk = map_track(crypto, t);
+            trk.track_no = None;
+            trk.disc_no = None;
+            trk
+        })
+        .collect();
 
     let db_c = db.clone();
     let uid = user_id.to_string();
@@ -3990,6 +4066,18 @@ fn raw_video_type_to_source_kind(vt: RawVideoType) -> TrackSourceKind {
     }
 }
 
+/// The row about `video_id` in its own queue: its own, or that of the song it is the other version
+/// of. Any other row is another song.
+fn row_of_video<'a>(next: &'a RawNextPage, video_id: &str) -> Option<&'a RawTrack> {
+    let row = |id: &str| next.tracks.iter().find(|t| t.video_id == id);
+    row(video_id).or_else(|| {
+        next.counterparts
+            .iter()
+            .filter(|(_, other)| other.video_id == video_id)
+            .find_map(|(primary, _)| row(primary))
+    })
+}
+
 /// Pure, testable order in which the playable audio id of a song is found:
 /// 1. Known `atv` source in `music_track_sources` (or `next` confirms ATV / ATV counterpart).
 /// 2. Album's `OLAK5uy_` audio playlist matched by position AND duration within 7 s, else by
@@ -4080,12 +4168,7 @@ pub(crate) async fn resolve_audio_with(
                 });
             }
 
-            if let Some(first) = next
-                .tracks
-                .iter()
-                .find(|t| t.video_id == orig_vid)
-                .or_else(|| next.tracks.first())
-            {
+            if let Some(first) = row_of_video(&next, &orig_vid) {
                 if first.video_id == orig_vid && first.video_type.is_audio_track() {
                     let dur = first.duration_ms.or(duration_ms);
                     return Ok(ResolvedAudio {
@@ -4295,6 +4378,15 @@ pub async fn resolve_audio(
     .await
 }
 
+/// True if YouTube could not be asked, which says nothing about what was asked for.
+fn is_unanswered(err: &ApiError) -> bool {
+    match err.status_code() {
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => true,
+        StatusCode::BAD_GATEWAY => err.to_string().contains("network error"),
+        _ => false,
+    }
+}
+
 pub(crate) async fn track_info_with(
     db: &Db,
     cache: &TubeCache,
@@ -4333,26 +4425,33 @@ pub(crate) async fn track_info_with(
 
     // 3. Fetch `/next` for the video to collect title, artists, album, duration, year, thumbnails.
     let mut raw_track: Option<RawTrack> = None;
-    if let Ok(next_cached) = fetch_next_single_raw(cache, upstream, vid, lane).await {
-        raw_track = next_cached
-            .value
-            .tracks
-            .into_iter()
-            .find(|t| t.video_id == vid);
+    let mut unanswered: Option<ApiError> = None;
+    match fetch_next_single_raw(cache, upstream, vid, lane).await {
+        Ok(next_cached) => {
+            raw_track = next_cached
+                .value
+                .tracks
+                .into_iter()
+                .find(|t| t.video_id == vid);
+        }
+        Err(err) => unanswered = Some(err).filter(is_unanswered),
     }
 
     // 4. The page is still better than nothing, then the credits dialog (`MPTC<vid>`).
     raw_track = raw_track.or(seen);
     if raw_track.is_none() {
-        if let Ok(cred_cached) = fetch_credits_raw(cache, upstream, vid, lane).await {
-            raw_track = cred_cached.value.track_meta;
+        match fetch_credits_raw(cache, upstream, vid, lane).await {
+            Ok(cred_cached) => raw_track = cred_cached.value.track_meta,
+            Err(err) => unanswered = unanswered.or(Some(err).filter(is_unanswered)),
         }
     }
 
     match (raw_track, known) {
         (Some(raw), _) => Ok(mint_input_from_raw(vid, raw)),
         (None, Some(known)) => Ok(known),
-        (None, None) => Err(ApiError::NotFound(format!("Track {vid} not found"))),
+        (None, None) => {
+            Err(unanswered.unwrap_or_else(|| ApiError::NotFound(format!("Track {vid} not found"))))
+        }
     }
 }
 
@@ -5177,6 +5276,135 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_video_missing_from_its_own_queue_is_not_taken_for_another_song() {
+        let (_dir, db, cache, _crypto) = setup_env();
+        // The queue starts with "Not Like Us", and the search would find that song.
+        let mock = MockUpstream::new(|key| {
+            if key.starts_with("next:") {
+                Ok(fixture("next_radio"))
+            } else if key.starts_with("search:") {
+                Ok(fixture("search_songs"))
+            } else {
+                Err(YouTubeError::NotFound(key.to_string()))
+            }
+        });
+        let found = resolve_audio_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(found.video_id, "OtherVideo1");
+        assert!(found.is_video_audio);
+        assert!(found.learned.iter().all(|s| s.video_id == "OtherVideo1"));
+    }
+
+    #[tokio::test]
+    async fn a_video_listed_as_the_other_version_of_a_song_is_that_song() {
+        let (_dir, db, cache, _crypto) = setup_env();
+        let row = |vid: &str| {
+            json!({ "playlistPanelVideoRenderer": {
+                "videoId": vid,
+                "title": { "runs": [{ "text": "Not Like Us" }] },
+                "longBylineText": { "runs": [{ "text": "Kendrick Lamar" }] },
+                "lengthText": { "runs": [{ "text": "4:35" }] },
+            } })
+        };
+        let wrapper = json!({ "playlistPanelVideoWrapperRenderer": {
+            "primaryRenderer": row("MainVersion"),
+            "counterpart": [{ "counterpartRenderer": row("OtherVideo1") }],
+        } });
+        let mock = MockUpstream::new(move |key| {
+            if key.starts_with("next:") {
+                let mut page = fixture("next_radio");
+                let rows = page
+                    .pointer_mut("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs/0/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents")
+                    .and_then(Value::as_array_mut)
+                    .unwrap();
+                *rows = vec![wrapper.clone()];
+                Ok(page)
+            } else if key.starts_with("search:") {
+                Ok(fixture("search_songs"))
+            } else {
+                Err(YouTubeError::NotFound(key.to_string()))
+            }
+        });
+        let found = resolve_audio_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(found.video_id, "phLb_SoPBlA");
+        assert!(!found.is_video_audio);
+    }
+
+    #[tokio::test]
+    async fn a_song_is_only_missing_when_youtube_says_so() {
+        async fn status_when(next: YouTubeError, credits: YouTubeError) -> StatusCode {
+            let (_dir, db, cache, _crypto) = setup_env();
+            let mock = MockUpstream::new(move |key| {
+                Err(if key.starts_with("next:") {
+                    next.clone()
+                } else {
+                    credits.clone()
+                })
+            });
+            // The second answer comes from the cache and must be the same.
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let err = track_info_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+                    .await
+                    .expect_err("no details, no song");
+                seen.push(err.status_code());
+            }
+            assert_eq!(seen[0], seen[1]);
+            seen[0]
+        }
+        let limited = || YouTubeError::RateLimited("HTTP 429".into());
+        let offline = || YouTubeError::Network("timeout".into());
+        let nothing = || YouTubeError::NotFound("Credits not available".into());
+        let empty = || YouTubeError::Parse("no queue or tabs".into());
+
+        assert_eq!(
+            status_when(limited(), limited()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            status_when(offline(), nothing()).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            status_when(empty(), limited()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(status_when(empty(), nothing()).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn plain_lyrics_are_kept_for_long_only_when_there_are_no_synced_ones() {
+        async fn kept_for(android: Result<Value, YouTubeError>) -> i64 {
+            let (_dir, _db, cache, _crypto) = setup_env();
+            let mock = MockUpstream::new(move |key| {
+                if key.starts_with("browse:android:") {
+                    android.clone()
+                } else {
+                    Ok(fixture("lyrics_web"))
+                }
+            });
+            let page = fetch_lyrics_raw(&cache, &mock, "MPLYt_test", Lane::Foreground)
+                .await
+                .unwrap();
+            assert!(!page.value.synced);
+            let now = now_unix();
+            let key = format!("v1:lyrics:{}", compact_key_part("MPLYt_test"));
+            let kept = read_envelope::<RawLyricsPage>(&cache, &key, now)
+                .await
+                .expect("stored answer");
+            kept.fresh_until - now
+        }
+        assert!(kept_for(Err(YouTubeError::Network("timeout".into()))).await <= 3_600);
+        assert!(kept_for(Err(YouTubeError::RateLimited("HTTP 429".into()))).await <= 3_600);
+        let month = TTL_LYRICS_CREDITS_SECS - 60;
+        assert!(kept_for(Ok(json!({}))).await > month);
+        assert!(kept_for(Err(YouTubeError::NotFound("none".into()))).await > month);
+    }
+
     #[test]
     fn only_answers_from_youtube_are_repeated_for_long() {
         let paused = YouTubeError::RateLimited(
@@ -5624,6 +5852,17 @@ mod tests {
         assert_eq!(pl.body.playlist.title, "Presenting Kendrick Lamar");
         assert_eq!(pl.body.items.len(), 6);
         assert_eq!(pl.body.next_cursor, None);
+        // Playlist row numbers must never be treated as album track numbers on the playlist page
+        // or in the seen-song cache.
+        assert!(pl.body.items.iter().all(|it| it.track.track_no.is_none()));
+        if let Some(seen_info) = pl
+            .body
+            .items
+            .first()
+            .and_then(|item| seen_track_info(&cache, &item.track.track_ref))
+        {
+            assert_eq!(seen_info.track_no, None);
+        }
 
         // Rows of different pages never share an id, or the second page would be
         // dropped as a repeat of the first.
@@ -6095,6 +6334,13 @@ mod tests {
                 item,
                 MusicItem::Track(t) if t.track_no == Some((i + 1) as u16)
             )));
+        // Chart row numbers are display ranks only and must NOT leak into the seen-song cache
+        // (where they would be stored as album track numbers on favorite/add).
+        if let Some(MusicItem::Track(first_chart_track)) = us.body.shelves[0].items.first() {
+            let seen_info = seen_track_info(&cache, &first_chart_track.track_ref)
+                .expect("chart track cached in seen_songs");
+            assert_eq!(seen_info.track_no, None);
+        }
 
         assert_eq!(us.body.shelves[1].title, "Top 100");
         assert_eq!(us.body.shelves[1].style, MusicShelfStyle::SongRows);

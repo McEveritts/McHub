@@ -147,6 +147,7 @@ const engine = {
   crossfadeOutIdx: -1,
   crossfadeInIdx: -1,
   gaplessTimer: null,
+  gaplessClearTimer: null,
   sleepFadeTimer: null,
   wakeInterval: null,
   lastTickWallMs: 0,
@@ -395,6 +396,19 @@ function cancelSleepFade() {
   }
 }
 
+function cancelGaplessClearTimer(clearStandby) {
+  if (engine.gaplessClearTimer !== null) {
+    clearTimeout(engine.gaplessClearTimer);
+    engine.gaplessClearTimer = null;
+    if (clearStandby && !engine.ios) {
+      const standby = standbyDeck();
+      if (standby && standby.src) {
+        clearDeckElement(standby);
+      }
+    }
+  }
+}
+
 function cancelGaplessMonitor() {
   if (engine.gaplessTimer !== null) {
     clearInterval(engine.gaplessTimer);
@@ -446,7 +460,7 @@ function clearDeckElement(deck) {
 }
 
 function applySeekSafely(deck, targetSecs) {
-  if (!deck || !deck.el || !Number.isFinite(targetSecs) || targetSecs <= 0) {
+  if (!deck || !deck.el || !Number.isFinite(targetSecs) || targetSecs < 0) {
     return;
   }
   const dur = deck.el.duration;
@@ -686,22 +700,29 @@ function executeGaplessSwap(kind, startedFromEndedAt) {
   engine.metrics.lastTransitionKind = kind;
   engine.metrics.lastCrossfadeMs = 0;
 
+  const oldLoadSeq = outDeck.loadSeq;
   playDeckElement(inDeck);
   safeCall(engine.callbacks?.onDeckTransition, inDeck.entryId, inDeck.trackRef, kind);
 
   // Let the final ~40ms of the outgoing deck finish naturally if swapped via lookahead,
   // then pause & clear the old deck cleanly.
   if (kind === "gapless") {
-    const oldSrc = outDeck.src;
-    setTimeout(() => {
-      // The next song may already be loading into this deck.
-      if (engine.activeIdx !== oldIdx && engine.decks[oldIdx]?.src === oldSrc) {
-        clearDeckElement(engine.decks[oldIdx]);
-        applyGainAndEqNow();
-      }
-    }, 80);
+    cancelGaplessClearTimer(false);
+    if (engine.activeIdx !== oldIdx && engine.decks[oldIdx]?.loadSeq === oldLoadSeq) {
+      engine.gaplessClearTimer = setTimeout(() => {
+        engine.gaplessClearTimer = null;
+        // The next song may already be loading into this deck (its loadSeq would have advanced).
+        if (engine.activeIdx !== oldIdx && engine.decks[oldIdx]?.loadSeq === oldLoadSeq) {
+          clearDeckElement(engine.decks[oldIdx]);
+          applyGainAndEqNow();
+        }
+      }, 80);
+    }
   } else {
-    clearDeckElement(engine.decks[oldIdx]);
+    cancelGaplessClearTimer(false);
+    if (engine.activeIdx !== oldIdx && engine.decks[oldIdx]?.loadSeq === oldLoadSeq) {
+      clearDeckElement(engine.decks[oldIdx]);
+    }
   }
   return true;
 }
@@ -994,6 +1015,7 @@ export function initMusicEngine(
 export function destroyMusicEngine() {
   cancelSleepFade();
   cancelGaplessMonitor();
+  cancelGaplessClearTimer(false);
   cancelCrossfade(false);
   if (engine.wakeInterval !== null) {
     clearInterval(engine.wakeInterval);
@@ -1101,6 +1123,7 @@ export function engineLoadTrack(
   }
   cancelSleepFade();
   cancelGaplessMonitor();
+  cancelGaplessClearTimer(false);
   cancelCrossfade(true);
 
   if (!engine.ios) {
@@ -1160,6 +1183,7 @@ export function enginePlay() {
 export function enginePause() {
   const wasFading = stopSleepFadeTimer();
   cancelGaplessMonitor();
+  cancelGaplessClearTimer(true);
   cancelCrossfade(true);
   const deck = activeDeck();
   if (deck) {
@@ -1220,6 +1244,7 @@ export function engineFadeOutAndPause(fadeMs) {
 
 export function engineSeek(posSecs) {
   cancelGaplessMonitor();
+  cancelGaplessClearTimer(true);
   cancelCrossfade(true);
   const deck = activeDeck();
   if (!deck || !deck.el || !Number.isFinite(posSecs)) {
@@ -1236,6 +1261,7 @@ export function engineSeek(posSecs) {
 export function engineStopAndClear() {
   cancelSleepFade();
   cancelGaplessMonitor();
+  cancelGaplessClearTimer(false);
   cancelCrossfade(false);
   engine.pendingIosNext = null;
   engine.lastTransitionOutMs = -1;
@@ -1269,9 +1295,20 @@ export function enginePreloadNext(url, trackRef, entryId, loudnessCentiDb, hasLo
   if (!standby || !standby.el) {
     return;
   }
-  if (standby.trackRef === trackRef && standby.entryId === entryId && standby.src === url) {
+  cancelGaplessClearTimer(true);
+  if (
+    standby.trackRef === trackRef &&
+    standby.entryId === entryId &&
+    standby.src === url &&
+    standby.el.paused &&
+    !standby.el.ended &&
+    standby.el.currentTime < 0.05
+  ) {
     return;
   }
+  try {
+    standby.el.pause();
+  } catch {}
   standby.loadSeq += 1;
   standby.isUnlocking = false;
   standby.src = url;
@@ -1293,6 +1330,7 @@ export function enginePreloadNext(url, trackRef, entryId, loudnessCentiDb, hasLo
 export function engineClearPreload() {
   engine.pendingIosNext = null;
   cancelGaplessMonitor();
+  cancelGaplessClearTimer(false);
   if (!engine.ios && !engine.crossfadeActive) {
     const standby = standbyDeck();
     if (standby && standby.src) {

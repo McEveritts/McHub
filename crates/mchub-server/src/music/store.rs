@@ -170,6 +170,17 @@ fn clean_opt(raw: Option<&str>) -> Option<String> {
 /// possible (see [`MusicStore::resolve_or_mint`]). Because `music_track_sources.video_id` is
 /// the PRIMARY KEY, two writers can never mint duplicate `trk_` rows for the same video ID.
 pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> ApiResult<String> {
+    resolve_or_mint_track_excluding(tx, input, &HashSet::new())
+}
+
+/// Variant of [`resolve_or_mint_track`] that refuses metadata-based convergence onto any track ID
+/// in `exclude_ids` (used while ingesting an album page so two distinct rows on the same album
+/// can never collapse into one track).
+pub fn resolve_or_mint_track_excluding(
+    tx: &Transaction<'_>,
+    input: &TrackMintInput,
+    exclude_ids: &HashSet<String>,
+) -> ApiResult<String> {
     let now = now_iso();
 
     // 1. Collect all known video IDs from `sources` + `yt:<id>` track_ref.
@@ -199,34 +210,120 @@ pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> Ap
         }
     }
 
-    // 2. Look up existing canonical `track_id` by explicit `trk_` ref first, then any video_id.
-    let mut existing_id: Option<String> = None;
+    // 2. Look up existing canonical `track_id` by explicit `trk_` ref, any video_id, or matching
+    //    recording identity. Multiple stored rows are merged ONLY when every pair is proven
+    //    compatible (refusing conflicting title, artist, duration, explicit flag, album version,
+    //    or same-album position).
+    let mut source_matched_ids: Vec<String> = Vec::new();
+    let mut explicit_ref_id: Option<String> = None;
+    fn push_matched(matched: &mut Vec<String>, id: String) {
+        if !matched.contains(&id) {
+            matched.push(id);
+        }
+    }
     if let Some(ref tref) = input.track_ref {
         if tref.starts_with("trk_") && is_valid_music_track_ref(tref) {
-            existing_id = tx
+            if let Some(found) = tx
                 .query_row(
                     "SELECT id FROM music_tracks WHERE id = ?1",
                     params![tref],
                     |r| r.get::<_, String>(0),
                 )
-                .optional()?;
-        }
-    }
-    if existing_id.is_none() {
-        for s in &sources {
+                .optional()?
+            {
+                explicit_ref_id = Some(found.clone());
+                push_matched(&mut source_matched_ids, found);
+            }
+        } else if let Some(vid) = tref.strip_prefix("yt:").filter(|v| is_valid_yt_video_id(v)) {
             if let Some(found) = tx
                 .query_row(
                     "SELECT track_id FROM music_track_sources WHERE video_id = ?1",
-                    params![&s.video_id],
+                    params![vid],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
             {
-                existing_id = Some(found);
-                break;
+                explicit_ref_id = Some(found.clone());
+                push_matched(&mut source_matched_ids, found);
             }
         }
     }
+    for s in &sources {
+        if let Some(found) = tx
+            .query_row(
+                "SELECT track_id FROM music_track_sources WHERE video_id = ?1",
+                params![&s.video_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            push_matched(&mut source_matched_ids, found);
+        }
+    }
+
+    let existing_id: Option<String> = if source_matched_ids.len() > 1 {
+        if crate::music::dedup::are_stored_tracks_link_compatible(tx, &source_matched_ids)? {
+            let winner = crate::music::dedup::choose_canonical_winner(tx, &source_matched_ids)?
+                .unwrap_or_else(|| source_matched_ids[0].clone());
+            for other in &source_matched_ids {
+                if other != &winner {
+                    crate::music::dedup::merge_track_into_tx(tx, other, &winner, &now)?;
+                }
+            }
+            Some(winner)
+        } else {
+            // Incompatible stored tracks linked via upstream video IDs must stay separate.
+            explicit_ref_id.or_else(|| source_matched_ids.into_iter().next())
+        }
+    } else if source_matched_ids.len() == 1 {
+        let only_id = source_matched_ids.into_iter().next().unwrap();
+        let mut target_id = only_id.clone();
+        if !input.artists.is_empty() {
+            // A placeholder row stored earlier without artists can converge once metadata arrives,
+            // provided all matched rows are mutually compatible.
+            let had_artists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM music_track_artists WHERE track_id = ?1)",
+                params![&only_id],
+                |r| r.get(0),
+            )?;
+            if !had_artists {
+                let mut ex = exclude_ids.clone();
+                ex.insert(only_id.clone());
+                let meta_matches = crate::music::dedup::find_matching_track_ids_tx(tx, input, &ex)?;
+                if !meta_matches.is_empty() {
+                    let mut combined = vec![only_id.clone()];
+                    for m in meta_matches {
+                        push_matched(&mut combined, m);
+                    }
+                    if crate::music::dedup::are_stored_tracks_link_compatible(tx, &combined)? {
+                        let winner = crate::music::dedup::choose_canonical_winner(tx, &combined)?
+                            .unwrap_or_else(|| only_id.clone());
+                        for other in &combined {
+                            if other != &winner {
+                                crate::music::dedup::merge_track_into_tx(tx, other, &winner, &now)?;
+                            }
+                        }
+                        target_id = winner;
+                    }
+                }
+            }
+        }
+        Some(target_id)
+    } else {
+        let meta_matches = crate::music::dedup::find_matching_track_ids_tx(tx, input, exclude_ids)?;
+        if meta_matches.len() > 1 {
+            let winner = crate::music::dedup::choose_canonical_winner(tx, &meta_matches)?
+                .unwrap_or_else(|| meta_matches[0].clone());
+            for other in &meta_matches {
+                if other != &winner {
+                    crate::music::dedup::merge_track_into_tx(tx, other, &winner, &now)?;
+                }
+            }
+            Some(winner)
+        } else {
+            meta_matches.into_iter().next()
+        }
+    };
 
     // 3. Upsert shared artists and album rows when IDs are supplied.
     let primary_artist_name = input
@@ -321,8 +418,14 @@ pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> Ap
                      THEN ?4 ELSE sort_artist
                  END,
                  album_id = COALESCE(album_id, ?5),
-                 disc_no = COALESCE(disc_no, ?6),
-                 track_no = COALESCE(track_no, ?7),
+                 disc_no = CASE
+                     WHEN album_id IS NULL OR album_id = ?5 THEN COALESCE(disc_no, ?6)
+                     ELSE disc_no
+                 END,
+                 track_no = CASE
+                     WHEN album_id IS NULL OR album_id = ?5 THEN COALESCE(track_no, ?7)
+                     ELSE track_no
+                 END,
                  duration_ms = COALESCE(duration_ms, ?8),
                  explicit = CASE WHEN explicit = 1 OR ?9 = 1 THEN 1 ELSE 0 END,
                  year = COALESCE(year, ?10),
@@ -381,6 +484,25 @@ pub fn resolve_or_mint_track(tx: &Transaction<'_>, input: &TrackMintInput) -> Ap
         )?;
         id
     };
+
+    // 3b. Record this song's membership and position on `album_id` so one canonical track can
+    //     belong to multiple releases (single, studio album, deluxe, compilation) with each
+    //     release keeping its own disc/track numbering.
+    if let Some(ref aid) = album_id {
+        tx.execute(
+            "INSERT INTO music_album_tracks (album_id, track_id, disc_no, track_no)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(album_id, track_id) DO UPDATE SET
+                 disc_no = COALESCE(excluded.disc_no, music_album_tracks.disc_no),
+                 track_no = COALESCE(excluded.track_no, music_album_tracks.track_no)",
+            params![
+                aid,
+                &track_id,
+                input.disc_no.map(i64::from),
+                input.track_no.map(i64::from),
+            ],
+        )?;
+    }
 
     // 4. Populate track artists if none are stored yet.
     if !input.artists.is_empty() {
@@ -532,6 +654,18 @@ pub fn annotate(conn: &Connection, user_id: &str, tracks: &mut [MusicTrack]) -> 
             }
         }
         resolved_ids.push(cid);
+    }
+
+    // Fallback read-only match by recording identity for unminted `yt:` rows whose recording is
+    // already stored under another YouTube video ID.
+    if resolved_ids.iter().any(Option::is_none) {
+        for id in
+            crate::music::dedup::resolve_tracks_by_recording_ro(conn, tracks, &mut resolved_ids)?
+        {
+            if seen_tids.insert(id.clone()) {
+                unique_track_ids.push(id);
+            }
+        }
     }
 
     if unique_track_ids.is_empty() {
@@ -813,6 +947,11 @@ impl MusicStore {
             "UPDATE music_tracks SET unavailable_at = NULL WHERE unavailable_at < ?1",
             params![before],
         )?)
+    }
+
+    /// Repairs any existing duplicate `music_tracks` rows atomically and idempotently.
+    pub fn repair_duplicates(&self) -> ApiResult<crate::music::dedup::DuplicateRepairReport> {
+        crate::music::dedup::repair_duplicate_tracks(&self.db)
     }
 
     /// Runs [`resolve_or_mint_track`] inside an `IMMEDIATE` transaction so concurrent writers
@@ -1308,5 +1447,205 @@ mod tests {
             )
             .unwrap();
         assert_eq!(plays_count, 0);
+    }
+
+    #[test]
+    fn same_recording_converges_across_video_ids_while_distinct_versions_stay_separate() {
+        let (_dir, db) = open_test_db();
+        insert_test_user(&db, "u1", "alice");
+        let store = MusicStore::new(db.clone());
+
+        let base_artist = vec![MusicArtistRef {
+            id: Some("UCartist00000000000001".to_string()),
+            name: "The Midnight Signal".to_string(),
+        }];
+
+        // 1. First seen as a Single (vid A).
+        let id_single = store
+            .resolve_or_mint(&TrackMintInput {
+                track_ref: Some("yt:SingleVid01".to_string()),
+                title: "Beacon Over West Pier".to_string(),
+                artists: base_artist.clone(),
+                album: Some(MusicAlbumRef {
+                    id: Some("MPREb_single01".to_string()),
+                    name: "Beacon Over West Pier - Single".to_string(),
+                }),
+                album_kind: Some(MusicAlbumKind::Single),
+                track_no: Some(1),
+                duration_ms: Some(210_000),
+                explicit: false,
+                sources: vec![TrackSourceInput {
+                    video_id: "SingleVid01".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(210_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Mark favorite and play count on the first id.
+        {
+            let conn = db.conn().unwrap();
+            let now = now_iso();
+            conn.execute(
+                "INSERT INTO music_library_tracks (user_id, track_id, added_at) VALUES ('u1', ?1, ?2)",
+                params![&id_single, &now],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO music_track_user (user_id, track_id, favorite, play_count) VALUES ('u1', ?1, 1, 7)",
+                params![&id_single],
+            )
+            .unwrap();
+        }
+
+        // 2. Reached again via studio album with a DIFFERENT YouTube video_id and +2s duration.
+        let id_album = store
+            .resolve_or_mint(&TrackMintInput {
+                track_ref: Some("yt:AlbumVid001".to_string()),
+                title: "Beacon Over West Pier".to_string(),
+                artists: base_artist.clone(),
+                album: Some(MusicAlbumRef {
+                    id: Some("MPREb_studio01".to_string()),
+                    name: "Frequency Atlas".to_string(),
+                }),
+                album_kind: Some(MusicAlbumKind::Album),
+                track_no: Some(4),
+                duration_ms: Some(212_000),
+                explicit: false,
+                sources: vec![TrackSourceInput {
+                    video_id: "AlbumVid001".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(212_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            id_album, id_single,
+            "same recording on album must converge onto the existing canonical track id"
+        );
+
+        // 3. Reached via Official Music Video title variant with a third video_id.
+        let id_omv = store
+            .resolve_or_mint(&TrackMintInput {
+                track_ref: Some("yt:OmvVid00001".to_string()),
+                title: "The Midnight Signal - Beacon Over West Pier (Official Music Video)"
+                    .to_string(),
+                artists: vec![MusicArtistRef {
+                    id: None,
+                    name: "The Midnight Signal - Topic".to_string(),
+                }],
+                duration_ms: Some(213_000),
+                explicit: false,
+                sources: vec![TrackSourceInput {
+                    video_id: "OmvVid00001".to_string(),
+                    kind: TrackSourceKind::Omv,
+                    duration_ms: Some(213_000),
+                    is_primary: false,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            id_omv, id_single,
+            "official video variant of same recording must converge"
+        );
+
+        // 4. Unseen fourth video_id in search/radio annotates to the canonical track with favorite & plays.
+        let mut radio = vec![MusicTrack {
+            track_ref: "yt:RadioVid001".to_string(),
+            video_id: Some("RadioVid001".to_string()),
+            title: "Beacon Over West Pier".to_string(),
+            artists: base_artist.clone(),
+            duration_ms: Some(211_000),
+            explicit: false,
+            ..Default::default()
+        }];
+        store.annotate("u1", &mut radio).unwrap();
+        assert_eq!(radio[0].track_ref, id_single);
+        assert!(radio[0].state.favorite);
+        assert_eq!(radio[0].play_count, 7);
+
+        // 5. Distinct recordings MUST stay separate: live, remix, acoustic, explicit, clean, cover, missing duration.
+        let distinct_cases = [
+            (
+                "LiveVid0001",
+                "Beacon Over West Pier (Live)",
+                base_artist.clone(),
+                Some(210_000),
+                false,
+            ),
+            (
+                "RemixVid001",
+                "Beacon Over West Pier (Club Remix)",
+                base_artist.clone(),
+                Some(210_000),
+                false,
+            ),
+            (
+                "AcoustVid01",
+                "Beacon Over West Pier (Acoustic)",
+                base_artist.clone(),
+                Some(210_000),
+                false,
+            ),
+            (
+                "ExplVid0001",
+                "Beacon Over West Pier",
+                base_artist.clone(),
+                Some(210_000),
+                true,
+            ),
+            (
+                "CleanVid001",
+                "Beacon Over West Pier (Clean)",
+                base_artist.clone(),
+                Some(210_000),
+                false,
+            ),
+            (
+                "CoverVid001",
+                "Beacon Over West Pier",
+                vec![MusicArtistRef {
+                    id: Some("UCartist00000000000002".to_string()),
+                    name: "Other Cover Band".to_string(),
+                }],
+                Some(210_000),
+                false,
+            ),
+            (
+                "NoDurVid001",
+                "Beacon Over West Pier",
+                base_artist.clone(),
+                None,
+                false,
+            ),
+        ];
+        let mut all_ids = HashSet::from([id_single.clone()]);
+        for (vid, title, artists, dur, explicit) in distinct_cases {
+            let tid = store
+                .resolve_or_mint(&TrackMintInput {
+                    track_ref: Some(format!("yt:{vid}")),
+                    title: title.to_string(),
+                    artists,
+                    duration_ms: dur,
+                    explicit,
+                    sources: vec![TrackSourceInput {
+                        video_id: vid.to_string(),
+                        kind: TrackSourceKind::Atv,
+                        duration_ms: dur,
+                        is_primary: true,
+                    }],
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(
+                all_ids.insert(tid.clone()),
+                "distinct recording '{title}' (vid={vid}, explicit={explicit}, dur={dur:?}) must not collide with an existing track"
+            );
+        }
     }
 }

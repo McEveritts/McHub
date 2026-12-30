@@ -2149,14 +2149,15 @@ pub fn ListenTogetherPanel() -> impl IntoView {
             let _ = busy.try_set(false);
             match res {
                 Ok(room) => {
-                    reset_host_only_notice();
-                    music.party_local_hold.set(false);
-                    music.apply_party_snapshot(
-                        room,
-                        SnapshotSource::HttpMutation {
-                            req_started_local_ms,
-                        },
-                    );
+                    if music.party_local_hold.try_set(false).is_none() {
+                        reset_host_only_notice();
+                        music.apply_party_snapshot(
+                            room,
+                            SnapshotSource::HttpMutation {
+                                req_started_local_ms,
+                            },
+                        );
+                    }
                     let _ = active_rooms.try_set(Vec::new());
                 }
                 Err(err) => {
@@ -2191,14 +2192,15 @@ pub fn ListenTogetherPanel() -> impl IntoView {
             let _ = busy.try_set(false);
             match res {
                 Ok(room) => {
-                    reset_host_only_notice();
-                    music.party_local_hold.set(false);
-                    music.apply_party_snapshot(
-                        room,
-                        SnapshotSource::HttpMutation {
-                            req_started_local_ms,
-                        },
-                    );
+                    if music.party_local_hold.try_set(false).is_none() {
+                        reset_host_only_notice();
+                        music.apply_party_snapshot(
+                            room,
+                            SnapshotSource::HttpMutation {
+                                req_started_local_ms,
+                            },
+                        );
+                    }
                     let _ = join_input.try_set(String::new());
                     let _ = active_rooms.try_set(Vec::new());
                 }

@@ -1110,10 +1110,18 @@ pub fn FindReplacementModal(
     let searching = RwSignal::new(false);
     let replacing_vid = RwSignal::new(None::<String>);
     let err_msg = RwSignal::new(None::<String>);
+    let search_seq = StoredValue::new(0u64);
 
     let run_search = move |query: String| {
+        let seq = search_seq
+            .try_update_value(|n| {
+                *n = n.wrapping_add(1);
+                *n
+            })
+            .unwrap_or(1);
         let trimmed = query.trim().to_string();
         if trimmed.is_empty() {
+            searching.set(false);
             results.set(Some(Ok(Vec::new())));
             return;
         }
@@ -1128,6 +1136,9 @@ pub fn FindReplacementModal(
                 .await
                 .map(|r| r.songs)
                 .map_err(|e| e.message);
+            if search_seq.try_get_value() != Some(seq) {
+                return;
+            }
             let _ = searching.try_set(false);
             let _ = results.try_set(Some(res));
         });
@@ -1141,6 +1152,9 @@ pub fn FindReplacementModal(
             err_msg.set(None);
             replacing_vid.set(None);
             run_search(q);
+        } else {
+            let _ = search_seq.try_update_value(|n| *n = n.wrapping_add(1));
+            searching.set(false);
         }
     });
 
