@@ -23,7 +23,8 @@ Nearly all the time goes into compiling, so run the smallest command that answer
 | check the design rules after a style or template edit | `scripts/lean.py cargo test --locked -p mchub-design` | 3 s, the first time 1 min |
 | check the crates you changed | `scripts/lean.py changed` | not timed as a whole: format, Clippy and tests of these crates and of those that use them, one after another |
 | check everything CI checks | `scripts/gate.py` | 32 min in a new checkout (8 compile jobs, load 23), again on the same files: 4 s |
-| get the release web app into `dist/` | `python3 scripts/web_dist.py` | 10 s if CI has built the same files, else about 18 min |
+| get the release web app into `dist/` | `python3 scripts/web_dist.py` | 10 s if CI has built the same files, else as long as a release build: 18 to 28 min |
+| look at a web app change in a browser (says nothing about speed or size) | `scripts/lean.py trunk build --dist target/quick-dist`, then `MCHUB_E2E_DIST=../target/quick-dist` in front of the commands in `e2e/` | 1 to 4 min after an edit, 4 min the first time (8 compile jobs, load 5 to 13, one run each) |
 | take or compare pictures of pages | `npm run shots -- --pages NAME` in `e2e/` (options: `--help`) | 1 min for a few pages, 10 min for all 700 pictures |
 | answer a question about pages once | a small test in `e2e/checks/`, then `npm run check -- NAME` in `e2e/` | 1 min |
 | test in a browser | `npx playwright test` in `e2e/` | 1 min |

@@ -59,7 +59,7 @@ When editing `crates/mchub-web/` or `styles/mchub.css`, use either:
   ```bash
   trunk build --release
   ```
-- **Live-reload dev server:** Run `mchub-server` on `127.0.0.1:8080` in one terminal and `trunk serve` in another (`Trunk.toml` serves on `127.0.0.1:1420` and proxies `/api/` to `http://127.0.0.1:8080`):
+- **Live-reload dev server:** Run `mchub-server` on `127.0.0.1:8080` in one terminal and `trunk serve` in another (`Trunk.toml` serves on `127.0.0.1:1420` and proxies `/api/` to `http://127.0.0.1:8080`). It uses the quick profile from [`docs/BUILDING.md`](docs/BUILDING.md), so don't judge speed or size by it:
   ```bash
   trunk serve
   ```

@@ -14,9 +14,32 @@ Never point two checkouts at the same `target` folder. Cargo decides by path ins
 
 ## Boxed Views in Checks of the Web App
 
-Most of the time in `mchub-web` goes into the very long types that Leptos builds from `view!`. For `check`, `clippy` and `test` of `mchub-web` alone, the script sets `RUSTFLAGS="--cfg erase_components"`, the switch Leptos has for development builds, and views become boxed values with short types. A `cargo check` after an edit then took 69 instead of 347 seconds of CPU time (measured once). Bundles and `--release` builds never get it, and it is left out when you set `RUSTFLAGS` yourself.
+Most of the time in `mchub-web` goes into the very long types that Leptos builds from `view!`. For `check`, `clippy` and `test` of `mchub-web` alone, and for the quick bundle below, the script sets `RUSTFLAGS="--cfg erase_components"`, the switch Leptos has for development builds, and views become boxed values with short types. A `cargo check` after an edit then took 69 instead of 347 seconds of CPU time (measured once). `--release` builds never get it, and it is left out when you set `RUSTFLAGS` yourself.
 
 One difference matters: a check through `lean.py` can pass while the release build fails, because two branches of different view types compile with boxed views and not without them. CI catches that, since it also builds the release bundle. To be sure before you push, run `cargo check -p mchub-web --target wasm32-unknown-unknown` without the script.
+
+## A Quick Bundle to Look at a Change
+
+`trunk build` and `trunk serve` without `--release` use the profile `wasm-quick`: little optimisation and incremental compiling. That is enough to look at a change and for the browser tests. It says nothing about speed or size, it does not prove that the release build compiles, and it is never shipped.
+
+```bash
+scripts/lean.py trunk build --dist target/quick-dist
+cd e2e && MCHUB_E2E_DIST=../target/quick-dist npx playwright test
+```
+
+With `--dist` the release bundle in `dist/` stays as it is. The build needs about 2 GB more in `target/`. Trunk warns that the profile from `Trunk.toml` is overridden; that is meant to be.
+
+A release build compiles the whole web app again after every edit, a quick build only the parts that the edit touches. Times by the clock and processor time with 8 compile jobs, at a load of 5 to 25, one run for each number:
+
+| | Quick build | Release build |
+| :--- | :--- | :--- |
+| After one changed text on one page | 1 min, 157 CPU s | 22 min, 1,754 CPU s |
+| After a change of 157 lines | 2 min, 404 CPU s | not timed, the same work as above |
+| After a change of 372 lines | 3 min, 438 CPU s | not timed, the same work as above |
+| After both changes at once | 4 min, 410 CPU s | not timed, the same work as above |
+| The first build in a checkout | 4 min, 796 CPU s | 23 and 28 min, 2,085 and 2,240 CPU s |
+
+The quick builds were started with `scripts/lean.py`. Without it the views are not boxed, and that was not timed.
 
 ## The Build Budget
 

@@ -90,14 +90,14 @@ def _compressible_files(dist_dir: Path) -> list[Path]:
     return sorted(files, key=lambda path: path.stat().st_size, reverse=True)
 
 
-def _generate_sidecars(dist_dir: Path) -> tuple[int, int, str]:
-    compress_br, br_backend = _resolve_brotli_compressor()
+def _generate_sidecars(dist_dir: Path, quick: bool) -> tuple[int, int, str]:
+    compress_br, br_backend = (None, "not wanted") if quick else _resolve_brotli_compressor()
 
     def compress(path: Path) -> tuple[bool, bool]:
         raw = path.read_bytes()
         gz_bytes = br_bytes = None
         if len(raw) >= MIN_COMPRESS_BYTES:
-            gz_bytes = gzip.compress(raw, compresslevel=9, mtime=0)
+            gz_bytes = gzip.compress(raw, compresslevel=1 if quick else 9, mtime=0)
             br_bytes = compress_br(path, raw) if compress_br is not None else None
         return (
             _write_or_remove_sidecar(path.with_name(f"{path.name}.gz"), gz_bytes, len(raw)),
@@ -146,7 +146,10 @@ def main() -> int:
 
     index_path.write_text(updated, encoding="utf-8")
     print(f"[finalize_dist] externalized {extracted} inline script(s) in {index_path}")
-    gz_written, br_written, br_backend = _generate_sidecars(dist_dir)
+    # Trunk says "debug" without --release. Nobody ships that bundle, so light compression will do. With
+    # none at all the server would compress the large WASM file again for every page.
+    quick = os.environ.get("TRUNK_PROFILE", "release") != "release"
+    gz_written, br_written, br_backend = _generate_sidecars(dist_dir, quick)
     br_suffix = "" if br_backend != "none" else " (brotli unavailable)"
     print(
         f"[finalize_dist] wrote {gz_written} .gz and {br_written} .br sidecar(s) in {dist_dir}{br_suffix}"
@@ -155,7 +158,10 @@ def main() -> int:
 
 
 def self_test() -> int:
-    """Check that files compressed side by side are the same as files compressed one at a time."""
+    """Check that files compressed side by side are the same as files compressed one at a time.
+
+    And that a build without --release gets light .gz files only.
+    """
     compress_br, _ = _resolve_brotli_compressor()
     with tempfile.TemporaryDirectory() as folder:
         dist = Path(folder)
@@ -169,7 +175,7 @@ def self_test() -> int:
         (dist / "noise.wasm").write_bytes(os.urandom(5000))  # Compressing would make it larger.
         (dist / "picture.png").write_bytes(b"\0" * 5000)
 
-        env = {**os.environ, "TRUNK_STAGING_DIR": folder}
+        env = {**os.environ, "TRUNK_STAGING_DIR": folder, "TRUNK_PROFILE": "release"}
         subprocess.run([sys.executable, __file__], env=env, check=True)
 
         found = {path: path.read_bytes() for path in dist.rglob("*") if path.is_file()}
@@ -187,6 +193,12 @@ def self_test() -> int:
         assert len(expected) > 30
         assert sidecars == expected
         assert b"start();" not in found[dist / "index.html"]
+
+        subprocess.run([sys.executable, __file__], env={**env, "TRUNK_PROFILE": "debug"}, check=True)
+        page = dist / "player" / "40.js"
+        light = gzip.compress(page.read_bytes(), compresslevel=1, mtime=0)
+        assert page.with_name("40.js.gz").read_bytes() == light != sidecars[page.with_name("40.js.gz")]
+        assert not list(dist.rglob("*.br"))
     print("OK")
     return 0
 
