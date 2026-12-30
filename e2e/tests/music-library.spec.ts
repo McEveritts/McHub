@@ -1,22 +1,27 @@
 import { expect, heading, miniPlayer, musicTest as test, nowPlaying } from './music-fixtures';
 
 test('adding an album to the Library makes it appear in Library Albums', async ({ page }) => {
-  await page.goto('/music/album/alb_10');
-  await expect(heading(page, 'Shibuya Afterglow')).toBeVisible();
+  await page.goto('/music/library/albums');
+  await expect(heading(page, 'Albums')).toBeVisible();
+  await expect(page.getByRole('main').getByText('Neon Overpass')).toHaveCount(0);
 
-  const addBtn = page.getByRole('button', { name: /Add album to Library|Complete album in Library/ });
-  if (await addBtn.isVisible()) {
-    await addBtn.click();
-  }
-  await expect(page.getByRole('button', { name: 'Remove album from Library' })).toBeVisible();
+  await page.goto('/music/album/alb_09');
+  await expect(heading(page, /Neon Overpass/)).toBeVisible();
+  await page.getByRole('button', { name: 'Add album to Library', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Remove album from Library', exact: true })).toBeVisible();
 
   await page.goto('/music/library/albums');
-  await expect(page.getByRole('main').getByText('Shibuya Afterglow').first()).toBeVisible();
+  await expect(page.getByRole('main').getByText('Neon Overpass').first()).toBeVisible();
+
+  // Remove the album again so repeated runs on the same worker start clean.
+  await page.goto('/music/album/alb_09');
+  await page.getByRole('button', { name: 'Remove album from Library', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Add album to Library', exact: true })).toBeVisible();
 });
 
 test('favoriting a song updates its favorite state and lists it in Favorites', async ({ page }) => {
-  await page.goto('/music/album/alb_03');
-  await expect(heading(page, 'Tidewater Sketches')).toBeVisible();
+  await page.goto('/music/album/alb_11');
+  await expect(heading(page, 'Sunlit Brass')).toBeVisible();
 
   // Play the first track and favorite it in Now Playing.
   await page.getByRole('main').getByRole('button', { name: 'Play', exact: true }).click();
@@ -25,19 +30,38 @@ test('favoriting a song updates its favorite state and lists it in Favorites', a
 
   const np = nowPlaying(page);
   const title = (await np.getByRole('heading', { level: 1 }).textContent())!.trim();
-  const favBtn = np.getByRole('button', { name: 'Favorite song' });
-  if (await favBtn.isVisible()) {
-    await favBtn.click();
-  }
-  await expect(np.getByRole('button', { name: 'Remove from Favorites' })).toHaveAttribute('aria-pressed', 'true');
+  const favSaved = page.waitForResponse(
+    (r) =>
+      r.url().includes('/api/hub/music/tracks/') &&
+      r.url().endsWith('/favorite') &&
+      r.request().method() === 'PUT' &&
+      r.ok(),
+  );
+  await np.getByRole('button', { name: 'Favorite song', exact: true }).click();
+  await favSaved;
+  await expect(np.getByRole('button', { name: 'Remove from Favorites', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
   await np.getByRole('button', { name: 'Close Now Playing' }).click();
 
   await page.goto('/music/playlist/favorites');
   await expect(page.getByRole('main').getByText(title).first()).toBeVisible();
 
-  // Clean up by unfavoriting from the mini player.
-  await miniPlayer(page).getByRole('button', { name: 'Remove from Favorites' }).click();
-  await expect(miniPlayer(page).getByRole('button', { name: 'Favorite song' })).toHaveAttribute('aria-pressed', 'false');
+  // Clean up by unfavoriting from the mini player and waiting for persistence.
+  const unfavSaved = page.waitForResponse(
+    (r) =>
+      r.url().includes('/api/hub/music/tracks/') &&
+      r.url().endsWith('/favorite') &&
+      r.request().method() === 'PUT' &&
+      r.ok(),
+  );
+  await miniPlayer(page).getByRole('button', { name: 'Remove from Favorites', exact: true }).click();
+  await unfavSaved;
+  await expect(miniPlayer(page).getByRole('button', { name: 'Favorite song', exact: true })).toHaveAttribute(
+    'aria-pressed',
+    'false',
+  );
 });
 
 test('making, adding songs to, renaming, and removing songs from a playlist', async ({ page }) => {

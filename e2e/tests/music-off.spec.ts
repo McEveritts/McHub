@@ -14,9 +14,9 @@ test('when Music is off, there is no Music tab and /music refuses', async ({ pag
 
   // Visiting /music redirects home and explains that Music is turned off.
   await page.goto('/music');
+  await expect(page.getByText('Music is turned off on this server.')).toBeVisible();
   await expect(page).toHaveURL('/');
   await expect(homeGreeting(page, 'alex')).toBeVisible();
-  await expect(page.getByText('Music is turned off on this server.')).toBeVisible();
 });
 
 test.describe('phone layout with Music off', () => {

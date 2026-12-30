@@ -41,9 +41,16 @@ test('playing, pausing, skipping, repeat, and shuffle work in Now Playing', asyn
   await np.getByRole('button', { name: 'Play', exact: true }).click();
   await expectMusicPlaying(page);
 
-  // Skip to next track and back.
+  // Skip to next track and back to the first track.
+  const secondTrackTitle =
+    'Transmissions From the Northern Observatory During the Longest Winter Solstice Broadcast (Extended Tape Mix)';
   await np.getByRole('button', { name: 'Next track' }).click();
-  await expect(np.getByRole('heading', { level: 1, name: 'Beacon Over West Pier' })).toBeHidden();
+  await expect(np.getByRole('heading', { level: 1, name: secondTrackTitle })).toBeVisible();
+  await expectMusicPlaying(page);
+
+  await np.getByRole('slider', { name: 'Playback position' }).press('Home');
+  await np.getByRole('button', { name: 'Previous track' }).click();
+  await expect(np.getByRole('heading', { level: 1, name: 'Beacon Over West Pier' })).toBeVisible();
   await expectMusicPlaying(page);
 
   // Toggle shuffle on and off.

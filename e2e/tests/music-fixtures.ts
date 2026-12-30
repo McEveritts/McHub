@@ -80,10 +80,16 @@ async function activeAudioTime(page: Page): Promise<number> {
 
 /** Passes once a Music `<audio>` deck is unpaused and advancing. */
 export async function expectMusicPlaying(page: Page) {
+  let start = -1;
   await expect
-    .poll(() => activeAudioTime(page), { message: 'music audio should start playing' })
+    .poll(
+      async () => {
+        start = await activeAudioTime(page);
+        return start;
+      },
+      { message: 'music audio should start playing' },
+    )
     .toBeGreaterThanOrEqual(0);
-  const start = await activeAudioTime(page);
   await expect
     .poll(() => activeAudioTime(page), { message: 'music audio should move forward' })
     .toBeGreaterThan(start + 0.5);
