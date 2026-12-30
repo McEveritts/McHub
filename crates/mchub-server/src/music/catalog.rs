@@ -73,6 +73,8 @@ const TTL_CHARTS_NEW_SECS: i64 = 6 * 3_600;
 const TTL_ARTIST_MOOD_SECS: i64 = 24 * 3_600;
 const TTL_ALBUM_SECS: i64 = 7 * 86_400;
 const TTL_LYRICS_CREDITS_SECS: i64 = 30 * 86_400;
+/// Plain lyrics, while it is not known whether there are synced ones.
+const TTL_LYRICS_UNSURE_SECS: i64 = 3_600;
 const TTL_NEGATIVE_SECS: i64 = 5 * 60;
 const TTL_NETWORK_ERROR_SECS: i64 = 30;
 /// Expired positive entries remain persisted for up to 7 extra days so stale-while-error
@@ -393,6 +395,24 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, YouTubeError>>,
 {
+    cached_fetch_with_ttl(cache, cache_key, kind, || async move {
+        Ok((fetch_fn().await?, ttl_secs))
+    })
+    .await
+}
+
+/// [`cached_fetch`] for an answer that itself decides how many seconds it is kept.
+async fn cached_fetch_with_ttl<T, F, Fut>(
+    cache: &TubeCache,
+    cache_key: &str,
+    kind: &str,
+    fetch_fn: F,
+) -> ApiResult<CachedFetch<T>>
+where
+    T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(T, i64), YouTubeError>>,
+{
     let now = now_unix();
 
     // 1. Unlocked fast path.
@@ -446,7 +466,7 @@ where
 
     // 3. Call upstream.
     match fetch_fn().await {
-        Ok(fresh_val) => {
+        Ok((fresh_val, ttl_secs)) => {
             let write_now = now_unix();
             let env = KvEnvelope {
                 fresh_until: write_now.saturating_add(ttl_secs),
@@ -1478,9 +1498,9 @@ async fn fetch_lyrics_raw(
     lane: Lane,
 ) -> ApiResult<CachedFetch<RawLyricsPage>> {
     let key = format!("v1:lyrics:{}", compact_key_part(lyrics_browse_id));
-    cached_fetch(cache, &key, "lyrics", TTL_LYRICS_CREDITS_SECS, || async {
+    cached_fetch_with_ttl(cache, &key, "lyrics", || async {
         // 1. Prefer line-synced lyrics via ANDROID_MUSIC.
-        if let Ok(timed_json) = upstream
+        let plain_ttl = match upstream
             .browse(
                 Some(lyrics_browse_id),
                 None,
@@ -1490,11 +1510,16 @@ async fn fetch_lyrics_raw(
             )
             .await
         {
-            let timed = parse_lyrics_timed(&timed_json);
-            if !timed.lines.is_empty() {
-                return Ok(timed);
+            Ok(timed_json) => {
+                let timed = parse_lyrics_timed(&timed_json);
+                if !timed.lines.is_empty() {
+                    return Ok((timed, TTL_LYRICS_CREDITS_SECS));
+                }
+                TTL_LYRICS_CREDITS_SECS
             }
-        }
+            Err(YouTubeError::NotFound(_)) => TTL_LYRICS_CREDITS_SECS,
+            Err(_) => TTL_LYRICS_UNSURE_SECS,
+        };
         // 2. Fallback to plain lyrics via WEB_REMIX.
         let web_json = upstream
             .browse(
@@ -1509,7 +1534,7 @@ async fn fetch_lyrics_raw(
         if plain.lines.is_empty() {
             return Err(YouTubeError::NotFound("Lyrics not available".into()));
         }
-        Ok(plain)
+        Ok((plain, plain_ttl))
     })
     .await
 }
@@ -5298,6 +5323,35 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(status_when(empty(), nothing()).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn plain_lyrics_are_kept_for_long_only_when_there_are_no_synced_ones() {
+        async fn kept_for(android: Result<Value, YouTubeError>) -> i64 {
+            let (_dir, _db, cache, _crypto) = setup_env();
+            let mock = MockUpstream::new(move |key| {
+                if key.starts_with("browse:android:") {
+                    android.clone()
+                } else {
+                    Ok(fixture("lyrics_web"))
+                }
+            });
+            let page = fetch_lyrics_raw(&cache, &mock, "MPLYt_test", Lane::Foreground)
+                .await
+                .unwrap();
+            assert!(!page.value.synced);
+            let now = now_unix();
+            let key = format!("v1:lyrics:{}", compact_key_part("MPLYt_test"));
+            let kept = read_envelope::<RawLyricsPage>(&cache, &key, now)
+                .await
+                .expect("stored answer");
+            kept.fresh_until - now
+        }
+        assert!(kept_for(Err(YouTubeError::Network("timeout".into()))).await <= 3_600);
+        assert!(kept_for(Err(YouTubeError::RateLimited("HTTP 429".into()))).await <= 3_600);
+        let month = TTL_LYRICS_CREDITS_SECS - 60;
+        assert!(kept_for(Ok(json!({}))).await > month);
+        assert!(kept_for(Err(YouTubeError::NotFound("none".into()))).await > month);
     }
 
     #[test]
