@@ -32793,6 +32793,18 @@ html:has(.af-shell--music-mini.af-shell--tube-mini) {
     bottom: calc(var(--mh-dock-h) + var(--mu-mini-h) + 10px + env(safe-area-inset-bottom, 0px));
   }
 
+  .af-shell--tube-mini .mu-handoff-banner,
+  .af-shell--tube-mini .mu-still-listening-banner,
+  .af-shell--tube-mini .mu-party-prompt-banner {
+    bottom: calc(var(--mh-dock-h) + var(--mh-tube-mini-h) + 10px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .af-shell--music-mini.af-shell--tube-mini .mu-handoff-banner,
+  .af-shell--music-mini.af-shell--tube-mini .mu-still-listening-banner,
+  .af-shell--music-mini.af-shell--tube-mini .mu-party-prompt-banner {
+    bottom: calc(var(--mh-dock-h) + var(--mu-mini-h) + var(--mh-tube-mini-h) + 10px + env(safe-area-inset-bottom, 0px));
+  }
+
 }
 
 /* Only while the keyboard really takes the height: like the tab bar below it. */
