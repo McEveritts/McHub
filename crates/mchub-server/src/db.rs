@@ -880,6 +880,8 @@ impl Db {
             .context("Failed to seed default channel")?;
         }
 
+        ensure_music_album_tracks(&mut conn)?;
+
         Ok(())
     }
 
@@ -9112,9 +9114,53 @@ fn apply_migration_music(conn: &Connection) -> anyhow::Result<()> {
              user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
              revision INTEGER NOT NULL DEFAULT 1,
              updated_at TEXT NOT NULL
-         );",
+         );
+
+         CREATE TABLE IF NOT EXISTS music_album_tracks (
+             album_id TEXT NOT NULL REFERENCES music_albums(id) ON DELETE CASCADE,
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             disc_no INTEGER,
+             track_no INTEGER,
+             PRIMARY KEY (album_id, track_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_album_tracks_track
+             ON music_album_tracks(track_id);
+         CREATE INDEX IF NOT EXISTS idx_music_album_tracks_order
+             ON music_album_tracks(album_id, disc_no, track_no);",
     )
     .context("Failed to create music tables in migration v18")?;
+    Ok(())
+}
+
+/// Ensures the additive `music_album_tracks` join table exists on existing schema v18+ databases
+/// and backfills it once from `music_tracks.album_id` inside one atomic transaction.
+fn ensure_music_album_tracks(conn: &mut Connection) -> anyhow::Result<()> {
+    if !table_exists(conn, "music_tracks")? || table_exists(conn, "music_album_tracks")? {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("Failed to begin music_album_tracks backfill transaction")?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS music_album_tracks (
+             album_id TEXT NOT NULL REFERENCES music_albums(id) ON DELETE CASCADE,
+             track_id TEXT NOT NULL REFERENCES music_tracks(id) ON DELETE CASCADE,
+             disc_no INTEGER,
+             track_no INTEGER,
+             PRIMARY KEY (album_id, track_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_music_album_tracks_track
+             ON music_album_tracks(track_id);
+         CREATE INDEX IF NOT EXISTS idx_music_album_tracks_order
+             ON music_album_tracks(album_id, disc_no, track_no);
+         INSERT OR IGNORE INTO music_album_tracks (album_id, track_id, disc_no, track_no)
+         SELECT album_id, id, disc_no, track_no
+         FROM music_tracks
+         WHERE album_id IS NOT NULL;",
+    )
+    .context("Failed to create and backfill music_album_tracks")?;
+    tx.commit()
+        .context("Failed to commit music_album_tracks backfill transaction")?;
     Ok(())
 }
 

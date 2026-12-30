@@ -392,11 +392,19 @@ pub(crate) fn load_album_summaries_by_ids(
                     a.primary_artist,
                     EXISTS(SELECT 1 FROM music_library_albums la WHERE la.user_id = ?1 AND la.album_id = a.id) AS in_lib,
                     COALESCE((SELECT eu.favorite FROM music_entity_user eu WHERE eu.user_id = ?1 AND eu.kind = 'album' AND eu.id = a.id), 0) AS fav,
-                    (SELECT COUNT(*) FROM music_library_tracks lt JOIN music_tracks t ON t.id = lt.track_id WHERE lt.user_id = ?1 AND t.album_id = a.id) AS lib_cnt,
-                    (SELECT COUNT(*) FROM music_tracks t WHERE t.album_id = a.id) AS known_cnt,
-                    EXISTS(SELECT 1 FROM music_tracks t WHERE t.album_id = a.id AND t.explicit = 1) AS has_explicit,
-                    (SELECT mta.artist_id FROM music_tracks t JOIN music_track_artists mta ON mta.track_id = t.id
-                     WHERE t.album_id = a.id AND mta.artist_id IS NOT NULL ORDER BY t.disc_no ASC, t.track_no ASC, mta.position ASC LIMIT 1) AS primary_artist_id
+                    (SELECT COUNT(*) FROM music_library_tracks lt JOIN music_tracks t ON t.id = lt.track_id
+                     WHERE lt.user_id = ?1
+                       AND (t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id))) AS lib_cnt,
+                    (SELECT COUNT(*) FROM music_tracks t
+                     WHERE t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id)) AS known_cnt,
+                    EXISTS(SELECT 1 FROM music_tracks t
+                     WHERE (t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id))
+                       AND t.explicit = 1) AS has_explicit,
+                    (SELECT mta.artist_id FROM music_tracks t
+                     LEFT JOIN music_album_tracks mat ON mat.album_id = a.id AND mat.track_id = t.id
+                     JOIN music_track_artists mta ON mta.track_id = t.id
+                     WHERE (mat.album_id IS NOT NULL OR t.album_id = a.id) AND mta.artist_id IS NOT NULL
+                     ORDER BY COALESCE(mat.disc_no, t.disc_no) ASC, COALESCE(mat.track_no, t.track_no) ASC, mta.position ASC LIMIT 1) AS primary_artist_id
              FROM music_albums a
              WHERE a.id IN ({placeholders})"
         );
@@ -714,7 +722,17 @@ fn cleanup_orphan_artists_tx(
              JOIN music_track_artists mta ON mta.track_id = t.id
              LEFT JOIN music_albums a ON a.id = t.album_id
              WHERE lt.user_id = ?1 AND mta.artist_id = ?2
-               AND (a.id IS NULL OR (a.is_compilation = 0 AND a.kind <> 'compilation'))",
+               AND (
+                   a.id IS NULL
+                   OR (a.is_compilation = 0 AND a.kind <> 'compilation')
+                   OR EXISTS(
+                       SELECT 1 FROM music_library_albums la2
+                       JOIN music_albums a2 ON a2.id = la2.album_id
+                       JOIN music_album_tracks mat2 ON mat2.album_id = a2.id
+                       WHERE la2.user_id = lt.user_id AND mat2.track_id = t.id
+                         AND a2.is_compilation = 0 AND a2.kind <> 'compilation'
+                   )
+               )",
             params![user_id, aid],
             |r| r.get(0),
         )?;
@@ -2242,9 +2260,10 @@ pub(crate) fn query_library_albums(
             clauses.push(
                 "EXISTS(SELECT 1 FROM music_library_tracks lt JOIN music_tracks t ON t.id = lt.track_id \
                  LEFT JOIN music_track_user u ON u.user_id = lt.user_id AND u.track_id = t.id \
-                 WHERE lt.user_id = ?1 AND t.album_id = a.id \
-                 AND (NULLIF(trim(COALESCE(NULLIF(trim(u.genre_override), ''), t.genre, '')), '') IS NULL \
-                      OR lower(trim(COALESCE(NULLIF(trim(u.genre_override), ''), t.genre, ''))) = 'other'))"
+                 WHERE lt.user_id = ?1 \
+                   AND (t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id)) \
+                   AND (NULLIF(trim(COALESCE(NULLIF(trim(u.genre_override), ''), t.genre, '')), '') IS NULL \
+                        OR lower(trim(COALESCE(NULLIF(trim(u.genre_override), ''), t.genre, ''))) = 'other'))"
                     .to_string(),
             );
         } else {
@@ -2252,8 +2271,9 @@ pub(crate) fn query_library_albums(
             clauses.push(format!(
                 "EXISTS(SELECT 1 FROM music_library_tracks lt JOIN music_tracks t ON t.id = lt.track_id \
                  LEFT JOIN music_track_user u ON u.user_id = lt.user_id AND u.track_id = t.id \
-                 WHERE lt.user_id = ?1 AND t.album_id = a.id \
-                 AND lower(trim(COALESCE(NULLIF(trim(u.genre_override), ''), t.genre, ''))) = {pg})"
+                 WHERE lt.user_id = ?1 \
+                   AND (t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id)) \
+                   AND lower(trim(COALESCE(NULLIF(trim(u.genre_override), ''), t.genre, ''))) = {pg})"
             ));
         }
     }
@@ -2281,18 +2301,18 @@ pub(crate) fn query_library_albums(
                 (SELECT MAX(u.last_played_at) FROM music_library_tracks lt
                  JOIN music_tracks t ON t.id = lt.track_id
                  JOIN music_track_user u ON u.user_id = lt.user_id AND u.track_id = t.id
-                 WHERE lt.user_id = ?1 AND t.album_id = a.id),
+                 WHERE lt.user_id = ?1 AND (t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id))),
                 COALESCE((SELECT SUM(u.play_count) FROM music_library_tracks lt
                  JOIN music_tracks t ON t.id = lt.track_id
                  JOIN music_track_user u ON u.user_id = lt.user_id AND u.track_id = t.id
-                 WHERE lt.user_id = ?1 AND t.album_id = a.id), 0),
+                 WHERE lt.user_id = ?1 AND (t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id))), 0),
                 (SELECT MAX(u.rating) FROM music_library_tracks lt
                  JOIN music_tracks t ON t.id = lt.track_id
                  JOIN music_track_user u ON u.user_id = lt.user_id AND u.track_id = t.id
-                 WHERE lt.user_id = ?1 AND t.album_id = a.id),
+                 WHERE lt.user_id = ?1 AND (t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id))),
                 (SELECT SUM(t.duration_ms) FROM music_library_tracks lt
                  JOIN music_tracks t ON t.id = lt.track_id
-                 WHERE lt.user_id = ?1 AND t.album_id = a.id)
+                 WHERE lt.user_id = ?1 AND (t.album_id = a.id OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id)))
          FROM music_library_albums la
          JOIN music_albums a ON a.id = la.album_id
          WHERE {}",
@@ -2508,7 +2528,17 @@ pub(crate) fn query_library_artists(
                  JOIN music_track_artists mta ON mta.track_id = t.id
                  LEFT JOIN music_albums a ON a.id = t.album_id
                  WHERE lt.user_id = la.user_id AND mta.artist_id = ar.id
-                   AND (a.id IS NULL OR (a.is_compilation = 0 AND a.kind <> 'compilation'))
+                   AND (
+                       a.id IS NULL
+                       OR (a.is_compilation = 0 AND a.kind <> 'compilation')
+                       OR EXISTS(
+                           SELECT 1 FROM music_library_albums la2
+                           JOIN music_albums a2 ON a2.id = la2.album_id
+                           JOIN music_album_tracks mat2 ON mat2.album_id = a2.id
+                           WHERE la2.user_id = la.user_id AND mat2.track_id = t.id
+                             AND a2.is_compilation = 0 AND a2.kind <> 'compilation'
+                       )
+                   )
              )
          )"
         .to_string(),
@@ -3089,56 +3119,121 @@ pub(crate) fn load_library_album_page(
         .optional()?
         .flatten();
 
+    let in_library_albums: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM music_library_albums WHERE user_id = ?1 AND album_id = ?2)",
+        params![user_id, album_id],
+        |r| r.get(0),
+    )?;
+    if !in_library_albums {
+        return Err(ApiError::NotFound("Album not found in your library".into()));
+    }
     let album_list = load_album_summaries_by_ids(conn, crypto, user_id, &[album_id.to_string()])?;
     let album = album_list
         .into_iter()
         .next()
-        .filter(|a| a.in_library)
         .ok_or_else(|| ApiError::NotFound("Album not found in your library".into()))?;
 
+    struct AlbumTrackEntry {
+        track_id: String,
+        has_mat: bool,
+        mat_disc_no: Option<u16>,
+        mat_track_no: Option<u16>,
+        primary_album_matches: bool,
+        has_album_override: bool,
+        has_disc_override: bool,
+        has_track_override: bool,
+    }
+
     let mut stmt = conn.prepare(
-        "SELECT t.id
+        "SELECT t.id, mat.album_id IS NOT NULL, mat.disc_no, mat.track_no,
+                t.album_id = ?2,
+                NULLIF(trim(COALESCE(u.album_override, '')), '') IS NOT NULL,
+                u.disc_no_override IS NOT NULL,
+                u.track_no_override IS NOT NULL
          FROM music_library_tracks lt
          JOIN music_tracks t ON t.id = lt.track_id
+         LEFT JOIN music_album_tracks mat ON mat.album_id = ?2 AND mat.track_id = t.id
          LEFT JOIN music_track_user u ON u.user_id = lt.user_id AND u.track_id = t.id
-         WHERE lt.user_id = ?1 AND t.album_id = ?2
-         ORDER BY COALESCE(u.disc_no_override, t.disc_no, 1) ASC,
-                  COALESCE(u.track_no_override, t.track_no, 999999) ASC,
+         WHERE lt.user_id = ?1 AND (mat.album_id IS NOT NULL OR t.album_id = ?2)
+         ORDER BY COALESCE(u.disc_no_override, CASE WHEN mat.album_id IS NOT NULL THEN mat.disc_no ELSE t.disc_no END, 1) ASC,
+                  COALESCE(u.track_no_override, CASE WHEN mat.album_id IS NOT NULL THEN mat.track_no ELSE t.track_no END, 999999) ASC,
                   t.sort_title ASC, t.id ASC",
     )?;
-    let track_ids: Vec<String> = stmt
-        .query_map(params![user_id, album_id], |r| r.get(0))?
+    let entries: Vec<AlbumTrackEntry> = stmt
+        .query_map(params![user_id, album_id], |r| {
+            Ok(AlbumTrackEntry {
+                track_id: r.get(0)?,
+                has_mat: r.get::<_, i64>(1)? != 0,
+                mat_disc_no: r
+                    .get::<_, Option<i64>>(2)?
+                    .and_then(|v| u16::try_from(v).ok()),
+                mat_track_no: r
+                    .get::<_, Option<i64>>(3)?
+                    .and_then(|v| u16::try_from(v).ok()),
+                primary_album_matches: r.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0,
+                has_album_override: r.get::<_, i64>(5)? != 0,
+                has_disc_override: r.get::<_, i64>(6)? != 0,
+                has_track_override: r.get::<_, i64>(7)? != 0,
+            })
+        })?
         .collect::<Result<Vec<_>, _>>()?;
+    let track_ids: Vec<String> = entries.iter().map(|e| e.track_id.clone()).collect();
+    let entry_by_id: HashMap<&str, &AlbumTrackEntry> =
+        entries.iter().map(|e| (e.track_id.as_str(), e)).collect();
     let mut tracks = hydrate_tracks_by_ids(conn, crypto, user_id, &track_ids)?;
+    for trk in &mut tracks {
+        if let Some(entry) = entry_by_id.get(trk.track_ref.as_str()) {
+            if !entry.has_album_override {
+                trk.album = Some(MusicAlbumRef {
+                    id: Some(album.id.clone()),
+                    name: album.title.clone(),
+                });
+            }
+            if !entry.has_disc_override
+                && entry.has_mat
+                && (entry.mat_disc_no.is_some() || !entry.primary_album_matches)
+            {
+                trk.disc_no = entry.mat_disc_no;
+            }
+            if !entry.has_track_override
+                && entry.has_mat
+                && (entry.mat_track_no.is_some() || !entry.primary_album_matches)
+            {
+                trk.track_no = entry.mat_track_no;
+            }
+        }
+    }
     tracks.sort_by(cmp_album_track_order);
 
     let duration_ms: u64 = tracks.iter().filter_map(|t| t.duration_ms).sum();
     let total_known = album.track_count.unwrap_or(tracks.len() as u32) as usize;
     let complete_available = total_known > tracks.len();
 
-    let more_ids: Vec<String> =
-        if let Some(primary_artist_id) = album.artists.first().and_then(|a| a.id.as_deref()) {
-            if primary_artist_id != "art_various" {
-                let mut mstmt = conn.prepare(
+    let more_ids: Vec<String> = if let Some(primary_artist_id) =
+        album.artists.first().and_then(|a| a.id.as_deref())
+    {
+        if primary_artist_id != "art_various" {
+            let mut mstmt = conn.prepare(
                     "SELECT DISTINCT la.album_id
                  FROM music_library_albums la
                  JOIN music_albums a ON a.id = la.album_id
                  JOIN music_tracks t ON t.album_id = a.id
+                     OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id)
                  JOIN music_track_artists mta ON mta.track_id = t.id
                  WHERE la.user_id = ?1 AND la.album_id <> ?2 AND mta.artist_id = ?3
                  ORDER BY a.year DESC, a.sort_title ASC
                  LIMIT 12",
                 )?;
-                let out = mstmt
-                    .query_map(params![user_id, album_id, primary_artist_id], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                out
-            } else {
-                Vec::new()
-            }
+            let out = mstmt
+                .query_map(params![user_id, album_id, primary_artist_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
         } else {
             Vec::new()
-        };
+        }
+    } else {
+        Vec::new()
+    };
     let more_by_artist = load_album_summaries_by_ids(conn, crypto, user_id, &more_ids)?;
 
     Ok(MusicAlbumPage {
@@ -3220,6 +3315,7 @@ async fn artist_detail_handler(
              FROM music_library_albums la
              JOIN music_albums a ON a.id = la.album_id
              JOIN music_tracks t ON t.album_id = a.id
+                 OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id)
              JOIN music_track_artists mta ON mta.track_id = t.id
              WHERE la.user_id = ?1 AND mta.artist_id = ?2
                AND a.is_compilation = 0 AND a.kind <> 'compilation'
@@ -3324,14 +3420,17 @@ async fn remove_track_handler(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| ApiError::Internal(format!("Library remove track tx failed: {e}")))?;
 
-        let album_id: Option<String> = tx
-            .query_row(
-                "SELECT album_id FROM music_tracks WHERE id = ?1",
-                params![&track_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
+        let album_ids: Vec<String> = {
+            let mut alstmt = tx.prepare(
+                "SELECT album_id FROM music_tracks WHERE id = ?1 AND album_id IS NOT NULL
+                 UNION
+                 SELECT album_id FROM music_album_tracks WHERE track_id = ?1",
+            )?;
+            let out = alstmt
+                .query_map(params![&track_id], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            out
+        };
 
         let artist_ids: Vec<String> = {
             let mut astmt = tx.prepare(
@@ -3349,12 +3448,13 @@ async fn remove_track_handler(
         )?;
 
         if deleted > 0 {
-            if let Some(aid) = album_id {
+            for aid in album_ids {
                 let remaining_album_tracks: i64 = tx.query_row(
                     "SELECT COUNT(*)
                      FROM music_library_tracks lt
                      JOIN music_tracks t ON t.id = lt.track_id
-                     WHERE lt.user_id = ?1 AND t.album_id = ?2",
+                     WHERE lt.user_id = ?1
+                       AND (t.album_id = ?2 OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = ?2 AND mat.track_id = t.id))",
                     params![&uid, &aid],
                     |r| r.get(0),
                 )?;
@@ -3393,7 +3493,10 @@ async fn ensure_album_and_tracks_in_db(state: &Arc<AppState>, album_id: &str) ->
         let conn = db.conn()?;
         let row: Option<(Option<i64>, i64)> = conn
             .query_row(
-                "SELECT a.track_count, (SELECT COUNT(*) FROM music_tracks t WHERE t.album_id = a.id)
+                "SELECT a.track_count,
+                        (SELECT COUNT(*) FROM music_tracks t
+                         WHERE t.album_id = a.id
+                            OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = a.id AND mat.track_id = t.id))
                  FROM music_albums a WHERE a.id = ?1",
                 params![&aid],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -3458,7 +3561,7 @@ async fn ensure_album_and_tracks_in_db(state: &Arc<AppState>, album_id: &str) ->
                         &now,
                     ],
                 )?;
-                for trk in &page.tracks {
+                for (idx, trk) in page.tracks.iter().enumerate() {
                     let mut input = TrackMintInput::from_track(trk);
                     input.album = Some(MusicAlbumRef {
                         id: Some(alb.id.clone()),
@@ -3466,6 +3569,9 @@ async fn ensure_album_and_tracks_in_db(state: &Arc<AppState>, album_id: &str) ->
                     });
                     input.album_kind = Some(alb.kind);
                     input.is_compilation = alb.kind == MusicAlbumKind::Compilation;
+                    if input.track_no.is_none() {
+                        input.track_no = u16::try_from(idx + 1).ok();
+                    }
                     let _ = store::resolve_or_mint_track(&tx, &input)?;
                 }
                 tx.commit()?;
@@ -3524,7 +3630,11 @@ fn add_album_to_user_library_tx(
         params![user_id, album_id, now],
     )?;
 
-    let mut tstmt = tx.prepare("SELECT id FROM music_tracks WHERE album_id = ?1")?;
+    let mut tstmt = tx.prepare(
+        "SELECT id FROM music_tracks WHERE album_id = ?1
+         UNION
+         SELECT track_id FROM music_album_tracks WHERE album_id = ?1",
+    )?;
     let track_ids: Vec<String> = tstmt
         .query_map(params![album_id], |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
@@ -3542,7 +3652,8 @@ fn add_album_to_user_library_tx(
              FROM music_tracks t
              JOIN music_track_artists mta ON mta.track_id = t.id
              LEFT JOIN music_artists ar ON ar.id = mta.artist_id
-             WHERE t.album_id = ?1 AND mta.artist_id IS NOT NULL",
+             WHERE (t.album_id = ?1 OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = ?1 AND mat.track_id = t.id))
+               AND mta.artist_id IS NOT NULL",
         )?;
         let artists: Vec<(String, String)> = astmt
             .query_map(params![album_id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -3617,7 +3728,8 @@ async fn remove_album_handler(
                 "SELECT DISTINCT mta.artist_id
                  FROM music_tracks t
                  JOIN music_track_artists mta ON mta.track_id = t.id
-                 WHERE t.album_id = ?1 AND mta.artist_id IS NOT NULL",
+                 WHERE (t.album_id = ?1 OR EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = ?1 AND mat.track_id = t.id))
+                   AND mta.artist_id IS NOT NULL",
             )?;
             let out = astmt
                 .query_map(params![&id], |r| r.get(0))?
@@ -3625,13 +3737,26 @@ async fn remove_album_handler(
             out
         };
 
-        let del_tracks = tx.execute(
-            "DELETE FROM music_library_tracks
-             WHERE user_id = ?1 AND track_id IN (SELECT id FROM music_tracks WHERE album_id = ?2)",
-            params![&uid, &id],
-        )?;
         let del_album = tx.execute(
             "DELETE FROM music_library_albums WHERE user_id = ?1 AND album_id = ?2",
+            params![&uid, &id],
+        )?;
+        let del_tracks = tx.execute(
+            "DELETE FROM music_library_tracks
+             WHERE user_id = ?1
+               AND track_id IN (
+                   SELECT id FROM music_tracks WHERE album_id = ?2
+                   UNION
+                   SELECT track_id FROM music_album_tracks WHERE album_id = ?2
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM music_library_albums la
+                   WHERE la.user_id = ?1 AND la.album_id <> ?2
+                     AND (
+                         EXISTS(SELECT 1 FROM music_album_tracks mat WHERE mat.album_id = la.album_id AND mat.track_id = music_library_tracks.track_id)
+                         OR EXISTS(SELECT 1 FROM music_tracks t2 WHERE t2.id = music_library_tracks.track_id AND t2.album_id = la.album_id)
+                     )
+               )",
             params![&uid, &id],
         )?;
 

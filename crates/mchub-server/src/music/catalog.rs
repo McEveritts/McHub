@@ -889,13 +889,24 @@ fn annotate_album_summaries(
                 favs.insert(row?);
             }
         }
-        // Per-album library track count
+        // Per-album library track count (including tracks shared across releases)
         {
+            let numbered_ph = (2..=(chunk.len() + 1))
+                .map(|i| format!("?{i}"))
+                .collect::<Vec<_>>()
+                .join(", ");
             let sql = format!(
-                "SELECT t.album_id, COUNT(*) FROM music_library_tracks lt
-                 JOIN music_tracks t ON t.id = lt.track_id
-                 WHERE lt.user_id = ?1 AND t.album_id IN ({ph})
-                 GROUP BY t.album_id"
+                "SELECT aid, COUNT(DISTINCT track_id) FROM (
+                     SELECT mat.album_id AS aid, lt.track_id
+                     FROM music_library_tracks lt
+                     JOIN music_album_tracks mat ON mat.track_id = lt.track_id
+                     WHERE lt.user_id = ?1 AND mat.album_id IN ({numbered_ph})
+                     UNION
+                     SELECT t.album_id AS aid, lt.track_id
+                     FROM music_library_tracks lt
+                     JOIN music_tracks t ON t.id = lt.track_id
+                     WHERE lt.user_id = ?1 AND t.album_id IN ({numbered_ph})
+                 ) GROUP BY aid"
             );
             let mut stmt = conn.prepare(&sql)?;
             for row in stmt.query_map(rusqlite::params_from_iter(bind.iter()), |r| {
