@@ -1448,8 +1448,8 @@ pub fn MusicPlaylistPageView(
                             "Playlist changed in another session. Refreshed and reapplied your order.",
                         );
                     } else if matches!(intent, ReorderIntent::CommitSort { .. }) {
-                        sort_field.set(PlaylistSortField::Custom);
-                        sort_dir.set(SortDir::Asc);
+                        let _ = sort_field.try_set(PlaylistSortField::Custom);
+                        let _ = sort_dir.try_set(SortDir::Asc);
                         app.show_toast("ok", "Saved new playlist order.");
                     }
                 }
@@ -1457,7 +1457,7 @@ pub fn MusicPlaylistPageView(
                     let _ = reordering.try_set(false);
                     let _ = pl_rev_gate.try_update_value(|g| g.finish_local_partial_mutation(None));
                     app.show_toast("bad", &msg);
-                    reload.update(|v| *v += 1);
+                    let _ = reload.try_update(|v| *v += 1);
                 }
             }
         });
@@ -1687,7 +1687,7 @@ pub fn MusicPlaylistPageView(
                 Err(e) => {
                     let _ = pl_rev_gate.try_update_value(|g| g.finish_local_partial_mutation(None));
                     app.show_toast("bad", &e.message);
-                    reload.update(|v| *v += 1);
+                    let _ = reload.try_update(|v| *v += 1);
                 }
             }
         });

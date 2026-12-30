@@ -175,20 +175,27 @@ pub fn MusicJoinPage(code: String) -> impl IntoView {
                 encode_uri_component(&party_code)
             );
             let res = api_post_empty::<MusicPartyRoom>(&url).await;
-            let _ = busy.try_set(false);
+            let page_alive = busy.try_set(false).is_none();
             match res {
                 Ok(room) => {
-                    if let Some(m) = music {
+                    let Some(m) = music else {
+                        if page_alive {
+                            app.navigate("/music/friends");
+                        }
+                        return;
+                    };
+                    if m.party_local_hold.try_set(false).is_none() {
                         reset_host_only_notice();
-                        m.party_local_hold.set(false);
                         m.apply_party_snapshot(
                             room,
                             SnapshotSource::HttpMutation {
                                 req_started_local_ms,
                             },
                         );
+                        if page_alive {
+                            app.navigate("/music/friends");
+                        }
                     }
-                    app.navigate("/music/friends");
                 }
                 Err(err) => {
                     let (title, body) = describe_join_error(err.status, &err.code, &err.message);
