@@ -291,15 +291,22 @@ pub fn MusicPlayerHost() -> impl IntoView {
         arbiter_guard.set_value(Some(guard));
     }
 
-    // Hydrate Music prefs & saved queue once the user has Music access.
+    // Hydrate Music prefs & saved queue once the user has Music access; clear cached sidebar
+    // state if Music access is revoked on the same shell.
     if let Some(app) = app {
-        Effect::new(move |_| {
+        let side = use_context::<crate::music::library_side::LibrarySide>();
+        Effect::new(move |was_allowed: Option<bool>| {
             let allowed = app
                 .session
                 .with(|s| s.as_ref().is_some_and(|sess| sess.music.allowed));
             if allowed {
                 music.ensure_hydrated();
+            } else if was_allowed == Some(true) {
+                if let Some(side) = side {
+                    side.clear();
+                }
             }
+            allowed
         });
     }
 

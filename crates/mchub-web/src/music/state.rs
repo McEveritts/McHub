@@ -509,16 +509,21 @@ impl MusicUiContext {
         self.queue.try_with_untracked(|_| ()).is_some()
     }
 
+    fn is_same_session(&self, start_gen: Option<u64>) -> bool {
+        self.alive() && self.session_generation.try_get_value() == start_gen
+    }
+
     /// Ensures prefs and saved queue are loaded once when Music access is allowed.
     pub fn ensure_hydrated(&self) {
         if self.prefs_loaded.get_untracked() || self.hydrating.try_get_value().unwrap_or(false) {
             return;
         }
         let _ = self.hydrating.try_set_value(true);
+        let start_gen = self.session_generation.try_get_value();
         let this = *self;
         spawn_local(async move {
             let prefs = api_get::<MusicPrefsEnvelope>("/api/hub/music/prefs").await;
-            if !this.alive() {
+            if !this.is_same_session(start_gen) {
                 return;
             }
             if let Ok(env) = prefs {
@@ -536,7 +541,7 @@ impl MusicUiContext {
                 let server_saved = api_get::<MusicQueueState>("/api/hub/music/queue")
                     .await
                     .ok();
-                if !this.alive() {
+                if !this.is_same_session(start_gen) {
                     return;
                 }
                 let _ = this.hydrating.try_set_value(false);
@@ -1730,6 +1735,7 @@ impl MusicUiContext {
 
     fn dispatch_prefs_put(&self, save_seq: u64) {
         let payload = self.pending_prefs_changes();
+        let start_gen = self.session_generation.try_get_value();
         let this = *self;
         spawn_local(async move {
             let reply = api_put::<serde_json::Map<String, serde_json::Value>, MusicPrefsEnvelope>(
@@ -1737,7 +1743,7 @@ impl MusicUiContext {
                 &payload,
             )
             .await;
-            if !this.alive() {
+            if !this.is_same_session(start_gen) {
                 return;
             }
             match reply {
@@ -1890,6 +1896,7 @@ impl MusicUiContext {
         self.set_queue_track_favorite(&tref, next_fav);
         self.favorite_busy.set(true);
 
+        let start_gen = self.session_generation.try_get_value();
         let this = *self;
         spawn_local(async move {
             let url = format!(
@@ -1901,7 +1908,7 @@ impl MusicUiContext {
                 &MusicTrackFavoriteRequest { favorite: next_fav },
             )
             .await;
-            if !this.alive() {
+            if !this.is_same_session(start_gen) {
                 return;
             }
             this.favorite_busy.set(false);
@@ -2451,13 +2458,14 @@ impl MusicUiContext {
         let Some(track_ref) = self.current_track().map(|t| t.track_ref) else {
             return;
         };
+        let start_gen = self.session_generation.try_get_value();
         let this = *self;
         spawn_local(async move {
             let url = format!("/api/hub/music/tracks/{}", encode_uri_component(&track_ref));
             let Ok(track) = api_get::<MusicTrack>(&url).await else {
                 return;
             };
-            if !this.alive() || this.favorite_busy.get_untracked() {
+            if !this.is_same_session(start_gen) || this.favorite_busy.get_untracked() {
                 return;
             }
             this.queue.update(|q| {
@@ -2730,6 +2738,8 @@ impl MusicUiContext {
         let _ = self.add_to_playlist.try_set(None);
         let _ = self.audio_settings_open.try_set(false);
         let _ = self.still_listening.try_set(false);
+        let _ = self.still_listening_song_over.try_set_value(false);
+        let _ = self.favorite_busy.try_set(false);
         let _ = self.autoplay_loading.try_set(false);
         let _ = self.autoplay_blocked.try_set(false);
         let _ = self.open_track_menu.try_set(None);
@@ -2738,10 +2748,16 @@ impl MusicUiContext {
         let _ = self.autoplay_fetching.try_set_value(false);
         let _ = self.autoplay_advance.try_set_value(None);
         let _ = self.autoplay_cursor.try_set_value(None);
+        let _ = self.reextract_attempts.try_set_value((String::new(), 0));
+        let _ = self.stall_anchor_ms.try_set_value(0);
+        let _ = self.stall_retries.try_set_value(0);
+        let _ = self.last_skip_ms.try_set_value(None);
         let _ = self.next_entry_seq.try_set_value(0);
         let _ = self.server_queue_revision.try_set_value(0);
         let _ = self.queue_edit_seq.try_set_value(0);
         let _ = self.queue_saved_seq.try_set_value(0);
+        let _ = self.queue_saved_position_ms.try_set_value(0);
+        self.sync_engine_audio_prefs();
     }
 
     // -- WebSocket & remote device sync -------------------------------------------------------
@@ -2833,10 +2849,11 @@ impl MusicUiContext {
         if !self.is_queue_idle() {
             return;
         }
+        let start_gen = self.session_generation.try_get_value();
         let this = *self;
         spawn_local(async move {
             let reply = api_get::<MusicQueueState>("/api/hub/music/queue").await;
-            if !this.alive() || !this.is_queue_idle() {
+            if !this.is_same_session(start_gen) || !this.is_queue_idle() {
                 return;
             }
             let Ok(saved) = reply else {
@@ -2882,12 +2899,13 @@ impl MusicUiContext {
             self.ensure_hydrated();
             return;
         }
+        let start_gen = self.session_generation.try_get_value();
         let this = *self;
         spawn_local(async move {
             let Ok(env) = api_get::<MusicPrefsEnvelope>("/api/hub/music/prefs").await else {
                 return;
             };
-            if !this.alive() {
+            if !this.is_same_session(start_gen) {
                 return;
             }
             let decision = this
@@ -5048,6 +5066,29 @@ mod tests {
             assert_eq!(music.mode.get_untracked(), MusicPlayerMode::Off);
             assert_eq!(music.position_ms.get_untracked(), 0);
             assert_eq!(music.duration_ms.get_untracked(), 0);
+        });
+    }
+
+    #[test]
+    fn discard_session_resets_saved_position_busy_flags_and_bumps_generation() {
+        Owner::new().with(|| {
+            let music = provide_music_context();
+            let gen_before = music.session_generation.get_value();
+            music.favorite_busy.set(true);
+            music.still_listening_song_over.set_value(true);
+            music.queue_saved_position_ms.set_value(42_000);
+            music.stall_retries.set_value(2);
+            music.reextract_attempts.set_value(("q_1".to_string(), 2));
+
+            music.teardown_without_saving();
+
+            assert_ne!(music.session_generation.get_value(), gen_before);
+            assert!(!music.is_same_session(Some(gen_before)));
+            assert!(!music.favorite_busy.get_untracked());
+            assert!(!music.still_listening_song_over.get_value());
+            assert_eq!(music.queue_saved_position_ms.get_value(), 0);
+            assert_eq!(music.stall_retries.get_value(), 0);
+            assert_eq!(music.reextract_attempts.get_value(), (String::new(), 0));
         });
     }
 }
