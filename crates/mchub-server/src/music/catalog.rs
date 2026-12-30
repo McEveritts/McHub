@@ -4302,6 +4302,15 @@ pub async fn resolve_audio(
     .await
 }
 
+/// True if YouTube could not be asked, which says nothing about what was asked for.
+fn is_unanswered(err: &ApiError) -> bool {
+    match err.status_code() {
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => true,
+        StatusCode::BAD_GATEWAY => err.to_string().contains("network error"),
+        _ => false,
+    }
+}
+
 pub(crate) async fn track_info_with(
     db: &Db,
     cache: &TubeCache,
@@ -4340,26 +4349,33 @@ pub(crate) async fn track_info_with(
 
     // 3. Fetch `/next` for the video to collect title, artists, album, duration, year, thumbnails.
     let mut raw_track: Option<RawTrack> = None;
-    if let Ok(next_cached) = fetch_next_single_raw(cache, upstream, vid, lane).await {
-        raw_track = next_cached
-            .value
-            .tracks
-            .into_iter()
-            .find(|t| t.video_id == vid);
+    let mut unanswered: Option<ApiError> = None;
+    match fetch_next_single_raw(cache, upstream, vid, lane).await {
+        Ok(next_cached) => {
+            raw_track = next_cached
+                .value
+                .tracks
+                .into_iter()
+                .find(|t| t.video_id == vid);
+        }
+        Err(err) => unanswered = Some(err).filter(is_unanswered),
     }
 
     // 4. The page is still better than nothing, then the credits dialog (`MPTC<vid>`).
     raw_track = raw_track.or(seen);
     if raw_track.is_none() {
-        if let Ok(cred_cached) = fetch_credits_raw(cache, upstream, vid, lane).await {
-            raw_track = cred_cached.value.track_meta;
+        match fetch_credits_raw(cache, upstream, vid, lane).await {
+            Ok(cred_cached) => raw_track = cred_cached.value.track_meta,
+            Err(err) => unanswered = unanswered.or(Some(err).filter(is_unanswered)),
         }
     }
 
     match (raw_track, known) {
         (Some(raw), _) => Ok(mint_input_from_raw(vid, raw)),
         (None, Some(known)) => Ok(known),
-        (None, None) => Err(ApiError::NotFound(format!("Track {vid} not found"))),
+        (None, None) => {
+            Err(unanswered.unwrap_or_else(|| ApiError::NotFound(format!("Track {vid} not found"))))
+        }
     }
 }
 
@@ -5240,6 +5256,48 @@ mod tests {
             .unwrap();
         assert_eq!(found.video_id, "phLb_SoPBlA");
         assert!(!found.is_video_audio);
+    }
+
+    #[tokio::test]
+    async fn a_song_is_only_missing_when_youtube_says_so() {
+        async fn status_when(next: YouTubeError, credits: YouTubeError) -> StatusCode {
+            let (_dir, db, cache, _crypto) = setup_env();
+            let mock = MockUpstream::new(move |key| {
+                Err(if key.starts_with("next:") {
+                    next.clone()
+                } else {
+                    credits.clone()
+                })
+            });
+            // The second answer comes from the cache and must be the same.
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let err = track_info_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+                    .await
+                    .expect_err("no details, no song");
+                seen.push(err.status_code());
+            }
+            assert_eq!(seen[0], seen[1]);
+            seen[0]
+        }
+        let limited = || YouTubeError::RateLimited("HTTP 429".into());
+        let offline = || YouTubeError::Network("timeout".into());
+        let nothing = || YouTubeError::NotFound("Credits not available".into());
+        let empty = || YouTubeError::Parse("no queue or tabs".into());
+
+        assert_eq!(
+            status_when(limited(), limited()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            status_when(offline(), nothing()).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            status_when(empty(), limited()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(status_when(empty(), nothing()).await, StatusCode::NOT_FOUND);
     }
 
     #[test]
