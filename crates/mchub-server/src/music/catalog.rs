@@ -73,6 +73,8 @@ const TTL_CHARTS_NEW_SECS: i64 = 6 * 3_600;
 const TTL_ARTIST_MOOD_SECS: i64 = 24 * 3_600;
 const TTL_ALBUM_SECS: i64 = 7 * 86_400;
 const TTL_LYRICS_CREDITS_SECS: i64 = 30 * 86_400;
+/// Plain lyrics, while it is not known whether there are synced ones.
+const TTL_LYRICS_UNSURE_SECS: i64 = 3_600;
 const TTL_NEGATIVE_SECS: i64 = 5 * 60;
 const TTL_NETWORK_ERROR_SECS: i64 = 30;
 /// Expired positive entries remain persisted for up to 7 extra days so stale-while-error
@@ -393,6 +395,24 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<T, YouTubeError>>,
 {
+    cached_fetch_with_ttl(cache, cache_key, kind, || async move {
+        Ok((fetch_fn().await?, ttl_secs))
+    })
+    .await
+}
+
+/// [`cached_fetch`] for an answer that itself decides how many seconds it is kept.
+async fn cached_fetch_with_ttl<T, F, Fut>(
+    cache: &TubeCache,
+    cache_key: &str,
+    kind: &str,
+    fetch_fn: F,
+) -> ApiResult<CachedFetch<T>>
+where
+    T: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(T, i64), YouTubeError>>,
+{
     let now = now_unix();
 
     // 1. Unlocked fast path.
@@ -446,7 +466,7 @@ where
 
     // 3. Call upstream.
     match fetch_fn().await {
-        Ok(fresh_val) => {
+        Ok((fresh_val, ttl_secs)) => {
             let write_now = now_unix();
             let env = KvEnvelope {
                 fresh_until: write_now.saturating_add(ttl_secs),
@@ -1489,9 +1509,9 @@ async fn fetch_lyrics_raw(
     lane: Lane,
 ) -> ApiResult<CachedFetch<RawLyricsPage>> {
     let key = format!("v1:lyrics:{}", compact_key_part(lyrics_browse_id));
-    cached_fetch(cache, &key, "lyrics", TTL_LYRICS_CREDITS_SECS, || async {
+    cached_fetch_with_ttl(cache, &key, "lyrics", || async {
         // 1. Prefer line-synced lyrics via ANDROID_MUSIC.
-        if let Ok(timed_json) = upstream
+        let plain_ttl = match upstream
             .browse(
                 Some(lyrics_browse_id),
                 None,
@@ -1501,11 +1521,16 @@ async fn fetch_lyrics_raw(
             )
             .await
         {
-            let timed = parse_lyrics_timed(&timed_json);
-            if !timed.lines.is_empty() {
-                return Ok(timed);
+            Ok(timed_json) => {
+                let timed = parse_lyrics_timed(&timed_json);
+                if !timed.lines.is_empty() {
+                    return Ok((timed, TTL_LYRICS_CREDITS_SECS));
+                }
+                TTL_LYRICS_CREDITS_SECS
             }
-        }
+            Err(YouTubeError::NotFound(_)) => TTL_LYRICS_CREDITS_SECS,
+            Err(_) => TTL_LYRICS_UNSURE_SECS,
+        };
         // 2. Fallback to plain lyrics via WEB_REMIX.
         let web_json = upstream
             .browse(
@@ -1520,7 +1545,7 @@ async fn fetch_lyrics_raw(
         if plain.lines.is_empty() {
             return Err(YouTubeError::NotFound("Lyrics not available".into()));
         }
-        Ok(plain)
+        Ok((plain, plain_ttl))
     })
     .await
 }
@@ -4001,6 +4026,18 @@ fn raw_video_type_to_source_kind(vt: RawVideoType) -> TrackSourceKind {
     }
 }
 
+/// The row about `video_id` in its own queue: its own, or that of the song it is the other version
+/// of. Any other row is another song.
+fn row_of_video<'a>(next: &'a RawNextPage, video_id: &str) -> Option<&'a RawTrack> {
+    let row = |id: &str| next.tracks.iter().find(|t| t.video_id == id);
+    row(video_id).or_else(|| {
+        next.counterparts
+            .iter()
+            .filter(|(_, other)| other.video_id == video_id)
+            .find_map(|(primary, _)| row(primary))
+    })
+}
+
 /// Pure, testable order in which the playable audio id of a song is found:
 /// 1. Known `atv` source in `music_track_sources` (or `next` confirms ATV / ATV counterpart).
 /// 2. Album's `OLAK5uy_` audio playlist matched by position AND duration within 7 s, else by
@@ -4091,12 +4128,7 @@ pub(crate) async fn resolve_audio_with(
                 });
             }
 
-            if let Some(first) = next
-                .tracks
-                .iter()
-                .find(|t| t.video_id == orig_vid)
-                .or_else(|| next.tracks.first())
-            {
+            if let Some(first) = row_of_video(&next, &orig_vid) {
                 if first.video_id == orig_vid && first.video_type.is_audio_track() {
                     let dur = first.duration_ms.or(duration_ms);
                     return Ok(ResolvedAudio {
@@ -4306,6 +4338,15 @@ pub async fn resolve_audio(
     .await
 }
 
+/// True if YouTube could not be asked, which says nothing about what was asked for.
+fn is_unanswered(err: &ApiError) -> bool {
+    match err.status_code() {
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => true,
+        StatusCode::BAD_GATEWAY => err.to_string().contains("network error"),
+        _ => false,
+    }
+}
+
 pub(crate) async fn track_info_with(
     db: &Db,
     cache: &TubeCache,
@@ -4344,26 +4385,33 @@ pub(crate) async fn track_info_with(
 
     // 3. Fetch `/next` for the video to collect title, artists, album, duration, year, thumbnails.
     let mut raw_track: Option<RawTrack> = None;
-    if let Ok(next_cached) = fetch_next_single_raw(cache, upstream, vid, lane).await {
-        raw_track = next_cached
-            .value
-            .tracks
-            .into_iter()
-            .find(|t| t.video_id == vid);
+    let mut unanswered: Option<ApiError> = None;
+    match fetch_next_single_raw(cache, upstream, vid, lane).await {
+        Ok(next_cached) => {
+            raw_track = next_cached
+                .value
+                .tracks
+                .into_iter()
+                .find(|t| t.video_id == vid);
+        }
+        Err(err) => unanswered = Some(err).filter(is_unanswered),
     }
 
     // 4. The page is still better than nothing, then the credits dialog (`MPTC<vid>`).
     raw_track = raw_track.or(seen);
     if raw_track.is_none() {
-        if let Ok(cred_cached) = fetch_credits_raw(cache, upstream, vid, lane).await {
-            raw_track = cred_cached.value.track_meta;
+        match fetch_credits_raw(cache, upstream, vid, lane).await {
+            Ok(cred_cached) => raw_track = cred_cached.value.track_meta,
+            Err(err) => unanswered = unanswered.or(Some(err).filter(is_unanswered)),
         }
     }
 
     match (raw_track, known) {
         (Some(raw), _) => Ok(mint_input_from_raw(vid, raw)),
         (None, Some(known)) => Ok(known),
-        (None, None) => Err(ApiError::NotFound(format!("Track {vid} not found"))),
+        (None, None) => {
+            Err(unanswered.unwrap_or_else(|| ApiError::NotFound(format!("Track {vid} not found"))))
+        }
     }
 }
 
@@ -5186,6 +5234,135 @@ mod tests {
             r4.is_video_audio,
             "must refuse > 7s mismatch and fall back to video audio"
         );
+    }
+
+    #[tokio::test]
+    async fn a_video_missing_from_its_own_queue_is_not_taken_for_another_song() {
+        let (_dir, db, cache, _crypto) = setup_env();
+        // The queue starts with "Not Like Us", and the search would find that song.
+        let mock = MockUpstream::new(|key| {
+            if key.starts_with("next:") {
+                Ok(fixture("next_radio"))
+            } else if key.starts_with("search:") {
+                Ok(fixture("search_songs"))
+            } else {
+                Err(YouTubeError::NotFound(key.to_string()))
+            }
+        });
+        let found = resolve_audio_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(found.video_id, "OtherVideo1");
+        assert!(found.is_video_audio);
+        assert!(found.learned.iter().all(|s| s.video_id == "OtherVideo1"));
+    }
+
+    #[tokio::test]
+    async fn a_video_listed_as_the_other_version_of_a_song_is_that_song() {
+        let (_dir, db, cache, _crypto) = setup_env();
+        let row = |vid: &str| {
+            json!({ "playlistPanelVideoRenderer": {
+                "videoId": vid,
+                "title": { "runs": [{ "text": "Not Like Us" }] },
+                "longBylineText": { "runs": [{ "text": "Kendrick Lamar" }] },
+                "lengthText": { "runs": [{ "text": "4:35" }] },
+            } })
+        };
+        let wrapper = json!({ "playlistPanelVideoWrapperRenderer": {
+            "primaryRenderer": row("MainVersion"),
+            "counterpart": [{ "counterpartRenderer": row("OtherVideo1") }],
+        } });
+        let mock = MockUpstream::new(move |key| {
+            if key.starts_with("next:") {
+                let mut page = fixture("next_radio");
+                let rows = page
+                    .pointer_mut("/contents/singleColumnMusicWatchNextResultsRenderer/tabbedRenderer/watchNextTabbedResultsRenderer/tabs/0/tabRenderer/content/musicQueueRenderer/content/playlistPanelRenderer/contents")
+                    .and_then(Value::as_array_mut)
+                    .unwrap();
+                *rows = vec![wrapper.clone()];
+                Ok(page)
+            } else if key.starts_with("search:") {
+                Ok(fixture("search_songs"))
+            } else {
+                Err(YouTubeError::NotFound(key.to_string()))
+            }
+        });
+        let found = resolve_audio_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+            .await
+            .unwrap();
+        assert_eq!(found.video_id, "phLb_SoPBlA");
+        assert!(!found.is_video_audio);
+    }
+
+    #[tokio::test]
+    async fn a_song_is_only_missing_when_youtube_says_so() {
+        async fn status_when(next: YouTubeError, credits: YouTubeError) -> StatusCode {
+            let (_dir, db, cache, _crypto) = setup_env();
+            let mock = MockUpstream::new(move |key| {
+                Err(if key.starts_with("next:") {
+                    next.clone()
+                } else {
+                    credits.clone()
+                })
+            });
+            // The second answer comes from the cache and must be the same.
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let err = track_info_with(&db, &cache, &mock, "yt:OtherVideo1", Lane::Foreground)
+                    .await
+                    .expect_err("no details, no song");
+                seen.push(err.status_code());
+            }
+            assert_eq!(seen[0], seen[1]);
+            seen[0]
+        }
+        let limited = || YouTubeError::RateLimited("HTTP 429".into());
+        let offline = || YouTubeError::Network("timeout".into());
+        let nothing = || YouTubeError::NotFound("Credits not available".into());
+        let empty = || YouTubeError::Parse("no queue or tabs".into());
+
+        assert_eq!(
+            status_when(limited(), limited()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            status_when(offline(), nothing()).await,
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(
+            status_when(empty(), limited()).await,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(status_when(empty(), nothing()).await, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn plain_lyrics_are_kept_for_long_only_when_there_are_no_synced_ones() {
+        async fn kept_for(android: Result<Value, YouTubeError>) -> i64 {
+            let (_dir, _db, cache, _crypto) = setup_env();
+            let mock = MockUpstream::new(move |key| {
+                if key.starts_with("browse:android:") {
+                    android.clone()
+                } else {
+                    Ok(fixture("lyrics_web"))
+                }
+            });
+            let page = fetch_lyrics_raw(&cache, &mock, "MPLYt_test", Lane::Foreground)
+                .await
+                .unwrap();
+            assert!(!page.value.synced);
+            let now = now_unix();
+            let key = format!("v1:lyrics:{}", compact_key_part("MPLYt_test"));
+            let kept = read_envelope::<RawLyricsPage>(&cache, &key, now)
+                .await
+                .expect("stored answer");
+            kept.fresh_until - now
+        }
+        assert!(kept_for(Err(YouTubeError::Network("timeout".into()))).await <= 3_600);
+        assert!(kept_for(Err(YouTubeError::RateLimited("HTTP 429".into()))).await <= 3_600);
+        let month = TTL_LYRICS_CREDITS_SECS - 60;
+        assert!(kept_for(Ok(json!({}))).await > month);
+        assert!(kept_for(Err(YouTubeError::NotFound("none".into()))).await > month);
     }
 
     #[test]

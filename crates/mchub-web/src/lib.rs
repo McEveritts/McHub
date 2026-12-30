@@ -1226,6 +1226,8 @@ impl AppContext {
         let _ = self.announcement_modal_open.try_set(false);
         let _ = self.notif_popover_open.try_set(false);
         let _ = self.workspace_state.try_set(UserWorkspaceState::default());
+        let _ = self.discuss_draft.try_set(None);
+        let _ = self.music_share.try_set(None);
         let _ = self.synced_drafts.try_set(HashMap::new());
         let _ = self.connected_devices.try_set(Vec::new());
         let _ = self.last_remote_sync_label.try_set(None);

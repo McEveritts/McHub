@@ -25,7 +25,7 @@ use mchub_models::{
     MusicPartyControlRequest, MusicPartyCreateRequest, MusicPartyRoom, MusicPlaylistInviteResponse,
     MusicPlaylistItem, MusicPlaylistKind, MusicPlaylistMember, MusicPlaylistPage,
     MusicPlaylistSource, MusicPlaylistSummary, MusicPrefs, MusicQueueEntry, MusicTrack,
-    UserSummary, WsServerEvent,
+    UserSummary, WsServerEvent, MUSIC_QUEUE_MAX_ITEMS,
 };
 use rand::rngs::SysRng;
 use rand::TryRng;
@@ -990,11 +990,16 @@ async fn list_parties_handler(
 }
 
 /// Fills in the songs of a room from their shared records, so that the others do not see the names
-/// one person has given them.
+/// one person has given them. A list that fits in no room is refused.
 async fn describe_room_songs(
     state: &Arc<AppState>,
     entries: &mut [MusicQueueEntry],
 ) -> ApiResult<()> {
+    if entries.len() > MUSIC_QUEUE_MAX_ITEMS {
+        return Err(ApiError::BadRequest(format!(
+            "Queue cannot exceed {MUSIC_QUEUE_MAX_ITEMS} tracks"
+        )));
+    }
     let ids: Vec<String> = entries
         .iter()
         .map(|e| e.track.track_ref.clone())
@@ -1898,6 +1903,28 @@ mod tests {
                 ..Default::default()
             },
             source: "test".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn too_many_songs_for_a_room_are_refused_before_they_are_loaded() {
+        let srv = spawn_server(true, true).await;
+        let (cookie, _) = login(&srv, "alex", "demo").await;
+        let one = sample_entry("q1", "trk_demo_001", "Beacon Over West Pier");
+        for (count, expected) in [
+            (MUSIC_QUEUE_MAX_ITEMS, ReqStatus::NOT_FOUND),
+            (MUSIC_QUEUE_MAX_ITEMS + 1, ReqStatus::BAD_REQUEST),
+        ] {
+            // There is no such room, which only shows once the songs are loaded.
+            let resp = http()
+                .post(srv.url("/api/hub/music/parties/ABCDEF/control"))
+                .header("Cookie", &cookie)
+                .header("Origin", &srv.origin)
+                .json(&json!({ "action": "queue_add", "entries": vec![one.clone(); count] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected);
         }
     }
 

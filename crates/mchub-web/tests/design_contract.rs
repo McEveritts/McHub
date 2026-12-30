@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 
 // QuickJS is a native-only dev dependency.
 #[cfg(not(target_arch = "wasm32"))]
+mod music_bridge;
+#[cfg(not(target_arch = "wasm32"))]
 mod startup_scripts;
 
 fn web_manifest_dir() -> PathBuf {

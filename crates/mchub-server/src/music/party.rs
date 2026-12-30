@@ -792,7 +792,15 @@ impl MusicPartyHub {
                 slot.commit(now_ms, Some(pos));
             }
             MusicPartyControlAction::QueueAdd => {
-                let mut entries: Vec<MusicQueueEntry> = Vec::with_capacity(req.entries.len() + 1);
+                // First, because comparing the entries takes longer the more there are, and every
+                // room waits for it.
+                let adding = req.entries.len() + usize::from(req.entry.is_some());
+                if slot.state.queue.len() + adding > MUSIC_QUEUE_MAX_ITEMS {
+                    return Err(ApiError::BadRequest(format!(
+                        "Queue cannot exceed {MUSIC_QUEUE_MAX_ITEMS} tracks"
+                    )));
+                }
+                let mut entries: Vec<MusicQueueEntry> = Vec::with_capacity(adding);
                 for raw in req.entries.iter().chain(&req.entry) {
                     let entry = sanitize_queue_entry(raw)?;
                     let taken = |e: &MusicQueueEntry| e.entry_id == entry.entry_id;
@@ -807,11 +815,6 @@ impl MusicPartyHub {
                     return Err(ApiError::BadRequest(
                         "entry is required for queue_add".into(),
                     ));
-                }
-                if slot.state.queue.len() + entries.len() > MUSIC_QUEUE_MAX_ITEMS {
-                    return Err(ApiError::BadRequest(format!(
-                        "Queue cannot exceed {MUSIC_QUEUE_MAX_ITEMS} tracks"
-                    )));
                 }
                 let was_empty = slot.state.queue.is_empty();
                 let insert_at = match req.index {
@@ -1108,6 +1111,26 @@ mod tests {
             action,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_list_that_cannot_fit_is_refused_before_its_songs_are_looked_at() {
+        let hub = MusicPartyHub::new();
+        let room = hub.create_room(&test_user("host"), &create_req()).unwrap();
+        // All entries share one id, which would be a conflict if they were compared.
+        let same = queue_entry("e1", "trk_demo_001", "Song One", 180_000);
+        let mut add = ctrl(MusicPartyControlAction::QueueAdd);
+        add.entries = vec![same.clone(); MUSIC_QUEUE_MAX_ITEMS - room.queue.len()];
+        assert!(matches!(
+            hub.apply_control(&room.code, "host", &add),
+            Err(ApiError::Conflict(_))
+        ));
+        add.entry = Some(same);
+        assert!(matches!(
+            hub.apply_control(&room.code, "host", &add),
+            Err(ApiError::BadRequest(_))
+        ));
+        assert_eq!(hub.get_room(&room.code).unwrap().queue.len(), 3);
     }
 
     #[test]

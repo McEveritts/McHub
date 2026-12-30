@@ -783,6 +783,7 @@ pub fn NowPlayingSheet() -> impl IntoView {
         music.audio_settings_open.get_untracked()
             || music.add_to_playlist.with_untracked(Option::is_some)
             || music.credits_track.with_untracked(Option::is_some)
+            || app.is_some_and(|a| a.music_share.with_untracked(Option::is_some))
     };
 
     let is_offline = RwSignal::new(web_sys::window().is_some_and(|w| !w.navigator().on_line()));

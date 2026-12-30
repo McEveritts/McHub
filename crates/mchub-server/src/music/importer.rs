@@ -174,6 +174,24 @@ fn update_job(job_id: &str, f: impl FnOnce(&mut MusicPlaylistImportJob)) {
     }
 }
 
+/// The place an import takes among those of its owner. Dropped before the import has started, it is
+/// free again.
+struct ImportPlace {
+    job_id: String,
+    started: bool,
+}
+
+impl Drop for ImportPlace {
+    fn drop(&mut self) {
+        if !self.started {
+            registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.job_id);
+        }
+    }
+}
+
 /// Starts a background playlist import job from a public YouTube / YouTube Music link or ID.
 pub async fn start_import_job(
     state: Arc<AppState>,
@@ -198,9 +216,31 @@ pub async fn start_import_job(
         }
     }
 
+    let initial_title = custom_title
+        .clone()
+        .unwrap_or_else(|| format!("Importing {source_playlist_id}"));
+    let playlist_id = format!("pl_{}", uuid::Uuid::new_v4().simple());
+    let job_id = format!("imp_{}", uuid::Uuid::new_v4().simple());
+    let created_at = now_iso();
+    let job = MusicPlaylistImportJob {
+        job_id: job_id.clone(),
+        playlist_id: Some(playlist_id.clone()),
+        source_playlist_id: source_playlist_id.clone(),
+        title: initial_title.clone(),
+        status: MusicPlaylistImportStatus::Queued,
+        imported_tracks: 0,
+        total_tracks: None,
+        skipped_tracks: 0,
+        pages_fetched: 0,
+        error: None,
+        created_at: created_at.clone(),
+        updated_at: created_at.clone(),
+    };
+
+    // Counted and added under one lock, so that imports started together cannot pass the limit.
     let scope = scope_key_for(&state);
-    {
-        let guard = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let mut place = {
+        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
         let active_count = guard
             .values()
             .filter(|e| {
@@ -217,22 +257,28 @@ pub async fn start_import_job(
                 "At most {MUSIC_IMPORT_MAX_ACTIVE_PER_USER} playlist imports may run at once"
             )));
         }
-    }
-
-    let initial_title = custom_title
-        .clone()
-        .unwrap_or_else(|| format!("Importing {source_playlist_id}"));
-    let playlist_id = format!("pl_{}", uuid::Uuid::new_v4().simple());
-    let job_id = format!("imp_{}", uuid::Uuid::new_v4().simple());
-    let created_at = now_iso();
+        guard.insert(
+            job_id.clone(),
+            StoredImportJob {
+                scope_key: scope,
+                user_id: user_id.clone(),
+                job: job.clone(),
+            },
+        );
+        prune_finished_jobs_locked(&mut guard);
+        ImportPlace {
+            job_id: job_id.clone(),
+            started: false,
+        }
+    };
 
     let db = state.db.clone();
     let uid_db = user_id.clone();
     let pid_db = playlist_id.clone();
     let src_db = source_playlist_id.clone();
-    let title_db = initial_title.clone();
+    let title_db = initial_title;
     let fld_db = folder_id.clone();
-    let now_db = created_at.clone();
+    let now_db = created_at;
 
     let lib_rev = blocking(move || -> ApiResult<i64> {
         let mut conn = db.conn()?;
@@ -275,34 +321,6 @@ pub async fn start_import_job(
     })
     .await?;
 
-    let job = MusicPlaylistImportJob {
-        job_id: job_id.clone(),
-        playlist_id: Some(playlist_id.clone()),
-        source_playlist_id: source_playlist_id.clone(),
-        title: initial_title,
-        status: MusicPlaylistImportStatus::Queued,
-        imported_tracks: 0,
-        total_tracks: None,
-        skipped_tracks: 0,
-        pages_fetched: 0,
-        error: None,
-        created_at: created_at.clone(),
-        updated_at: created_at,
-    };
-
-    {
-        let mut guard = registry().lock().unwrap_or_else(|e| e.into_inner());
-        guard.insert(
-            job_id.clone(),
-            StoredImportJob {
-                scope_key: scope,
-                user_id: user_id.clone(),
-                job: job.clone(),
-            },
-        );
-        prune_finished_jobs_locked(&mut guard);
-    }
-
     state.chat.send_to_user(
         &user_id,
         WsServerEvent::MusicLibraryChanged { revision: lib_rev },
@@ -316,6 +334,7 @@ pub async fn start_import_job(
     let bg_source_id = source_playlist_id;
     let keep_custom_title = custom_title.is_some();
 
+    place.started = true;
     tokio::spawn(async move {
         run_import_job(
             bg_state,
@@ -607,4 +626,70 @@ async fn run_import_job(
             j.total_tracks = Some(j.imported_tracks);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn demo_state() -> (tempfile::TempDir, Arc<AppState>, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut cfg = Config::default_for_tests(
+            "127.0.0.1:0".parse().unwrap(),
+            dir.path().to_path_buf(),
+            dir.path().join("dist"),
+        );
+        cfg.demo_mode = true;
+        cfg.tube.enabled = true;
+        cfg.music.enabled = true;
+        let state = AppState::new(cfg).expect("demo state");
+        let user_id = state
+            .db
+            .conn()
+            .unwrap()
+            .query_row("SELECT id FROM users WHERE username = 'alex'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        (dir, state, user_id)
+    }
+
+    fn request(folder_id: Option<&str>) -> MusicPlaylistImportRequest {
+        MusicPlaylistImportRequest {
+            url_or_id: "PLdemo_midnight_01".into(),
+            title: None,
+            folder_id: folder_id.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn imports_started_at_the_same_moment_count_against_the_limit() {
+        let (_dir, state, user_id) = demo_state();
+        let started = futures::future::join_all(
+            (0..8).map(|_| start_import_job(Arc::clone(&state), user_id.clone(), request(None))),
+        )
+        .await;
+        let ok = started.iter().filter(|r| r.is_ok()).count();
+        assert_eq!(ok, MUSIC_IMPORT_MAX_ACTIVE_PER_USER);
+        assert!(started
+            .iter()
+            .filter_map(|r| r.as_ref().err())
+            .all(|e| matches!(e, ApiError::TooManyRequests(_))));
+    }
+
+    #[tokio::test]
+    async fn an_import_that_never_started_takes_no_place() {
+        let (_dir, state, user_id) = demo_state();
+        for _ in 0..=MUSIC_IMPORT_MAX_ACTIVE_PER_USER {
+            let refused = start_import_job(
+                Arc::clone(&state),
+                user_id.clone(),
+                request(Some("fld_none")),
+            )
+            .await;
+            assert!(matches!(refused, Err(ApiError::NotFound(_))), "{refused:?}");
+        }
+        assert!(list_import_jobs(&state, &user_id).is_empty());
+    }
 }

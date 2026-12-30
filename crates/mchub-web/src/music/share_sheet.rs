@@ -46,6 +46,7 @@ pub fn MusicShareSheet() -> impl IntoView {
     let trigger_el = StoredValue::new_local(None::<web_sys::HtmlElement>);
     let sheet_history_id = StoredValue::new(None::<u64>);
     let backdrop_pressed = StoredValue::new(false);
+    let open_seq = StoredValue::new(0u64);
     let open = Memo::new(move |_| app.music_share.with(Option::is_some));
     let close = move || app.music_share.set(None);
 
@@ -53,6 +54,12 @@ pub fn MusicShareSheet() -> impl IntoView {
         let is_open = open.get();
         let was_open = was_open.unwrap_or(false);
         if is_open && !was_open {
+            let seq = open_seq
+                .try_update_value(|n| {
+                    *n = n.wrapping_add(1);
+                    *n
+                })
+                .unwrap_or(1);
             let id = open_music_sheet_history(move |navigating_away| {
                 let _ = sheet_history_id.try_set_value(None);
                 if navigating_away {
@@ -65,12 +72,17 @@ pub fn MusicShareSheet() -> impl IntoView {
             channels.set(None);
             spawn_local(async move {
                 TimeoutFuture::new(0).await;
-                if let Some(el) = dialog_ref.try_get_untracked().flatten() {
-                    focus_first_in(el.as_ref());
+                if open_seq.try_get_value() == Some(seq) {
+                    if let Some(el) = dialog_ref.try_get_untracked().flatten() {
+                        focus_first_in(el.as_ref());
+                    }
                 }
             });
             spawn_local(async move {
                 let res = api_get::<ChannelsResponse>("/api/hub/chat/channels").await;
+                if open_seq.try_get_value() != Some(seq) {
+                    return;
+                }
                 let Some(Some(draft)) = app.music_share.try_get_untracked() else {
                     return;
                 };
@@ -88,6 +100,7 @@ pub fn MusicShareSheet() -> impl IntoView {
                 }
             });
         } else if !is_open && was_open {
+            let _ = open_seq.try_update_value(|n| *n = n.wrapping_add(1));
             if let Some(id) = sheet_history_id.try_get_value().flatten() {
                 let _ = sheet_history_id.try_set_value(None);
                 close_music_sheet_history(id);
