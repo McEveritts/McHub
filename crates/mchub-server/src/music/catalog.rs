@@ -1019,13 +1019,23 @@ fn annotate_and_filter_shelves(
 ) -> ApiResult<()> {
     let allow_explicit = load_allow_explicit(conn, user_id);
     let mut tracks: Vec<MusicTrack> = Vec::new();
+    let mut orig_track_nos: Vec<Option<u16>> = Vec::new();
     let mut albums: Vec<MusicAlbumSummary> = Vec::new();
     let mut artists: Vec<MusicArtistSummary> = Vec::new();
 
     for shelf in shelves.iter() {
         for item in &shelf.items {
             match item {
-                MusicItem::Track(t) | MusicItem::Video(t) => tracks.push(t.clone()),
+                MusicItem::Track(t) | MusicItem::Video(t) => {
+                    // Chart / shelf rankings in `track_no` are display positions, not album
+                    // track numbers; strip them before recording-identity annotation and
+                    // restore them afterwards unless the user has a Get Info override.
+                    orig_track_nos.push(t.track_no);
+                    let mut clean = t.clone();
+                    clean.track_no = None;
+                    clean.disc_no = None;
+                    tracks.push(clean);
+                }
                 MusicItem::Album(a) => albums.push(a.clone()),
                 MusicItem::Artist(a) => artists.push(a.clone()),
                 _ => {}
@@ -1034,6 +1044,11 @@ fn annotate_and_filter_shelves(
     }
 
     store::annotate(conn, user_id, &mut tracks)?;
+    for (trk, orig_no) in tracks.iter_mut().zip(orig_track_nos) {
+        if trk.track_no.is_none() {
+            trk.track_no = orig_no;
+        }
+    }
     annotate_album_summaries(conn, user_id, &mut albums)?;
     annotate_artist_summaries(conn, user_id, &mut artists)?;
 
@@ -1104,6 +1119,21 @@ fn shelf_songs(shelves: &[RawShelf]) -> impl Iterator<Item = &RawTrack> {
         })
 }
 
+/// Records non-album tracks (playlists, charts, shelves, search, radio) in the seen-song cache
+/// without their row/chart index in `track_no`, so playlist/chart positions are never stored as
+/// album track numbers.
+fn note_seen_non_album_songs<'a>(cache: &TubeCache, songs: impl IntoIterator<Item = &'a RawTrack>) {
+    let cleaned: Vec<RawTrack> = songs
+        .into_iter()
+        .map(|s| {
+            let mut c = s.clone();
+            c.track_no = None;
+            c
+        })
+        .collect();
+    cache.note_seen_songs(&cleaned);
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn fetch_browse_raw(
     cache: &TubeCache,
@@ -1141,7 +1171,7 @@ async fn fetch_browse_raw(
         Ok(parsed)
     })
     .await?;
-    cache.note_seen_songs(shelf_songs(&page.value.shelves));
+    note_seen_non_album_songs(cache, shelf_songs(&page.value.shelves));
     Ok(page)
 }
 
@@ -1253,7 +1283,7 @@ async fn fetch_artist_raw(
         Ok(parsed)
     })
     .await?;
-    cache.note_seen_songs(shelf_songs(&page.value.shelves));
+    note_seen_non_album_songs(cache, shelf_songs(&page.value.shelves));
     Ok(page)
 }
 
@@ -1346,7 +1376,7 @@ async fn fetch_playlist_raw(
         Ok(parsed)
     })
     .await?;
-    cache.note_seen_songs(&page.value.tracks);
+    note_seen_non_album_songs(cache, &page.value.tracks);
     Ok(page)
 }
 
@@ -1397,9 +1427,9 @@ async fn fetch_search_raw(
         Ok(parse_search(&json, norm_filter.as_deref()))
     })
     .await?;
-    cache.note_seen_songs(page.value.songs.iter().chain(&page.value.videos));
+    note_seen_non_album_songs(cache, page.value.songs.iter().chain(&page.value.videos));
     if let Some(RawItem::Track(song) | RawItem::Video(song)) = &page.value.top {
-        cache.note_seen_songs([song]);
+        note_seen_non_album_songs(cache, [song]);
     }
     Ok(page)
 }
@@ -1498,7 +1528,7 @@ async fn fetch_next_radio_raw(
         Ok(parsed)
     })
     .await?;
-    cache.note_seen_songs(&page.value.tracks);
+    note_seen_non_album_songs(cache, &page.value.tracks);
     Ok(page)
 }
 
@@ -3529,7 +3559,17 @@ async fn ytm_playlist_with(
     )
     .await?;
     let raw = cached.value;
-    let mut tracks: Vec<MusicTrack> = raw.tracks.iter().map(|t| map_track(crypto, t)).collect();
+    // Playlist row numbers are playlist positions, not album track numbers.
+    let mut tracks: Vec<MusicTrack> = raw
+        .tracks
+        .iter()
+        .map(|t| {
+            let mut trk = map_track(crypto, t);
+            trk.track_no = None;
+            trk.disc_no = None;
+            trk
+        })
+        .collect();
 
     let db_c = db.clone();
     let uid = user_id.to_string();
@@ -5812,6 +5852,17 @@ mod tests {
         assert_eq!(pl.body.playlist.title, "Presenting Kendrick Lamar");
         assert_eq!(pl.body.items.len(), 6);
         assert_eq!(pl.body.next_cursor, None);
+        // Playlist row numbers must never be treated as album track numbers on the playlist page
+        // or in the seen-song cache.
+        assert!(pl.body.items.iter().all(|it| it.track.track_no.is_none()));
+        if let Some(seen_info) = pl
+            .body
+            .items
+            .first()
+            .and_then(|item| seen_track_info(&cache, &item.track.track_ref))
+        {
+            assert_eq!(seen_info.track_no, None);
+        }
 
         // Rows of different pages never share an id, or the second page would be
         // dropped as a repeat of the first.
@@ -6283,6 +6334,13 @@ mod tests {
                 item,
                 MusicItem::Track(t) if t.track_no == Some((i + 1) as u16)
             )));
+        // Chart row numbers are display ranks only and must NOT leak into the seen-song cache
+        // (where they would be stored as album track numbers on favorite/add).
+        if let Some(MusicItem::Track(first_chart_track)) = us.body.shelves[0].items.first() {
+            let seen_info = seen_track_info(&cache, &first_chart_track.track_ref)
+                .expect("chart track cached in seen_songs");
+            assert_eq!(seen_info.track_no, None);
+        }
 
         assert_eq!(us.body.shelves[1].title, "Top 100");
         assert_eq!(us.body.shelves[1].style, MusicShelfStyle::SongRows);

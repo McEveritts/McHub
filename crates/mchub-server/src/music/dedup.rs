@@ -700,38 +700,9 @@ fn load_track_placements_map(
         let ph = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
             .join(", ");
-        // Load placements from both `music_album_tracks` and `music_tracks.album_id` together
-        // with each album's title for S3/S4 checks.
-        let sql = format!(
-            "SELECT t.id, t.album_id, a.title, t.disc_no, t.track_no
-             FROM music_tracks t
-             LEFT JOIN music_albums a ON a.id = t.album_id
-             WHERE t.id IN ({ph}) AND t.album_id IS NOT NULL"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                AlbumPlacement {
-                    album_id: r.get(1)?,
-                    album_title: r.get(2)?,
-                    disc_no: r
-                        .get::<_, Option<i64>>(3)?
-                        .and_then(|v| u16::try_from(v).ok()),
-                    track_no: r
-                        .get::<_, Option<i64>>(4)?
-                        .and_then(|v| u16::try_from(v).ok()),
-                },
-            ))
-        })?;
-        for row in rows {
-            let (tid, placement) = row?;
-            let entry = map.entry(tid).or_default();
-            if !entry.contains(&placement) {
-                entry.push(placement);
-            }
-        }
-
+        // Prefer authoritative per-album positions from `music_album_tracks` first, then fall
+        // back to `music_tracks.(album_id, disc_no, track_no)` only for albums or NULL fields
+        // not already populated in `music_album_tracks`.
         let sql_mat = format!(
             "SELECT mat.track_id, mat.album_id, a.title, mat.disc_no, mat.track_no
              FROM music_album_tracks mat
@@ -755,6 +726,36 @@ fn load_track_placements_map(
             ))
         })?;
         for row in rows_mat {
+            let (tid, placement) = row?;
+            let entry = map.entry(tid).or_default();
+            if !entry.contains(&placement) {
+                entry.push(placement);
+            }
+        }
+
+        let sql = format!(
+            "SELECT t.id, t.album_id, a.title, t.disc_no, t.track_no
+             FROM music_tracks t
+             LEFT JOIN music_albums a ON a.id = t.album_id
+             WHERE t.id IN ({ph}) AND t.album_id IS NOT NULL"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                AlbumPlacement {
+                    album_id: r.get(1)?,
+                    album_title: r.get(2)?,
+                    disc_no: r
+                        .get::<_, Option<i64>>(3)?
+                        .and_then(|v| u16::try_from(v).ok()),
+                    track_no: r
+                        .get::<_, Option<i64>>(4)?
+                        .and_then(|v| u16::try_from(v).ok()),
+                },
+            ))
+        })?;
+        for row in rows {
             let (tid, placement) = row?;
             let entry = map.entry(tid).or_default();
             if let Some(existing) = entry.iter_mut().find(|p| p.album_id == placement.album_id) {
@@ -3218,5 +3219,180 @@ mod tests {
         // Startup repair must keep all 7 distinct recordings separate.
         let report = repair_duplicate_tracks(&db).unwrap();
         assert_eq!(report, DuplicateRepairReport::default());
+    }
+
+    #[test]
+    fn m1_playlist_rows_ignore_row_numbers_and_placements_prefer_music_album_tracks() {
+        let (_dir, db) = open_test_db();
+        let store = MusicStore::new(db.clone());
+        let alb = mchub_models::MusicAlbumRef {
+            id: Some("MPREb_pl_alb01".to_string()),
+            name: "Night Signals".to_string(),
+        };
+        let arts = vec![artist(Some("UCpl000000000000000001"), "Signal Runner")];
+
+        // Song imported from playlist A (row 7 -> track_no stripped to None) and playlist B
+        // (row 12 -> track_no stripped to None) converges onto one canonical song.
+        let id_a = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Coastline".to_string(),
+                artists: arts.clone(),
+                album: Some(alb.clone()),
+                track_no: None,
+                duration_ms: Some(205_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "PlRow7Vid01".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(205_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        let id_b = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Coastline".to_string(),
+                artists: arts.clone(),
+                album: Some(alb.clone()),
+                track_no: None,
+                duration_ms: Some(206_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "PlRow12Vid1".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(206_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(id_a, id_b);
+
+        // `load_track_placements_map` must prefer authoritative `music_album_tracks` positions
+        // over a stale `music_tracks.track_no`.
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "UPDATE music_tracks SET disc_no = 1, track_no = 99 WHERE id = ?1",
+                params![&id_a],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE music_album_tracks SET disc_no = 1, track_no = 4
+                 WHERE album_id = 'MPREb_pl_alb01' AND track_id = ?1",
+                params![&id_a],
+            )
+            .unwrap();
+            let placements = load_track_placements_map(&conn, std::slice::from_ref(&id_a)).unwrap();
+            let pl = placements.get(&id_a).unwrap();
+            assert_eq!(pl.len(), 1);
+            assert_eq!(pl[0].disc_no, Some(1));
+            assert_eq!(pl[0].track_no, Some(4));
+        }
+
+        // Now ingesting the real album track #4 matches `id_a` cleanly.
+        let id_alb = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Coastline".to_string(),
+                artists: arts,
+                album: Some(alb),
+                disc_no: Some(1),
+                track_no: Some(4),
+                duration_ms: Some(205_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "PlAlb4Vid01".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(205_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(id_alb, id_a);
+    }
+
+    #[test]
+    fn m2_album_upsert_pre_excludes_track_ids_owned_by_later_rows_video_ids() {
+        let (_dir, db) = open_test_db();
+        let store = MusicStore::new(db.clone());
+        let arts = vec![artist(Some("UCm2000000000000000001"), "Mirror Duo")];
+
+        // Track #8's video ID was stored earlier WITHOUT an album or position (e.g. from search).
+        let existing_for_row2 = store
+            .resolve_or_mint(&TrackMintInput {
+                title: "Mirror".to_string(),
+                artists: arts.clone(),
+                album: None,
+                disc_no: None,
+                track_no: None,
+                duration_ms: Some(180_000),
+                sources: vec![TrackSourceInput {
+                    video_id: "MirRow8Vid1".to_string(),
+                    kind: TrackSourceKind::Atv,
+                    duration_ms: Some(180_000),
+                    is_primary: true,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Now an album page has two tracks named "Mirror": Row 1 (`MirRow1Vid1`, track 1) and
+        // Row 2 (`MirRow8Vid1`, track 8). Row 1 MUST NOT steal `existing_for_row2` from Row 2!
+        let album = mchub_models::MusicAlbumSummary {
+            id: "MPREb_mirror_m2".to_string(),
+            title: "Reflections".to_string(),
+            artists: arts.clone(),
+            kind: mchub_models::MusicAlbumKind::Album,
+            year: Some(2025),
+            art: None,
+            explicit: false,
+            in_library: false,
+            favorite: false,
+            library_track_count: None,
+            track_count: Some(2),
+        };
+        let page_tracks = vec![
+            MusicTrack {
+                track_ref: "yt:MirRow1Vid1".to_string(),
+                video_id: Some("MirRow1Vid1".to_string()),
+                title: "Mirror".to_string(),
+                artists: arts.clone(),
+                duration_ms: Some(180_000),
+                disc_no: Some(1),
+                track_no: Some(1),
+                ..Default::default()
+            },
+            MusicTrack {
+                track_ref: "yt:MirRow8Vid1".to_string(),
+                video_id: Some("MirRow8Vid1".to_string()),
+                title: "Mirror".to_string(),
+                artists: arts,
+                duration_ms: Some(180_000),
+                disc_no: Some(1),
+                track_no: Some(8),
+                ..Default::default()
+            },
+        ];
+
+        let mut conn = db.conn().unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let now = "2026-02-01T00:00:00.000Z";
+        tx.execute(
+            "INSERT INTO music_albums (id, title, sort_title, kind, is_compilation, primary_artist, sort_artist, track_count, updated_at)
+             VALUES (?1, ?2, 'reflections', 'album', 0, 'Mirror Duo', 'mirror duo', 2, ?3)",
+            params![&album.id, &album.title, now],
+        )
+        .unwrap();
+        let minted =
+            crate::music::library::upsert_album_tracks_tx(&tx, &album, &page_tracks).unwrap();
+        tx.commit().unwrap();
+
+        assert_eq!(minted.len(), 2);
+        assert_ne!(
+            minted[0], minted[1],
+            "row 1 must not claim the positionless track already owned by row 2's video_id"
+        );
+        assert_eq!(minted[1], existing_for_row2);
     }
 }

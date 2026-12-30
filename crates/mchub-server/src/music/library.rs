@@ -3486,6 +3486,88 @@ async fn remove_track_handler(
     Ok(Json(json!({ "removed": removed, "revision": rev })))
 }
 
+/// Upserts every track on an album page into `music_tracks` / `music_album_tracks` in order.
+///
+/// Pre-excludes canonical track IDs already owned by other rows' video IDs on the same album
+/// page (mirroring [`crate::music::dedup::resolve_tracks_by_recording_ro`]), so an earlier track
+/// with a shared title cannot claim a positionless stored row that belongs to a later track's
+/// video ID.
+pub(crate) fn upsert_album_tracks_tx(
+    tx: &Transaction<'_>,
+    alb: &MusicAlbumSummary,
+    tracks: &[MusicTrack],
+) -> ApiResult<Vec<String>> {
+    let mut row_owned_ids: Vec<HashSet<String>> = Vec::with_capacity(tracks.len());
+    for trk in tracks {
+        let mut owned: HashSet<String> = HashSet::new();
+        if trk.track_ref.starts_with("trk_") && is_valid_music_track_ref(&trk.track_ref) {
+            if let Some(found) = tx
+                .query_row(
+                    "SELECT id FROM music_tracks WHERE id = ?1",
+                    params![&trk.track_ref],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                owned.insert(found);
+            }
+        }
+        for vid in [
+            trk.track_ref.strip_prefix("yt:"),
+            trk.video_id.as_deref(),
+            trk.music_video_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let vid = vid.trim();
+            if is_valid_yt_video_id(vid) {
+                if let Some(found) = tx
+                    .query_row(
+                        "SELECT track_id FROM music_track_sources WHERE video_id = ?1",
+                        params![vid],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    owned.insert(found);
+                }
+            }
+        }
+        row_owned_ids.push(owned);
+    }
+
+    let mut seen_track_ids: HashSet<String> = HashSet::with_capacity(tracks.len());
+    let mut out: Vec<String> = Vec::with_capacity(tracks.len());
+    for (idx, trk) in tracks.iter().enumerate() {
+        let mut input = TrackMintInput::from_track(trk);
+        input.album = Some(MusicAlbumRef {
+            id: Some(alb.id.clone()),
+            name: alb.title.clone(),
+        });
+        input.album_kind = Some(alb.kind);
+        input.is_compilation = alb.kind == MusicAlbumKind::Compilation;
+        if input.track_no.is_none() {
+            input.track_no = u16::try_from(idx + 1).ok();
+        }
+        let mut exclude = seen_track_ids.clone();
+        for (other_idx, owned) in row_owned_ids.iter().enumerate() {
+            if other_idx == idx {
+                continue;
+            }
+            for tid in owned {
+                if !row_owned_ids[idx].contains(tid) {
+                    exclude.insert(tid.clone());
+                }
+            }
+        }
+        let tid = store::resolve_or_mint_track_excluding(tx, &input, &exclude)?;
+        seen_track_ids.insert(tid.clone());
+        out.push(tid);
+    }
+    Ok(out)
+}
+
 async fn ensure_album_and_tracks_in_db(state: &Arc<AppState>, album_id: &str) -> ApiResult<()> {
     let db = state.db.clone();
     let aid = album_id.to_string();
@@ -3561,22 +3643,7 @@ async fn ensure_album_and_tracks_in_db(state: &Arc<AppState>, album_id: &str) ->
                         &now,
                     ],
                 )?;
-                let mut seen_track_ids: HashSet<String> = HashSet::with_capacity(page.tracks.len());
-                for (idx, trk) in page.tracks.iter().enumerate() {
-                    let mut input = TrackMintInput::from_track(trk);
-                    input.album = Some(MusicAlbumRef {
-                        id: Some(alb.id.clone()),
-                        name: alb.title.clone(),
-                    });
-                    input.album_kind = Some(alb.kind);
-                    input.is_compilation = alb.kind == MusicAlbumKind::Compilation;
-                    if input.track_no.is_none() {
-                        input.track_no = u16::try_from(idx + 1).ok();
-                    }
-                    let tid =
-                        store::resolve_or_mint_track_excluding(&tx, &input, &seen_track_ids)?;
-                    seen_track_ids.insert(tid);
-                }
+                let _ = upsert_album_tracks_tx(&tx, alb, &page.tracks)?;
                 tx.commit()?;
                 Ok(())
             })
