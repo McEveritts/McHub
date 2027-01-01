@@ -27246,6 +27246,63 @@ html[data-theme="light"] .mh-tube-settings-card :is(.af-v2-input, .af-v2-select)
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+.mh-tube-account {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--af-v2-border-subtle);
+  border-radius: var(--af-radius-sm);
+}
+
+.mh-tube-account-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.mh-tube-account-copy {
+  display: grid;
+  flex: 1 1 220px;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mh-tube-account-title {
+  margin: 0;
+  color: var(--af-fg-primary);
+  font-size: var(--af-ts-sm);
+  font-weight: 600;
+}
+
+.mh-tube-account-meta {
+  margin: 0;
+  color: var(--af-fg-muted);
+  font-size: var(--af-ts-xs);
+  overflow-wrap: anywhere;
+}
+
+.mh-tube-account-form {
+  display: grid;
+  gap: 10px;
+}
+
+.mh-tube-account-steps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 20px;
+  color: var(--af-fg-secondary);
+  font-size: var(--af-ts-sm);
+  line-height: 1.45;
+}
+
+.mh-tube-account-cookies {
+  font-family: var(--af-font-mono);
+  font-size: var(--af-ts-xs);
+}
+
 .mh-tube-engine-facts {
   grid-template-columns: repeat(4, minmax(0, 1fr));
   padding-inline: 0;

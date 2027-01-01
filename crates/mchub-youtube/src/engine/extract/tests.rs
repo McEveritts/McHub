@@ -1,7 +1,9 @@
 use super::*;
+use crate::account::tests::{home_page, COOKIES};
 use crate::innertube::transport::{HttpReply, HttpRequest};
 use crate::limits::BREAKER_FAILURE_THRESHOLD;
 use futures::future::BoxFuture;
+use mchub_models::TubeAccountState;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use tokio::time::Instant;
@@ -31,6 +33,8 @@ enum Answer {
 struct FakeYouTube {
     answers: Mutex<HashMap<String, (Duration, Answer)>>,
     asked: Mutex<Vec<String>>,
+    /// Those of them that came with the account's cookies or a hash of them.
+    asked_signed_in: Mutex<Vec<String>>,
 }
 
 impl FakeYouTube {
@@ -46,6 +50,10 @@ impl FakeYouTube {
 
     fn total(&self) -> usize {
         self.asked.lock().unwrap().len()
+    }
+
+    fn signed_in(&self) -> Vec<String> {
+        self.asked_signed_in.lock().unwrap().clone()
     }
 }
 
@@ -66,6 +74,10 @@ impl Transport for FakeYouTube {
             .get(&name)
             .cloned()
             .unwrap_or_else(|| panic!("nobody was expected to ask for {name}"));
+        let of_account = |name: &str| ["Cookie", "Authorization"].contains(&name);
+        if request.headers.iter().any(|(name, _)| of_account(name)) {
+            self.asked_signed_in.lock().unwrap().push(name.clone());
+        }
         self.asked.lock().unwrap().push(name);
         if let Answer::Json(answer) = &mut answer {
             if let Some(details) = answer.get_mut("videoDetails") {
@@ -83,6 +95,7 @@ impl Transport for FakeYouTube {
             Ok(HttpReply {
                 status,
                 body: body.into(),
+                ..Default::default()
             })
         })
     }
@@ -158,12 +171,12 @@ fn youtube() -> Arc<FakeYouTube> {
 }
 
 fn engine_on(fake: &Arc<FakeYouTube>) -> YouTubeEngine {
-    engine_with(JscMode::Off, &DEFAULT_PLAYER_CHAIN, fake)
+    engine_with(JscMode::Off, &ANONYMOUS_PLAYER_CHAIN, fake)
 }
 
 /// An engine that can also ask the clients which need the player script.
 fn engine_with_js(fake: &Arc<FakeYouTube>) -> YouTubeEngine {
-    engine_with(JscMode::InProcess, &DEFAULT_PLAYER_CHAIN, fake)
+    engine_with(JscMode::InProcess, &ANONYMOUS_PLAYER_CHAIN, fake)
 }
 
 fn script() -> Answer {
@@ -174,8 +187,12 @@ fn engine_with(jsc_mode: JscMode, clients: &[&str], fake: &Arc<FakeYouTube>) -> 
     let config = YouTubeEngineConfig {
         jsc_mode,
         clients: clients.iter().map(|c| c.to_string()).collect(),
-        ..Default::default()
+        ..YouTubeEngineConfig::anonymous()
     };
+    engine_of(config, fake)
+}
+
+fn engine_of(config: YouTubeEngineConfig, fake: &Arc<FakeYouTube>) -> YouTubeEngine {
     let engine = YouTubeEngine::with_transport(config, fake.clone()).unwrap();
     let visitor = engine.visitor_session();
     assert!(visitor.seed_visitor_data("CgtWaXNpdG9yMTIz", Utc::now()));
@@ -851,4 +868,192 @@ async fn a_new_session_is_not_blamed_for_what_the_old_one_was_given() {
     let own = engine.cached_watch("AbCdEfGhIj1").unwrap();
     engine.note_media_served("AbCdEfGhIj1", "visionos", &own.player.formats[0]);
     assert!(session.is_media_proven());
+}
+
+/// The home page, which says whether the account is signed in.
+const HOME: &str = "";
+const WEB: &str = "WEB";
+
+/// [`youtube`] with a home page for the account and an answer for the signed-in web client.
+fn youtube_with_account() -> Arc<FakeYouTube> {
+    let fake = youtube();
+    fake.say(HOME, ms(50), Answer::Text(home_page(true)));
+    fake.say(WEB, ms(150), Answer::Json(player("rr5---sn-web", 9_000)));
+    fake
+}
+
+/// An engine set up as the server does it, but nobody is signed in yet.
+fn account_engine(fake: &Arc<FakeYouTube>) -> YouTubeEngine {
+    let config = YouTubeEngineConfig {
+        jsc_mode: JscMode::InProcess,
+        ..Default::default()
+    };
+    engine_of(config, fake)
+}
+
+async fn signed_in_engine(fake: &Arc<FakeYouTube>) -> YouTubeEngine {
+    let engine = account_engine(fake);
+    engine.sign_in(COOKIES).await.unwrap();
+    engine
+}
+
+fn account_state(engine: &YouTubeEngine) -> TubeAccountState {
+    engine.health().account.unwrap().state
+}
+
+fn assert_account_required<T: std::fmt::Debug>(result: Result<T, YouTubeError>) {
+    let err = result.unwrap_err();
+    assert!(matches!(err, YouTubeError::AccountRequired(_)), "{err:?}");
+}
+
+/// What the player says to somebody it does not take for the account.
+fn for_a_visitor() -> Answer {
+    let mut answer = player("rr9---sn-tv", 9_000);
+    answer["responseContext"] = json!({"serviceTrackingParams": [
+        {"service": "GFEEDBACK", "params": [{"key": "logged_in", "value": "0"}]},
+    ]});
+    Answer::Json(answer)
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_videos_are_asked_for_with_the_account() {
+    let fake = youtube_with_account();
+    let engine = signed_in_engine(&fake).await;
+    assert!(engine.health().account.unwrap().premium.unwrap());
+    let watch = engine.extract_watch(VID, false).await.unwrap();
+    assert!(watch.complete);
+    assert_eq!(watch.client_used(), "tv_downgraded");
+    assert_eq!((fake.count("iframe_api"), fake.count("next")), (1, 1));
+    assert_eq!(fake.signed_in(), [HOME, TV]);
+
+    // Its session lasts for many videos.
+    for n in 0..3 {
+        let id = format!("AbCdEfGhIj{n}");
+        engine.extract_play(&id, Lane::Background).await.unwrap();
+    }
+    assert_eq!((fake.count(HOME), fake.count(TV)), (1, 4));
+    assert!(!engine.may_be_limited());
+}
+
+#[tokio::test(start_paused = true)]
+async fn without_an_account_youtube_is_not_asked_for_videos() {
+    let fake = youtube_with_account();
+    let engine = account_engine(&fake);
+    assert_eq!(account_state(&engine), TubeAccountState::Missing);
+    assert_account_required(engine.extract_play(VID, Lane::Playback).await);
+    assert_account_required(engine.extract_audio(VID, false, Lane::Foreground).await);
+    let remint = engine.remint_format(VID, "tv_downgraded", 140, "0").await;
+    assert_account_required(remint);
+    assert!(!engine.run_canary().await.unwrap().ok);
+    engine.upkeep().await;
+    assert_eq!(fake.total(), 0);
+
+    // Nobody has to wait for that to be forgotten.
+    engine.sign_in(COOKIES).await.unwrap();
+    engine.extract_play(VID, Lane::Playback).await.unwrap();
+
+    // What was extracted can be played to the end.
+    assert!(engine.sign_out());
+    assert!(!engine.sign_out());
+    engine.extract_play(VID, Lane::Playback).await.unwrap();
+    let asked = fake.total();
+    assert_account_required(engine.extract_play("AbCdEfGhIj0", Lane::Playback).await);
+    assert_eq!(fake.total(), asked);
+}
+
+#[tokio::test(start_paused = true)]
+async fn nothing_replaces_an_account_youtube_signed_out() {
+    for refusal in [Answer::Status(401), for_a_visitor()] {
+        let fake = youtube_with_account();
+        let engine = signed_in_engine(&fake).await;
+        fake.say(TV, ms(150), refusal);
+        assert_account_required(engine.extract_play(VID, Lane::Playback).await);
+        assert_eq!(account_state(&engine), TubeAccountState::SignedOut);
+        let asked = fake.total();
+        assert_account_required(engine.extract_play("AbCdEfGhIj0", Lane::Playback).await);
+        assert_eq!(fake.total(), asked);
+        for other in [FIRST, SECOND, WEB] {
+            assert_eq!(fake.count(other), 0, "{other}");
+        }
+        // It is not the client's fault.
+        let health = engine.health();
+        assert!(health.clients.iter().all(|c| c.consecutive_failures == 0));
+
+        // An admin can have it tried again without signing in.
+        fake.say(TV, ms(150), Answer::Json(player("rr9---sn-tv", 9_000)));
+        engine.reset_client_breakers();
+        engine.extract_play(VID, Lane::Playback).await.unwrap();
+        assert_eq!(account_state(&engine), TubeAccountState::SignedIn);
+        assert_eq!(fake.count(HOME), 2);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cookies_youtube_does_not_accept_leave_the_account_alone() {
+    let fake = youtube_with_account();
+    let engine = signed_in_engine(&fake).await;
+    let before = engine.account().unwrap().stored();
+    fake.say(HOME, ms(50), Answer::Status(302));
+    let other = COOKIES.replace("sapi/one", "sapi/other");
+    assert_account_required(engine.sign_in(&other).await);
+    let result = engine.sign_in("SIDCC=old").await;
+    assert!(matches!(result, Err(YouTubeError::InvalidInput(_))));
+    assert_eq!(engine.account().unwrap().stored(), before);
+    engine.extract_play(VID, Lane::Playback).await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn clients_that_cannot_sign_in_are_never_asked() {
+    let fake = youtube_with_account();
+    let config = YouTubeEngineConfig {
+        jsc_mode: JscMode::InProcess,
+        clients: vec!["visionos".into(), "web_account".into()],
+        ..Default::default()
+    };
+    let engine = engine_of(config, &fake);
+    engine.sign_in(COOKIES).await.unwrap();
+    let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
+    assert_eq!(play.client_used(), "tv_downgraded");
+    let raw = engine.raw_player_call(VID, "visionos").await;
+    assert!(matches!(raw, Err(YouTubeError::InvalidInput(_))), "{raw:?}");
+
+    // Nor is what they said before McHub had an account put to use.
+    let earlier = engine_on(&youtube());
+    let audio = earlier.extract_audio(VID, false, Lane::Foreground).await;
+    let mut audio = audio.unwrap();
+    audio.video_id = "AbCdEfGhIj0".into();
+    engine.seed_cached_audio(audio.clone());
+    assert!(engine.lookup_cached_audio("AbCdEfGhIj0").is_none());
+    audio.client_profile = engine.client_profile("web_account").unwrap();
+    engine.seed_cached_audio(audio);
+    assert!(engine.lookup_cached_audio("AbCdEfGhIj0").is_some());
+    assert_eq!(fake.count(FIRST), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_next_signed_in_client_takes_over_from_a_refused_one() {
+    let fake = youtube_with_account();
+    let engine = signed_in_engine(&fake).await;
+    let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
+    let refused = play.player.formats[0].clone();
+    engine.note_media_refused(VID, "tv_downgraded", &refused);
+    let (format, profile) = engine
+        .remint_format(VID, "tv_downgraded", refused.itag, "0")
+        .await
+        .unwrap();
+    assert_eq!(profile.key, "web_account");
+    assert!(format.url.contains("rr5---sn-web"));
+    let other = engine.extract_play("AbCdEfGhIj0", Lane::Playback).await;
+    assert_eq!(other.unwrap().client_used(), "web_account");
+
+    // The same goes for one that is told to slow down.
+    let fake = youtube_with_account();
+    let engine = signed_in_engine(&fake).await;
+    fake.say(TV, ms(150), Answer::Status(429));
+    let play = engine.extract_play(VID, Lane::Playback).await.unwrap();
+    assert_eq!(play.client_used(), "web_account");
+
+    // The anonymous session has nothing to do with any of it.
+    assert!(!engine.visitor_session().needs_rotation(Utc::now()));
+    assert_eq!(fake.count("visitor_id"), 0);
 }

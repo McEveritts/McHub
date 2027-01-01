@@ -1855,6 +1855,7 @@ mod tests {
                 Ok(HttpReply {
                     status: 200,
                     body: answer.to_string().into(),
+                    ..Default::default()
                 })
             }
             .boxed()
@@ -1863,8 +1864,8 @@ mod tests {
 
     fn slow_pages() -> (Arc<SlowPages>, YouTubeEngine) {
         let youtube = Arc::new(SlowPages::default());
-        let engine =
-            YouTubeEngine::with_transport(Default::default(), Arc::clone(&youtube) as _).unwrap();
+        let config = mchub_youtube::YouTubeEngineConfig::anonymous();
+        let engine = YouTubeEngine::with_transport(config, Arc::clone(&youtube) as _).unwrap();
         let visitor = engine.visitor_session();
         assert!(visitor.seed_visitor_data("CgtWaXNpdG9yMTIz", chrono::Utc::now()));
         (youtube, engine)

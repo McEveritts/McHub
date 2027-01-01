@@ -263,7 +263,7 @@ impl RangeUpstream for EngineUpstream {
     }
 
     fn may_be_limited(&self) -> bool {
-        !self.engine.visitor_session().is_media_proven()
+        self.engine.may_be_limited()
     }
 
     fn request<'a>(

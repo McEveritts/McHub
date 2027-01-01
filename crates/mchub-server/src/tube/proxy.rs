@@ -47,6 +47,8 @@ pub const STREAM_MIME_ALLOWLIST: [&str; 4] = ["video/mp4", "video/webm", "audio/
 pub const MUSIC_OPEN_RANGE_CAP_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEALED_CHARS: usize = 8 * 1024;
 const FORMAT_TOKEN_KIND: &str = "fmt";
+/// Error code of a video that needs McHub to be signed in to YouTube.
+const ACCOUNT_REQUIRED_CODE: &str = "tube_account_required";
 
 // =============================================================================================
 // Sealed tokens
@@ -188,6 +190,15 @@ pub fn caption_proxy_url(video_id: &str, lang: &str, is_auto: bool) -> String {
 
 /// Maps engine failures onto API errors (`http_status_hint`).
 pub fn map_yt_error(err: YouTubeError) -> ApiError {
+    if let YouTubeError::AccountRequired(why) = &err {
+        return ApiError::with_code(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ACCOUNT_REQUIRED_CODE,
+            format!(
+                "This can't be played right now: {why}. An admin has to sign McHub in to YouTube."
+            ),
+        );
+    }
     let msg = err.to_string();
     match err.http_status_hint() {
         400 => ApiError::BadRequest(msg),
@@ -790,6 +801,16 @@ mod tests {
         assert!(text.contains("tube_not_playable"), "{text}");
         // How some clients answer for every broadcast; the next attempt may get another client.
         assert_eq!(code("UNPLAYABLE", "The page needs to be reloaded.").0, 503);
+    }
+
+    #[test]
+    fn a_missing_account_is_something_an_admin_can_solve() {
+        let error = map_yt_error(YouTubeError::AccountRequired("nobody is signed in".into()));
+        let text = format!("{error:?}");
+        for part in [ACCOUNT_REQUIRED_CODE, "nobody is signed in", "An admin"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert_eq!(error.into_response().status().as_u16(), 503);
     }
 
     #[test]

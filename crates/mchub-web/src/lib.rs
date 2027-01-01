@@ -3,6 +3,7 @@
 pub mod account;
 pub mod admin_pulse;
 pub mod admin_s3_backups;
+pub mod admin_tube_account;
 pub mod admin_updates;
 pub mod api;
 pub mod command_palette;

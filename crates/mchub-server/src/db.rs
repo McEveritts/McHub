@@ -570,6 +570,13 @@ impl Db {
         Ok(stored)
     }
 
+    /// Returns whether there was such a setting.
+    pub fn delete_app_setting(&self, key: &str) -> ApiResult<bool> {
+        let conn = self.conn()?;
+        let deleted = conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
+        Ok(deleted > 0)
+    }
+
     pub fn audit_exists(
         &self,
         action: &str,

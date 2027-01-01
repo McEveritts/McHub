@@ -14,8 +14,10 @@ use std::path::Path;
 /// Embedded default registry.
 pub const BUILTIN_CLIENTS_JSON: &str = include_str!("clients.json");
 
-/// Default player fallback chain (`TUBE_CLIENTS`).
-pub const DEFAULT_PLAYER_CHAIN: [&str; 4] =
+/// Default player fallback chain with the instance's YouTube account (`TUBE_CLIENTS`).
+pub const ACCOUNT_PLAYER_CHAIN: [&str; 3] = ["tv_downgraded", "web_account", "tv_samsung"];
+/// Default player fallback chain without an account.
+pub const ANONYMOUS_PLAYER_CHAIN: [&str; 4] =
     ["visionos", "ios_producer", "tv_samsung", "tv_downgraded"];
 
 /// Profile key of the metadata client used for `next` / `browse` / `search` / comments.
@@ -115,6 +117,9 @@ pub struct ClientProfile {
     /// other clients when re-extracting / re-minting such videos.
     #[serde(default)]
     pub reextract_unstable: bool,
+    /// YouTube takes a browser's cookies from this client, so it can ask with the account.
+    #[serde(default)]
+    pub supports_cookies: bool,
     /// Route InnerTube requests for this profile to `music.youtube.com` instead
     /// of `www.youtube.com`.
     #[serde(default)]
@@ -125,6 +130,15 @@ pub struct ClientProfile {
 }
 
 impl ClientProfile {
+    /// Whether videos can be asked for with the instance's YouTube account. Its cookies are
+    /// for `www.youtube.com` only.
+    pub fn can_sign_in(&self) -> bool {
+        self.role == ClientRole::Player
+            && self.supports_cookies
+            && !self.needs_pot
+            && !self.use_music_host
+    }
+
     /// `context` object for an InnerTube request body.
     pub fn context_json(&self, hl: &str, gl: &str, visitor_data: Option<&str>) -> Value {
         let mut client = Map::new();
@@ -402,12 +416,40 @@ impl ClientRegistry {
         &self.player_variants
     }
 
-    /// Ordered player fallback chain. Unknown keys and metadata-only profiles
-    /// are skipped; PO-token clients are included only when a provider is
-    /// configured, and `mweb` is appended automatically in that case.
+    /// Ordered player fallback chain for asking with the account. `requested` counts only if
+    /// every client in it can do that: any other list is from before McHub signed in.
+    pub fn account_chain(&self, requested: &[String]) -> Vec<ClientProfile> {
+        let default = ACCOUNT_PLAYER_CHAIN.map(String::from);
+        let keys = if requested.is_empty() || !self.without_sign_in(requested).is_empty() {
+            &default[..]
+        } else {
+            requested
+        };
+        let mut chain: Vec<ClientProfile> = Vec::new();
+        for profile in keys.iter().filter_map(|key| self.get(key.trim())) {
+            if profile.can_sign_in() && !chain.iter().any(|p| p.key == profile.key) {
+                chain.push(profile.clone());
+            }
+        }
+        chain
+    }
+
+    /// The clients among `requested` that cannot ask with the account.
+    pub fn without_sign_in<'a>(&self, requested: &'a [String]) -> Vec<&'a str> {
+        let keys = requested.iter().map(|key| key.trim());
+        keys.filter(|key| !self.get(key).is_some_and(ClientProfile::can_sign_in))
+            .collect()
+    }
+
+    /// Ordered player fallback chain for asking without an account. Unknown keys
+    /// and metadata-only profiles are skipped; PO-token clients are included only
+    /// when a provider is configured, and `mweb` is appended automatically then.
     pub fn player_chain(&self, requested: &[String], pot_configured: bool) -> Vec<ClientProfile> {
         let keys: Vec<String> = if requested.is_empty() {
-            DEFAULT_PLAYER_CHAIN.iter().map(|s| s.to_string()).collect()
+            ANONYMOUS_PLAYER_CHAIN
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
         } else {
             requested.to_vec()
         };
@@ -463,6 +505,12 @@ mod tests {
         assert!(mweb.needs_pot && mweb.needs_js);
 
         let web = reg.metadata_profile().unwrap();
+        let web_account = reg.get("web_account").unwrap();
+        assert_eq!(
+            web_account.context_json("en", "US", None),
+            web.context_json("en", "US", None)
+        );
+        assert_eq!(web_account.headers(None), web.headers(None));
         assert_eq!(web.client_name, "WEB");
         assert_eq!(web.role, ClientRole::Metadata);
         assert!(!web.use_music_host);
@@ -516,6 +564,35 @@ mod tests {
             .map(|p| p.key)
             .collect();
         assert_eq!(chain, vec!["tv_samsung"]);
+    }
+
+    #[test]
+    fn only_clients_that_take_cookies_ask_with_the_account() {
+        let reg = ClientRegistry::builtin().unwrap();
+        let chain = |requested: &[&str]| -> Vec<String> {
+            let requested: Vec<String> = requested.iter().map(|s| s.to_string()).collect();
+            let chain = reg.account_chain(&requested).into_iter();
+            chain.map(|p| p.key).collect()
+        };
+        assert_eq!(chain(&[]), ACCOUNT_PLAYER_CHAIN);
+        assert_eq!(
+            chain(&["web_account", " tv_samsung", "web_account"]),
+            ["web_account", "tv_samsung"]
+        );
+        // Lists from before McHub signed in.
+        assert_eq!(chain(&["visionos"]), ACCOUNT_PLAYER_CHAIN);
+        assert_eq!(chain(&["tv_samsung", "ios_producer"]), ACCOUNT_PLAYER_CHAIN);
+
+        let keys = ["visionos", "tv_samsung", "web", "mweb", "bogus"].map(String::from);
+        assert_eq!(
+            reg.without_sign_in(&keys),
+            ["visionos", "web", "mweb", "bogus"]
+        );
+
+        let mut elsewhere = reg.get("web_account").unwrap().clone();
+        assert!(elsewhere.can_sign_in());
+        elsewhere.use_music_host = true;
+        assert!(!elsewhere.can_sign_in());
     }
 
     #[test]

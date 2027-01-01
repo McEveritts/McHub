@@ -24,6 +24,7 @@ use super::prefetch::Prefetches;
 use super::ranges::{open_range, EngineUpstream, MediaFile, Patience, RangeUpstream};
 use super::relay::Relay;
 use super::sponsorblock::SponsorBlockClient;
+use super::youtube_account::YouTubeAccountStore;
 use super::{demo, now_unix};
 use crate::auth::{extract_session_token_ref, AuthUser};
 use crate::config::{Config, TubeConfig};
@@ -768,6 +769,7 @@ pub struct TubeService {
     /// Recent answers for search, channel, playlist and comment pages.
     pub pages: TubePages,
     pub account: TubeAccountStore,
+    pub youtube_account: YouTubeAccountStore,
     pub sponsorblock: SponsorBlockClient,
     pub branding: BrandingClient,
     pub extras: ExtrasFlights,
@@ -912,6 +914,7 @@ impl TubeService {
             })?,
         };
         wire_visitor_session(&engine, &cache);
+        let youtube_account = YouTubeAccountStore::attach(&engine, db.clone(), crypto.clone());
         if config.demo_mode {
             if let Err(err) = demo::seed_demo_branding(&cache) {
                 tracing::warn!(error = %err, "Failed to seed demo DeArrow branding");
@@ -939,6 +942,7 @@ impl TubeService {
             images: ImageProxy::default(),
             pages: TubePages::default(),
             account: TubeAccountStore::new(db.clone(), crypto.clone()),
+            youtube_account,
             sponsorblock: SponsorBlockClient::from_config(http.clone(), tube_cfg),
             branding: BrandingClient::from_config(http, tube_cfg, crypto.clone()),
             extras: ExtrasFlights::default(),
@@ -1057,8 +1061,14 @@ impl TubeService {
             .await
             .ok()
             .flatten()?;
+        // A song from before McHub had an account can't be fetched again with it.
+        let is_usable = |audio: &ExtractedAudio| {
+            self.engine.account().is_none() || audio.client_profile.can_sign_in()
+        };
         match serde_json::from_str::<ExtractedAudio>(&raw) {
-            Ok(mut audio) if is_persisted_audio_fresh(&audio, video_id, now) => {
+            Ok(mut audio)
+                if is_persisted_audio_fresh(&audio, video_id, now) && is_usable(&audio) =>
+            {
                 audio.from_cache = true;
                 self.engine.seed_cached_audio(audio.clone());
                 Some(audio)
@@ -1460,13 +1470,13 @@ mod tests {
         assert_eq!(breaker.trips(), 1);
     }
 
+    fn client(key: &str) -> mchub_youtube::ClientProfile {
+        let clients = mchub_youtube::ClientRegistry::builtin().unwrap();
+        clients.get(key).unwrap().clone()
+    }
+
     fn sample_extracted_audio(video_id: &str, expires_in_secs: i64) -> ExtractedAudio {
         let exp = now_unix() + expires_in_secs;
-        let profile = mchub_youtube::ClientRegistry::builtin()
-            .unwrap()
-            .get("visionos")
-            .unwrap()
-            .clone();
         let format = mchub_youtube::innertube::player::parse_format(
             &serde_json::json!({
                 "itag": 140,
@@ -1484,7 +1494,7 @@ mod tests {
         ExtractedAudio {
             video_id: video_id.to_string(),
             format,
-            client_profile: profile,
+            client_profile: client("web_account"),
             title: "Not Like Us".into(),
             duration_secs: 214.0,
             loudness_db: Some(4.96),
@@ -1540,12 +1550,12 @@ mod tests {
         // Hydrated engine memory caches so /s/{sealed} resolves immediately.
         assert!(restarted
             .engine
-            .lookup_cached_format("phLb_SoPBlA", "visionos", 140, &hit.format.xtags_hash())
+            .lookup_cached_format("phLb_SoPBlA", "web_account", 140, &hit.format.xtags_hash())
             .is_some());
 
         // A page that was open during another restart goes on with its sealed stream.
         let again = test_tube_service(dir.path());
-        let song = MediaFile::of("phLb_SoPBlA", "visionos", &audio.format).unwrap();
+        let song = MediaFile::of("phLb_SoPBlA", "web_account", &audio.format).unwrap();
         assert!(again.media_upstream.known_url(&song, &[]).is_none());
         again.recall_song(&song).await;
         let url = again
@@ -1591,6 +1601,23 @@ mod tests {
             .get_player("Expiring001", AUDIO_PLAYER_CACHE_CLIENT, now_unix())
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stored_song_from_a_client_without_the_account_is_forgotten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let svc = test_tube_service(dir.path());
+        for (key, stays) in [("web_account", true), ("visionos", false)] {
+            let mut audio = sample_extracted_audio("phLb_SoPBlA", 6 * 3_600);
+            audio.client_profile = client(key);
+            svc.store_persisted_audio(&audio).await;
+            let found = svc.load_persisted_audio("phLb_SoPBlA").await;
+            assert_eq!(found.is_some(), stays, "{key}");
+            let row = svc
+                .cache
+                .get_player("phLb_SoPBlA", AUDIO_PLAYER_CACHE_CLIENT, now_unix());
+            assert_eq!(row.unwrap().is_some(), stays, "{key}");
+        }
     }
 
     #[tokio::test]
@@ -1660,7 +1687,7 @@ mod tests {
         assert_eq!(stream.duration_ms, 214_000);
         assert_eq!(stream.loudness_db, Some(4.96));
         assert_eq!(stream.loudness_centi_db(), Some(496));
-        assert_eq!(stream.client, "visionos");
+        assert_eq!(stream.client, "web_account");
         assert_eq!(stream.title, "Not Like Us");
         assert!(stream.from_cache);
         assert!(DateTime::parse_from_rfc3339(&stream.expires_at).is_ok());
@@ -1670,7 +1697,7 @@ mod tests {
         assert_eq!(token.uid, "u-alice");
         assert_eq!(token.vid, "phLb_SoPBlA");
         assert_eq!(token.itag, 140);
-        assert_eq!(token.cl, "visionos");
+        assert_eq!(token.cl, "web_account");
         assert_eq!(token.mime, "audio/mp4");
         assert_eq!(token.len, 3_400_000);
         assert!(token.music);

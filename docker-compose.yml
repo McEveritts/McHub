@@ -18,8 +18,8 @@ services:
       MCHUB_DATA_DIR: "/data"
       MCHUB_DIST_DIR: "/app/dist"
       # Wire the companion PO-token provider on the internal Compose network by default so
-      # YouTube BotGuard checks have proof-of-origin tokens (`mweb` fallback). Set
-      # `TUBE_POT_PROVIDER_URL=` (explicitly empty) in `.env` to disable.
+      # YouTube BotGuard checks have proof-of-origin tokens. Videos played with the YouTube account
+      # don't use them. Set `TUBE_POT_PROVIDER_URL=` (explicitly empty) in `.env` to disable.
       TUBE_POT_PROVIDER_URL: "${TUBE_POT_PROVIDER_URL-http://pot-provider:4416}"
       TUBE_POT_ALLOW_REMOTE: "${TUBE_POT_ALLOW_REMOTE-true}"
     ports:

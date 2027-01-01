@@ -18,6 +18,7 @@ use mchub_models::{
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::spawn_local;
 
+use crate::admin_tube_account::AdminTubeAccount;
 use crate::api::{
     api_delete, api_get, api_patch, api_post, api_post_empty, clean_display_name,
     encode_uri_component, fmt_date_time, fmt_relative_time, focus_by_id, get_json_cancellable,
@@ -151,6 +152,8 @@ fn audit_action_label(slug: &str) -> String {
         "update_container_hook_requested" => "Requested container update".to_string(),
         "announcement_created" => "Published announcement".to_string(),
         "announcement_deleted" => "Removed announcement".to_string(),
+        "tube_account_signed_in" => "YouTube account signed in".to_string(),
+        "tube_account_removed" => "YouTube account removed".to_string(),
         "music_canary_run" => "Music canary run".to_string(),
         "music_cache_purged" => "Music cache purged".to_string(),
         other => {
@@ -1091,6 +1094,8 @@ pub fn AdminOpsDrawer(
     let tube_health_error = RwSignal::new(None::<String>);
     // A server without the YouTube engine answers 404: the panel stays hidden.
     let tube_health_missing = RwSignal::new(false);
+    // A memo: a refresh that changes nothing must not rebuild the panel and its account form.
+    let tube_health_shown = Memo::new(move |_| !tube_health_missing.get());
     let tube_health_loaded = Memo::new(move |_| tube_health.with(Option::is_some));
     let tube_canary_running = RwSignal::new(false);
     let tube_reset_running = RwSignal::new(false);
@@ -2961,7 +2966,7 @@ pub fn AdminOpsDrawer(
                                     }}
 
                                     {move || {
-                                        (!tube_health_missing.get()).then(|| {
+                                        tube_health_shown.get().then(|| {
                                             let stat = move |f: fn(&TubeAdminHealthResponse) -> String| {
                                                 Signal::derive(move || {
                                                     tube_health.with(|h| h.as_ref().map(f).unwrap_or_default())
@@ -3051,6 +3056,8 @@ pub fn AdminOpsDrawer(
                                                     {move || tube_health_error.get().map(|err| view! {
                                                         <Callout tone="bad" title="Could not load YouTube engine health" body=err />
                                                     })}
+
+                                                    <AdminTubeAccount health=tube_health />
 
                                                     {move || {
                                                         if !tube_health_loaded.get() {
@@ -5081,6 +5088,8 @@ mod tests {
             ("backup_s3_pruned", "Old S3 backups pruned"),
             ("backup_s3_tested", "S3 connection tested"),
             ("backup_s3_downloaded", "S3 backup downloaded"),
+            ("tube_account_signed_in", "YouTube account signed in"),
+            ("tube_account_removed", "YouTube account removed"),
         ] {
             assert_eq!(audit_action_label(slug), label);
         }

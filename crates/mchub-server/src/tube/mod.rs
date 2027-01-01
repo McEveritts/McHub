@@ -2,6 +2,7 @@
 //!
 //! Module map:
 //! - [`cache`]: ephemeral `tube-cache.sqlite` (player/JS/feed caches) + bounded thumbnail disk cache.
+//! - [`youtube_account`]: the one YouTube account the whole instance asks for videos with.
 //! - [`account`]: per-user state in `mchub.sqlite` (subscriptions, groups, history, playlists, prefs).
 //! - [`sponsorblock`]: privacy-preserving SponsorBlock lookups, votes and submissions.
 //! - [`dearrow`]: DeArrow titles/thumbnails and Return YouTube Dislike counts.
@@ -67,6 +68,7 @@ pub mod sponsorblock;
 pub mod taste;
 pub mod upkeep;
 pub mod warm;
+pub mod youtube_account;
 
 use crate::crypto::Crypto;
 use crate::error::{ApiError, ApiResult};

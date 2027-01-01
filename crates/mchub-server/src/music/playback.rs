@@ -1304,7 +1304,7 @@ mod tests {
         let exp = crate::tube::now_unix() + 6 * 3_600;
         let profile = mchub_youtube::ClientRegistry::builtin()
             .unwrap()
-            .get("visionos")
+            .get("web_account")
             .unwrap()
             .clone();
         let format = mchub_youtube::innertube::player::parse_format(
@@ -1399,9 +1399,31 @@ mod tests {
     #[tokio::test]
     async fn cached_song_plays_while_youtube_is_throttled_and_uncached_returns_honest_503() {
         let (_dir, state, uid) = test_state(true);
+        let play_uncached = || {
+            play_handler(
+                State(Arc::clone(&state)),
+                test_auth(&uid),
+                Path("yt:Uncached001".to_string()),
+                Query(PlayQuery { refresh: None }),
+            )
+        };
+
+        // Without a YouTube account, waiting doesn't help: an admin has to sign McHub in.
+        let refused = play_uncached().await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(refused.into_body(), 8192).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "tube_account_required");
+        let account = state.tube.engine.account().unwrap();
+        account
+            .restore(&mchub_youtube::StoredAccount {
+                cookies: "SAPISID=sapi/one; LOGIN_INFO=AFmmF2s:QUQ3".into(),
+                added_at: Utc::now(),
+            })
+            .unwrap();
 
         // Simulate YouTube throttling every player client.
-        for key in ["visionos", "ios_producer", "tv_samsung", "tv_downgraded"] {
+        for key in mchub_youtube::clients::ACCOUNT_PLAYER_CHAIN {
             state
                 .tube
                 .engine
@@ -1411,13 +1433,7 @@ mod tests {
         assert!(state.tube.engine.player_under_pressure());
 
         // 1. Uncached track returns honest 503 music_throttled + Retry-After header.
-        let throttled = play_handler(
-            State(Arc::clone(&state)),
-            test_auth(&uid),
-            Path("yt:Uncached001".to_string()),
-            Query(PlayQuery { refresh: None }),
-        )
-        .await;
+        let throttled = play_uncached().await;
         assert_eq!(throttled.status(), StatusCode::SERVICE_UNAVAILABLE);
         let retry_hdr = throttled
             .headers()

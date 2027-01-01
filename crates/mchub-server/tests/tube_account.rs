@@ -1,0 +1,314 @@
+//! The YouTube account of the instance: an admin signs McHub in, and every video is asked for
+//! with that account.
+
+use futures::future::BoxFuture;
+use mchub_server::crypto::Crypto;
+use mchub_server::{build_router, config::Config, state::AppState};
+use mchub_youtube::innertube::transport::{HttpReply, HttpRequest, Transport};
+use mchub_youtube::{JscMode, YouTubeEngine, YouTubeEngineConfig, YouTubeError};
+use reqwest::{Method, StatusCode};
+use serde_json::{json, Value};
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::net::TcpListener;
+
+const VID: &str = "AbCdEfGhIjK";
+const ACCOUNT: &str = "/api/hub/admin/tube/account";
+const HEALTH: &str = "/api/hub/admin/tube/health";
+const SETTING: &str = "tube_youtube_account";
+const COOKIES: &str = "SAPISID=first/secret; LOGIN_INFO=AFmmF2s:secret";
+const OTHER_COOKIES: &str = "SAPISID=second/secret; LOGIN_INFO=AFmmF2s:secret";
+
+/// Keeps what it was asked, and with which cookies.
+#[derive(Default)]
+struct FakeYouTube {
+    accepts_cookies: AtomicBool,
+    asked: Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl FakeYouTube {
+    /// The cookies of every request for `endpoint`.
+    fn cookies_for(&self, endpoint: &str) -> Vec<Option<String>> {
+        let asked = self.asked.lock().unwrap();
+        let wanted = asked.iter().filter(|(name, _)| name == endpoint);
+        wanted.map(|(_, cookies)| cookies.clone()).collect()
+    }
+}
+
+impl Transport for FakeYouTube {
+    fn send(&self, request: HttpRequest) -> BoxFuture<'static, Result<HttpReply, YouTubeError>> {
+        let path = request.url.split('?').next().unwrap_or_default();
+        let endpoint = match path.rsplit('/').next().unwrap_or_default() {
+            "" => "home",
+            name => name,
+        };
+        let answer = match endpoint {
+            "home" if self.accepts_cookies.load(Ordering::SeqCst) => {
+                r#"<script>ytcfg.set({"LOGGED_IN":true,"VISITOR_DATA":"CgtBY2NvdW50VmlzaXQ%3D","USER_SESSION_ID":"1234","SESSION_INDEX":"0","DELEGATED_SESSION_ID":null});var logo={"iconType":"YOUTUBE_PREMIUM_LOGO"};</script>"#.to_string()
+            }
+            "home" => r#"<script>ytcfg.set({"LOGGED_IN":false,"VISITOR_DATA":"CgtBbm9ueW1vdXM%3D"});</script>"#.to_string(),
+            "player" => player().to_string(),
+            "next" => include_str!("../../mchub-youtube/tests/fixtures/next.json").to_string(),
+            // Signed-in clients need the player script.
+            "iframe_api" => r#"x = "https:\/\/www.youtube.com\/s\/player\/0004de42\/www-widgetapi""#.to_string(),
+            "base.js" | "tv-player-ias.js" => "var a={signatureTimestamp:20450}".to_string(),
+            other => panic!("nobody was expected to ask for {other}"),
+        };
+        let cookies = request.headers.iter().find(|(name, _)| *name == "Cookie");
+        let cookies = cookies.map(|(_, value)| value.clone());
+        let mut asked = self.asked.lock().unwrap();
+        asked.push((endpoint.to_string(), cookies));
+        Box::pin(async move {
+            Ok(HttpReply {
+                status: 200,
+                body: answer.into(),
+                ..Default::default()
+            })
+        })
+    }
+}
+
+fn player() -> Value {
+    let expire = chrono::Utc::now().timestamp() + 21_540;
+    let format = |itag: u32, mime: &str| {
+        json!({
+            "itag": itag,
+            "url": format!("https://rr1---sn-a.googlevideo.com/videoplayback?expire={expire}&itag={itag}"),
+            "mimeType": mime,
+            "bitrate": 100_000, "width": 1280, "height": 720, "fps": 25,
+            "qualityLabel": "720p", "contentLength": "9000000", "approxDurationMs": "213000",
+            "initRange": {"start": "0", "end": "700"},
+            "indexRange": {"start": "701", "end": "1200"},
+        })
+    };
+    json!({
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {
+            "videoId": VID, "title": "A video", "lengthSeconds": "213",
+            "channelId": "UCabcdefghijklmnopqrstuv", "author": "A channel",
+        },
+        "streamingData": {
+            "expiresInSeconds": "21540",
+            "adaptiveFormats": [
+                format(136, "video/mp4; codecs=\"avc1.4d401f\""),
+                format(140, "audio/mp4; codecs=\"mp4a.40.2\""),
+            ],
+        },
+    })
+}
+
+struct TestServer {
+    origin: String,
+    state: Arc<AppState>,
+    youtube: Arc<FakeYouTube>,
+    http: reqwest::Client,
+    admin: String,
+    viewer: String,
+}
+
+/// McHub with an admin and a viewer, on what an earlier one left in `dir`.
+async fn spawn_server(dir: &Path) -> TestServer {
+    let [data_dir, dist_dir] = ["data", "dist"].map(|name| dir.join(name));
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&dist_dir).unwrap();
+    std::fs::write(dist_dir.join("index.html"), "<!doctype html>").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let mut config = Config::default_for_tests(addr, data_dir, dist_dir);
+    config.public_origin = Some(origin.clone());
+    config.session_secret = Some("0123456789abcdef0123456789abcdef".to_string());
+    config.demo_mode = false;
+
+    let youtube = Arc::new(FakeYouTube::default());
+    let engine_config = YouTubeEngineConfig {
+        jsc_mode: JscMode::InProcess,
+        ..Default::default()
+    };
+    let engine = YouTubeEngine::with_transport(engine_config, youtube.clone()).unwrap();
+    let visitor = engine.visitor_session();
+    assert!(visitor.seed_visitor_data("CgtWaXNpdG9yMTIz", chrono::Utc::now()));
+    let state = AppState::with_youtube(config, Some(engine)).unwrap();
+    let [admin, viewer] =
+        [("u1", "alex", true), ("u2", "sam", false)].map(|(id, name, is_admin)| {
+            let user = state.db.upsert_user(id, name, name, is_admin, None);
+            let token = Crypto::generate_session_token();
+            let token_hash = Crypto::hash_token(&token);
+            let jellyfin = state.crypto.encrypt_str("token").unwrap();
+            let expires = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+            state
+                .db
+                .create_session(
+                    &token_hash,
+                    &user.unwrap().id,
+                    &jellyfin,
+                    "device",
+                    None,
+                    None,
+                    None,
+                    None,
+                    &expires,
+                    None,
+                    None,
+                )
+                .unwrap();
+            state.session_validation_cache.mark_validated(&token_hash);
+            format!("mchub_session={token}")
+        });
+
+    let router = build_router(Arc::clone(&state));
+    tokio::spawn(async move {
+        let service = router.into_make_service_with_connect_info::<SocketAddr>();
+        axum::serve(listener, service).await
+    });
+    TestServer {
+        origin,
+        state,
+        youtube,
+        http: reqwest::Client::new(),
+        admin,
+        viewer,
+    }
+}
+
+impl TestServer {
+    /// Nothing McHub answers may contain the cookies.
+    async fn ask(
+        &self,
+        session: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", self.origin))
+            .header(reqwest::header::COOKIE, session)
+            .header(reqwest::header::ORIGIN, &self.origin);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let resp = request.send().await.unwrap();
+        let status = resp.status();
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("secret"), "{path}: {text}");
+        (status, serde_json::from_str(&text).unwrap_or_default())
+    }
+
+    async fn sign_in(&self, cookies: &str) -> (StatusCode, Value) {
+        let body = json!({ "cookies": cookies });
+        self.ask(&self.admin, Method::PUT, ACCOUNT, Some(body))
+            .await
+    }
+
+    async fn play(&self) -> (StatusCode, Value) {
+        let path = format!("/api/hub/tube/play/{VID}");
+        self.ask(&self.viewer, Method::GET, &path, None).await
+    }
+
+    fn stored(&self) -> Option<String> {
+        self.state.db.get_app_setting(SETTING).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn videos_are_asked_for_with_the_account_and_never_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn_server(dir.path()).await;
+    let (_, health) = server.ask(&server.admin, Method::GET, HEALTH, None).await;
+    assert_eq!(health["account"]["state"], "missing");
+
+    let (status, refused) = server.play().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["code"], "tube_account_required");
+    assert!(server.youtube.cookies_for("player").is_empty());
+
+    server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+    let (status, health) = server.sign_in(COOKIES).await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    assert_eq!(health["account"]["state"], "signed_in");
+    assert_eq!(health["account"]["premium"], true);
+
+    let (status, played) = server.play().await;
+    assert_eq!(status, StatusCode::OK, "{played}");
+    let sent = server.youtube.cookies_for("player");
+    assert!(!sent.is_empty());
+    for cookies in sent {
+        assert!(cookies.unwrap().contains("first/secret"));
+    }
+    // What isn't a video is none of the account's business.
+    let related = server.youtube.cookies_for("next");
+    assert!(related.iter().all(Option::is_none), "{related:?}");
+}
+
+#[tokio::test]
+async fn the_account_outlives_a_restart_until_it_is_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn_server(dir.path()).await;
+    server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+    assert_eq!(server.sign_in(COOKIES).await.0, StatusCode::OK);
+    assert!(!server.stored().unwrap().contains("secret"));
+
+    let server = spawn_server(dir.path()).await;
+    server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+    let (_, health) = server.ask(&server.admin, Method::GET, HEALTH, None).await;
+    assert_eq!(health["account"]["state"], "unchecked");
+    assert_eq!(server.play().await.0, StatusCode::OK);
+
+    let removed = server.ask(&server.admin, Method::DELETE, ACCOUNT, None);
+    let (status, health) = removed.await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    assert_eq!(health["account"]["state"], "missing");
+    assert_eq!(server.stored(), None);
+
+    let audit = "/api/hub/admin/audit";
+    let (status, audit) = server.ask(&server.admin, Method::GET, audit, None).await;
+    assert_eq!(status, StatusCode::OK, "{audit}");
+    for action in ["tube_account_signed_in", "tube_account_removed"] {
+        assert!(audit.to_string().contains(action), "{audit}");
+    }
+}
+
+#[tokio::test]
+async fn cookies_youtube_refuses_leave_the_account_in_use_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn_server(dir.path()).await;
+    server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+    assert_eq!(server.sign_in(COOKIES).await.0, StatusCode::OK);
+    let before = server.stored();
+
+    server
+        .youtube
+        .accepts_cookies
+        .store(false, Ordering::SeqCst);
+    for (cookies, code) in [
+        ("not a secret cookie", "tube_account_unreadable"),
+        (OTHER_COOKIES, "tube_account_refused"),
+    ] {
+        let (status, refused) = server.sign_in(cookies).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+        assert_eq!(refused["code"], code);
+    }
+    assert_eq!(server.stored(), before);
+    assert_eq!(server.play().await.0, StatusCode::OK);
+    let sent = server.youtube.cookies_for("player");
+    assert!(sent
+        .iter()
+        .all(|cookies| cookies.as_ref().unwrap().contains("first/secret")));
+}
+
+#[tokio::test]
+async fn only_admins_manage_the_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn_server(dir.path()).await;
+    server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+    let body = json!({ "cookies": COOKIES });
+    for (method, body) in [(Method::PUT, Some(body)), (Method::DELETE, None)] {
+        let (status, _) = server.ask(&server.viewer, method, ACCOUNT, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert!(server.youtube.cookies_for("home").is_empty());
+    assert_eq!(server.stored(), None);
+}

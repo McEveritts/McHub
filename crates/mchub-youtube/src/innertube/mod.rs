@@ -7,6 +7,7 @@ pub mod player;
 pub mod search;
 pub mod transport;
 
+use crate::account::{AccountCookies, AccountManager, SignedIn};
 use crate::clients::ClientProfile;
 use crate::error::YouTubeError;
 use crate::hedge::AttemptClock;
@@ -98,7 +99,7 @@ pub struct ApiCall<'a> {
     pub endpoint: &'a str,
     /// Who asks.
     pub profile: &'a ClientProfile,
-    /// Who fetches the visitor session if there is none.
+    /// Who fetches the visitor session, or checks the account, if that is due.
     pub metadata_profile: &'a ClientProfile,
     /// Must be an object; its `context` is filled in from `profile`.
     pub body: Value,
@@ -110,16 +111,49 @@ pub struct ApiCall<'a> {
 /// What an InnerTube request brought back.
 pub struct ApiAnswer<T> {
     pub value: T,
-    /// When the visitor session it belongs to was minted. The session may have been replaced
-    /// since the request went out.
+    /// When the session it belongs to, a visitor's or the account's, was started. The session
+    /// may have been replaced since the request went out.
     pub session_at: Option<DateTime<Utc>>,
 }
 
-/// Shared InnerTube caller: politeness gate, visitor session, headers, limits.
+/// Whom YouTube sees asking.
+enum AskedAs {
+    Visitor(Option<VisitorSnapshot>),
+    Account(SignedIn),
+}
+
+impl AskedAs {
+    fn visitor_data(&self) -> Option<&str> {
+        match self {
+            Self::Visitor(session) => session.as_ref().map(|s| s.visitor_data.as_str()),
+            Self::Account(account) => Some(account.visitor_data()),
+        }
+    }
+}
+
+/// Whether an answer says it was given to somebody signed in.
+fn says_logged_in(json: &Value) -> Option<bool> {
+    let services = json.pointer("/responseContext/serviceTrackingParams")?;
+    let params = services
+        .as_array()?
+        .iter()
+        .filter_map(|service| service.get("params")?.as_array())
+        .flatten();
+    let mut said = params
+        .filter(|param| param["key"] == "logged_in")
+        .filter_map(|param| param["value"].as_str())
+        .peekable();
+    said.peek()?;
+    Some(said.any(|value| value == "1"))
+}
+
+/// Shared InnerTube caller: politeness gate, sessions, headers, limits.
 pub struct InnerTubeApi {
     transport: Arc<dyn Transport>,
     gate: Arc<PolitenessGate>,
     visitor: Arc<VisitorSessionManager>,
+    /// Asks for every video if set.
+    account: Option<Arc<AccountManager>>,
     hl: String,
     gl: String,
 }
@@ -129,6 +163,7 @@ impl InnerTubeApi {
         transport: Arc<dyn Transport>,
         gate: Arc<PolitenessGate>,
         visitor: Arc<VisitorSessionManager>,
+        account: Option<Arc<AccountManager>>,
         hl: &str,
         gl: &str,
     ) -> Self {
@@ -145,6 +180,7 @@ impl InnerTubeApi {
             transport,
             gate,
             visitor,
+            account,
             hl: sanitize(hl, "en"),
             gl: sanitize(gl, "US"),
         }
@@ -191,6 +227,32 @@ impl InnerTubeApi {
             .await;
     }
 
+    /// The same for the account.
+    pub async fn renew_account_ahead(&self, metadata_profile: &ClientProfile) {
+        if let Some(account) = &self.account {
+            account
+                .renew_ahead(&*self.transport, &metadata_profile.user_agent)
+                .await;
+        }
+    }
+
+    /// Signs in with `cookies` if YouTube accepts them, instead of the account used so far.
+    pub async fn replace_account(
+        &self,
+        metadata_profile: &ClientProfile,
+        cookies: AccountCookies,
+    ) -> Result<(), YouTubeError> {
+        let Some(account) = &self.account else {
+            return Err(YouTubeError::InvalidInput(
+                "this engine asks without an account".into(),
+            ));
+        };
+        let _permit = self.permit(Lane::Foreground).await?;
+        account
+            .replace(&*self.transport, &metadata_profile.user_agent, cookies)
+            .await
+    }
+
     /// POST `youtubei/v1/{endpoint}` and turn the answer into `T` with `read`, which runs on the
     /// blocking pool when the answer is large. An `Err` is a failure of the call itself; what
     /// `read` makes of the document is up to `T`.
@@ -217,23 +279,54 @@ impl InnerTubeApi {
                 "innertube body must be a JSON object".into(),
             ));
         }
-        let (reply, asked_with) = {
+        let account = self.account.as_ref().filter(|_| endpoint == "player");
+        if let Some(account) = account {
+            if !profile.can_sign_in() {
+                return Err(YouTubeError::InvalidInput(format!(
+                    "client {} cannot ask with the youtube account",
+                    profile.key
+                )));
+            }
+            account.check()?;
+        }
+        let (reply, asked_as) = {
             let _permit = self.permit(lane).await?;
-            let session = self.visitor_session(metadata_profile).await;
-            let visitor = session.as_ref().map(|s| s.visitor_data.as_str());
+            let asked_as = match account {
+                Some(account) => AskedAs::Account(
+                    account
+                        .ready(&*self.transport, &metadata_profile.user_agent)
+                        .await?,
+                ),
+                None => AskedAs::Visitor(self.visitor_session(metadata_profile).await),
+            };
+            let visitor = asked_as.visitor_data();
             body["context"] = profile.context_json(&self.hl, &self.gl, visitor);
+            let mut headers = profile.headers(visitor);
+            if let AskedAs::Account(account) = &asked_as {
+                headers.extend(account.headers());
+            }
             if let Some(clock) = clock {
                 clock.start();
             }
             let request = HttpRequest {
                 url: format!("{}{endpoint}?prettyPrint=false", base_url_for(profile)),
-                headers: profile.headers(visitor),
+                headers,
                 body: Some(body),
                 limit: MAX_JSON_BODY,
             };
-            (self.transport.send(request).await?, session)
+            (self.transport.send(request).await?, asked_as)
         };
-        let HttpReply { status, body } = reply;
+        let HttpReply {
+            status,
+            body,
+            set_cookies,
+        } = reply;
+        if let (Some(account), AskedAs::Account(signed_in)) = (account, &asked_as) {
+            account.observe(signed_in, &set_cookies);
+            if status == 401 {
+                return Err(account.refused(signed_in));
+            }
+        }
         if let Some(err) = status_error(status, endpoint) {
             // Prefer the upstream message when the error body is JSON.
             if let Ok(json) = serde_json::from_slice::<Value>(&body) {
@@ -243,13 +336,13 @@ impl InnerTubeApi {
                     }
                 }
             }
-            if err.is_bot_or_rate_limit() {
+            if err.is_bot_or_rate_limit() && account.is_none() {
                 self.visitor.mark_bot_check();
             }
             return Err(err);
         }
         let name = endpoint.to_string();
-        let (visitor, value) = read_json(body, move |json| {
+        let (visitor, logged_in, value) = read_json(body, move |json| {
             if let Some(err) = json_error(&json, &name) {
                 return Err(err);
             }
@@ -257,18 +350,27 @@ impl InnerTubeApi {
                 .pointer("/responseContext/visitorData")
                 .and_then(Value::as_str)
                 .map(String::from);
-            Ok((visitor, read(json)))
+            Ok((visitor, says_logged_in(&json), read(json)))
         })
         .await?;
-        if let Some(visitor) = visitor {
-            self.visitor.observe_response_visitor_data(&visitor);
-        }
-        // Whoever asks without a session is given one with the answer.
-        let session = asked_with.or_else(|| self.visitor.snapshot());
-        Ok(ApiAnswer {
-            value,
-            session_at: session.map(|s| s.updated_at),
-        })
+        let session_at = match asked_as {
+            AskedAs::Account(signed_in) => {
+                // An answer for just anybody is not what was asked for.
+                if let (Some(account), Some(false)) = (account, logged_in) {
+                    return Err(account.refused(&signed_in));
+                }
+                Some(signed_in.started_at())
+            }
+            AskedAs::Visitor(asked_with) => {
+                if let Some(visitor) = visitor {
+                    self.visitor.observe_response_visitor_data(&visitor);
+                }
+                // Whoever asks without a session is given one with the answer.
+                let session = asked_with.or_else(|| self.visitor.snapshot());
+                session.map(|s| s.updated_at)
+            }
+        };
+        Ok(ApiAnswer { value, session_at })
     }
 
     /// GET a text resource on a YouTube host (player JS, iframe API, RSS,
