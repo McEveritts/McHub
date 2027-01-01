@@ -391,6 +391,14 @@ async fn tube_auth_gating_admin_toggle_and_logout_eviction() {
         .await;
     assert_eq!(reset["enabled"], true);
     assert_eq!(reset["rss_breaker_open"], false);
+    // The demo never talks to YouTube, so it has no account either.
+    assert_eq!(health["account"], Value::Null);
+    let account = "/api/hub/admin/tube/account";
+    let cookies = json!({ "cookies": "SAPISID=a; LOGIN_INFO=b" });
+    let sent = admin.send(Method::PUT, account, Some(cookies.clone()));
+    assert_eq!(sent.await.status(), StatusCode::CONFLICT);
+    let removed = admin.send(Method::DELETE, account, None).await;
+    assert_eq!(removed.status(), StatusCode::CONFLICT);
     let sam = User::login(&srv, "sam", "demo").await;
     assert_eq!(
         sam.get("/api/hub/admin/tube/health").await.status(),
@@ -402,6 +410,10 @@ async fn tube_auth_gating_admin_toggle_and_logout_eviction() {
             .status(),
         StatusCode::FORBIDDEN
     );
+    let sent = sam.send(Method::PUT, account, Some(cookies)).await;
+    assert_eq!(sent.status(), StatusCode::FORBIDDEN);
+    let removed = sam.send(Method::DELETE, account, None).await;
+    assert_eq!(removed.status(), StatusCode::FORBIDDEN);
 }
 
 // =============================================================================================

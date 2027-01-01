@@ -390,7 +390,7 @@ async fn run(args: Args) -> i32 {
         clients: args
             .clients
             .clone()
-            .unwrap_or_else(|| YouTubeEngineConfig::default().clients),
+            .unwrap_or_else(|| YouTubeEngineConfig::anonymous().clients),
         clients_override_file: args.clients_override.clone(),
         jsc_mode: args.jsc,
         jsc_worker_exe: std::env::current_exe().ok(),
@@ -403,7 +403,7 @@ async fn run(args: Args) -> i32 {
         canary_video_id: args.video.clone(),
         music_canary_query: args.query.clone(),
         music_canary_video_id: args.video.clone(),
-        ..YouTubeEngineConfig::default()
+        ..YouTubeEngineConfig::anonymous()
     };
     let started_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
     let engine = match YouTubeEngine::new(config) {

@@ -864,6 +864,7 @@ impl Transport for SlowPage {
             Ok(HttpReply {
                 status: 200,
                 body: answer.to_string().into(),
+                ..Default::default()
             })
         })
     }
@@ -874,7 +875,8 @@ async fn a_forgotten_broadcast_goes_on_without_the_rest_of_its_page() {
     let temp = tempfile::tempdir().unwrap();
     let addr = "127.0.0.1:0".parse().unwrap();
     let config = Config::default_for_tests(addr, temp.path().join("data"), temp.path().into());
-    let engine = YouTubeEngine::with_transport(Default::default(), Arc::new(SlowPage)).unwrap();
+    let anonymous = mchub_youtube::YouTubeEngineConfig::anonymous();
+    let engine = YouTubeEngine::with_transport(anonymous, Arc::new(SlowPage)).unwrap();
     let visitor = engine.visitor_session();
     assert!(visitor.seed_visitor_data("CgtWaXNpdG9yMTIz", chrono::Utc::now()));
     let state = AppState::with_youtube(config, Some(engine)).unwrap();

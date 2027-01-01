@@ -6,7 +6,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
     Json, Router,
 };
 use bytes::Bytes;
@@ -17,10 +17,11 @@ use mchub_models::{
     BackupStatusResponse, ChannelSummary, ClientBrowserFamily, CreateChannelRequest,
     CreateMuteRequest, NativePlayerPulseSummary, OpsStatusResponse, PlayMethodKind,
     ReorderChannelsRequest, StopNativePlayerHandleResponse, TubeAccessUpdateRequest,
-    TubeAdminHealthResponse, TubeAdminUserRow, TubeStatus, UpdateChannelRequest,
-    UsageInsightsResponse, UserMute, UserSummary, WsServerEvent, MAX_ACTIVE_CHANNELS,
-    MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_MUTE_REASON_CHARS,
+    TubeAccountRequest, TubeAdminHealthResponse, TubeAdminUserRow, TubeStatus,
+    UpdateChannelRequest, UsageInsightsResponse, UserMute, UserSummary, WsServerEvent,
+    MAX_ACTIVE_CHANNELS, MAX_CHANNEL_DESC_CHARS, MAX_CHANNEL_NAME_CHARS, MAX_MUTE_REASON_CHARS,
 };
+use mchub_youtube::YouTubeError;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -83,6 +84,10 @@ pub fn api_router() -> Router<Arc<AppState>> {
         .route("/tube/health", get(get_tube_health))
         .route("/tube/canary", post(run_tube_canary))
         .route("/tube/reset", post(reset_tube_breakers))
+        .route(
+            "/tube/account",
+            put(sign_in_to_youtube).delete(sign_out_of_youtube),
+        )
         .route("/tube/users", get(list_tube_users))
         .route("/tube/users/{user_id}", patch(update_tube_user_access))
         .route("/music/health", get(crate::music::admin::health_handler))
@@ -864,6 +869,7 @@ async fn build_tube_health(
     Ok(TubeAdminHealthResponse {
         enabled: state.config.tube.enabled,
         demo_mode: state.config.demo_mode,
+        account: engine.account.filter(|_| !state.config.demo_mode),
         pot_configured: engine.pot_configured,
         pot_healthy: engine.pot_healthy,
         pot_last_error: engine.pot_last_error,
@@ -890,6 +896,17 @@ async fn build_tube_health(
     })
 }
 
+fn require_tube_enabled(state: &AppState) -> ApiResult<()> {
+    if state.config.tube.enabled {
+        return Ok(());
+    }
+    Err(ApiError::with_code(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "tube_disabled",
+        "YouTube is disabled on this server",
+    ))
+}
+
 /// `GET /api/hub/admin/tube/health`: engine, cache and stream health snapshot.
 async fn get_tube_health(
     State(state): State<Arc<AppState>>,
@@ -908,13 +925,7 @@ async fn reset_tube_breakers(
 ) -> ApiResult<Json<TubeAdminHealthResponse>> {
     require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
-    if !state.config.tube.enabled {
-        return Err(ApiError::with_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "tube_disabled",
-            "YouTube is disabled on this server",
-        ));
-    }
+    require_tube_enabled(&state)?;
     let cleared_clients = state.tube.engine.reset_client_breakers();
     let cleared_rss = state.tube.reset_rss_breaker();
     let summary = format!(
@@ -938,6 +949,107 @@ async fn reset_tube_breakers(
     Ok(Json(build_tube_health(&state, true).await?))
 }
 
+fn require_youtube_account(state: &AppState) -> ApiResult<()> {
+    require_tube_enabled(state)?;
+    if state.config.demo_mode {
+        return Err(ApiError::Conflict(
+            "The demo doesn't use a YouTube account".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn audit_youtube_account(
+    state: &AppState,
+    auth: &AuthUser,
+    action: &'static str,
+    summary: &'static str,
+) {
+    let (db, actor) = (state.db.clone(), auth.session.user.clone());
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = db.record_audit(Some(&actor), action, "tube", "account", summary, None);
+    })
+    .await;
+}
+
+/// `PUT /api/hub/admin/tube/account`: signs McHub in to YouTube with a browser's cookies. They
+/// are checked first, and the account used so far stays if YouTube doesn't accept them.
+async fn sign_in_to_youtube(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+    Json(req): Json<TubeAccountRequest>,
+) -> ApiResult<Json<TubeAdminHealthResponse>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    require_youtube_account(&state)?;
+    let refused = |code, why: String| {
+        Err(ApiError::with_code(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            code,
+            why,
+        ))
+    };
+    match state.tube.engine.sign_in(&req.cookies).await {
+        Ok(()) => {}
+        Err(YouTubeError::InvalidInput(why)) => {
+            return refused(
+                "tube_account_unreadable",
+                format!("McHub can't use this: {why}."),
+            );
+        }
+        Err(YouTubeError::AccountRequired(_)) => {
+            return refused(
+                "tube_account_refused",
+                "YouTube doesn't accept these cookies. Sign in again in a private window and copy them once more.".into(),
+            );
+        }
+        Err(err) => return Err(crate::tube::proxy::map_yt_error(err)),
+    }
+    audit_youtube_account(
+        &state,
+        &auth,
+        "tube_account_signed_in",
+        "Signed McHub in to YouTube",
+    )
+    .await;
+    state
+        .tube
+        .youtube_account
+        .save_now(&state.tube.engine)
+        .await?;
+    Ok(Json(build_tube_health(&state, true).await?))
+}
+
+/// `DELETE /api/hub/admin/tube/account`: forgets the YouTube account.
+async fn sign_out_of_youtube(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+) -> ApiResult<Json<TubeAdminHealthResponse>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    require_youtube_account(&state)?;
+    if state.tube.engine.sign_out() {
+        audit_youtube_account(
+            &state,
+            &auth,
+            "tube_account_removed",
+            "Removed McHub's YouTube account",
+        )
+        .await;
+    }
+    // Also gets rid of a stored account that could not be decrypted.
+    state
+        .tube
+        .youtube_account
+        .save_now(&state.tube.engine)
+        .await?;
+    Ok(Json(build_tube_health(&state, true).await?))
+}
+
 /// `POST /api/hub/admin/tube/canary`: runs an end-to-end extraction + media probe.
 async fn run_tube_canary(
     State(state): State<Arc<AppState>>,
@@ -947,13 +1059,7 @@ async fn run_tube_canary(
 ) -> ApiResult<Json<mchub_youtube::CanaryReport>> {
     require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
-    if !state.config.tube.enabled {
-        return Err(ApiError::with_code(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "tube_disabled",
-            "YouTube is disabled on this server",
-        ));
-    }
+    require_tube_enabled(&state)?;
     let report = if state.config.demo_mode {
         mchub_youtube::CanaryReport {
             ok: true,

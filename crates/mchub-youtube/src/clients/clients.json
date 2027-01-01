@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "revision": "2026-12-15",
+  "revision": "2027-01-01",
   "player_variants": {
     "main": "player_ias.vflset/en_US/base.js",
     "tcc": "player_ias_tcc.vflset/en_US/base.js",
@@ -67,6 +67,7 @@
       "client_form_factor": "UNKNOWN_FORM_FACTOR",
       "player_js_variant": "tv",
       "reextract_unstable": true,
+      "supports_cookies": true,
       "needs_js": true,
       "needs_pot": false,
       "supports_made_for_kids": true,
@@ -85,6 +86,7 @@
       "player_js_variant": "tcl",
       "sts_suffix": "001",
       "reextract_unstable": true,
+      "supports_cookies": true,
       "needs_js": true,
       "needs_pot": false,
       "supports_made_for_kids": true,
@@ -126,6 +128,23 @@
       "needs_pot": true,
       "supports_made_for_kids": true,
       "supports_hls": true
+    },
+    {
+      "key": "web_account",
+      "role": "player",
+      "client_name": "WEB",
+      "client_version": "2.20251208.01.00",
+      "innertube_client_id": 1,
+      "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36,gzip(gfe)",
+      "origin": "https://www.youtube.com",
+      "referer": "https://www.youtube.com/",
+      "platform": "DESKTOP",
+      "player_js_variant": "main",
+      "supports_cookies": true,
+      "needs_js": true,
+      "needs_pot": false,
+      "supports_made_for_kids": true,
+      "supports_hls": false
     },
     {
       "key": "web",

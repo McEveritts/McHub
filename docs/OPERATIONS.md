@@ -11,7 +11,7 @@ For a quick overview and Docker Compose quick start, see [`README.md`](../README
 - [Configuration Reference](#configuration-reference)
   - [Core Server, Security & Sessions](#core-server-security--sessions)
   - [Upstream Media Services](#upstream-media-services)
-  - [Native YouTube Engine & PO-Token Provider](#native-youtube-engine--po-token-provider)
+  - [Native YouTube Engine, Account & PO-Token Provider](#native-youtube-engine-account--po-token-provider)
   - [Music](#music)
   - [Inbound Webhooks](#inbound-webhooks)
   - [Outbound Admin Alert Webhooks](#outbound-admin-alert-webhooks)
@@ -137,9 +137,35 @@ McHub reads environment variables from the process environment and an optional `
 | `RADARR_URL` | Optional Radarr base URL for the Home "Coming soon" movie calendar strip. | — | No |
 | `RADARR_API_KEY` | Radarr API key (required with `RADARR_URL`). | — | **Yes** |
 
-### Native YouTube Engine & PO-Token Provider
+### Native YouTube Engine, Account & PO-Token Provider
 
 McHub includes a self-contained Rust YouTube engine (`mchub-youtube`) with embedded QuickJS-ng (`yt-dlp/ejs`) challenge solving, fleet-aware background feed polling (automatically throttling InnerTube `browse` fallbacks during RSS outages and pausing background polls whenever player clients are under upstream rate-limit/bot-check pressure), and optional Proof-of-Origin (PO) token minting via [`bgutil-ytdlp-pot-provider`](https://github.com/Brainicism/bgutil-ytdlp-pot-provider).
+
+#### The YouTube account
+McHub asks YouTube for every video and song with one YouTube account that an admin signs in for the whole server. There is no fallback without it: until an account is signed in, or after YouTube signs it out, new videos and music don't play (`503 tube_account_required`). Search, channels, comments, captions and the subscription feed don't use the account and keep working.
+
+**Choosing an account**
+- Don't use your main account. YouTube can suspend accounts that are used this way, for a while or for good.
+- Everyone on this McHub can watch whatever the account can, including age-restricted and members-only videos and its own private ones.
+- YouTube Premium isn't required, but it helps: according to yt-dlp, YouTube's web client needs no PO token for videos when the account has Premium. McHub's second client is that one.
+- yt-dlp's documentation puts the limit at about 2,000 videos an hour with an account and about 300 without one. YouTube doesn't publish or promise either number.
+
+**Signing in**
+1. Open a private window and sign in to `youtube.com` with the account McHub should use.
+2. In the same window, open `youtube.com/robots.txt`, press F12, choose **Network** and reload the page.
+3. Click `robots.txt` in the list and copy the whole value of `Cookie` under **Request Headers**. The contents of a `cookies.txt` export work too.
+4. In McHub, open **Admin Operations → Pulse → YouTube Engine**, paste it under **YouTube account** and select **Sign McHub in**. McHub checks the cookies with YouTube before it saves them, and keeps the account it had if YouTube refuses them.
+5. Close the private window without signing out. YouTube replaces the cookies of a session that stays open in a browser, and signing out ends the session McHub uses.
+6. Select **Run live canary** to test a video with the account.
+
+**Good to know**
+- The cookies are stored encrypted in `mchub.sqlite`, and McHub never shows them again. If `master.key` or `MCHUB_SESSION_SECRET` changes, McHub can't read them any more and you have to sign in again.
+- **Remove** deletes the cookies from McHub but doesn't end the session at Google. Do that under **Your devices** in the Google account.
+- Videos that are already loaded keep playing for a while after the account is removed or signed out.
+- McHub doesn't report what people watch to YouTube, and everyone's history, likes and subscriptions stay in McHub.
+
+#### PO-token provider
+Videos played with the YouTube account don't use PO tokens, so a provider currently makes no difference to playback. Set `TUBE_POT_PROVIDER_URL=` (empty) to save its memory.
 
 - **Docker Compose (default):** [`docker-compose.yml`](../docker-compose.yml) runs `brainicism/bgutil-ytdlp-pot-provider` as an internal-only `pot-provider` sidecar (no published host port) and wires `TUBE_POT_PROVIDER_URL=http://pot-provider:4416` + `TUBE_POT_ALLOW_REMOTE=true` automatically. Set `TUBE_POT_PROVIDER_URL=` (empty) in `.env` if you want to disable it.
 - **Linux release archives (default):** the helper ships in the archive's `pot-provider/` folder. McHub starts it on a loopback port when that folder sits next to `mchub-server` and the server has **Node.js 22.13 or newer**, restarts it if it stops, and stops it on shutdown. There is nothing to configure. **Admin Operations → Pulse → YouTube Engine** shows `Healthy · built in`, or what is missing.
@@ -148,17 +174,18 @@ McHub includes a self-contained Rust YouTube engine (`mchub-youtube`) with embed
   - It connects to YouTube directly and ignores proxy settings.
   - It is a separate program under the GPL-3.0; its licence and source are in the same folder. Build it from a checkout with `scripts/build_pot_helper.sh <folder>`.
 - **No Node.js, or source builds:** run [`deploy/bgutil-pot-provider.service`](../deploy/bgutil-pot-provider.service) (needs Docker, bound strictly to `127.0.0.1:4416`) and set `TUBE_POT_PROVIDER_URL=http://127.0.0.1:4416` in `/etc/mchub/mchub.env`.
-- **What to expect from it:** a provider adds one more player, `mweb`, as the last resort when the four normal ones fail. YouTube currently gives that player up to **360p** only. It helps videos keep playing during some bot checks, but it doesn't raise rate limits and can't get past every block.
-- **Diagnostics & recovery:** Open **Admin Operations → Pulse → YouTube Engine** (or scrape `GET /api/hub/admin/tube/health` and `/metrics`) to inspect PO-token health, per-client circuit breaker errors/cooldowns, canary results, and trigger **Run live canary** or **Reset cooldowns**.
+
+#### Diagnostics & recovery
+Open **Admin Operations → Pulse → YouTube Engine** (or scrape `GET /api/hub/admin/tube/health` and `/metrics`) to inspect the YouTube account, PO-token health, per-client circuit breaker errors/cooldowns, canary results, and trigger **Run live canary** or **Reset cooldowns**.
 
 | Variable | Description | Default | Secret |
 | :--- | :--- | :--- | :--- |
 | `TUBE_ENABLED` | Enable the native YouTube frontend and `/api/hub/tube/*` API. | `true` | No |
 | `TUBE_MAX_HEIGHT` | Server-side max video resolution height in pixels (`0` = uncapped ABR). | `0` | No |
 | `TUBE_EGRESS_FAMILY` | Outbound IP family for YouTube/googlevideo traffic: `ipv4`, `ipv6`, or `any`. | `ipv4` | No |
-| `TUBE_CLIENTS` | Comma-separated InnerTube player fallback chain (`mweb` appends automatically when a PO-token provider is in use). | `visionos,ios_producer,tv_simply,tv_downgraded` | No |
-| `TUBE_CLIENTS_OVERRIDE_FILE` | Optional JSON override file hot-reloaded without restarting. | — | No |
-| `TUBE_JSC` | Embedded QuickJS-ng EJS solver mode: `subprocess`, `inprocess`, or `off`. | `subprocess` | No |
+| `TUBE_CLIENTS` | Comma-separated InnerTube player fallback chain. A list with a client that can't use the YouTube account is ignored as a whole, and the default is used. | `tv_downgraded,web_account,tv_samsung` | No |
+| `TUBE_CLIENTS_OVERRIDE_FILE` | Optional JSON override file hot-reloaded without restarting. A player client in it needs `"supports_cookies": true` to be used with the YouTube account. | — | No |
+| `TUBE_JSC` | Embedded QuickJS-ng EJS solver mode: `subprocess`, `inprocess`, or `off`. Every client that uses the YouTube account needs it, so with `off` no new video plays. | `subprocess` | No |
 | `TUBE_POT_PROVIDER_URL` | Your own `bgutil-ytdlp-pot-provider` base URL (`127.0.0.1` / `::1` unless `TUBE_POT_ALLOW_REMOTE=true`). Empty = no provider. | — (built-in helper; Docker Compose: `http://pot-provider:4416`) | No |
 | `TUBE_POT_ALLOW_REMOTE` | Allow non-loopback `TUBE_POT_PROVIDER_URL` (e.g. Docker Compose internal service name). | `false` (Docker Compose: `true`) | No |
 | `TUBE_INNERTUBE_RPS` | Sustained rate of foreground InnerTube requests per second (`0.1..=20.0`). Bursts of 16 go through at once, playback first. Prefetching a video somebody is about to open counts towards it, and is left out when less than half of the burst is left. | `2.0` | No |
@@ -187,7 +214,7 @@ A request over any of the three limits waits up to 4 seconds for a free slot, th
 
 ### Music
 
-Music is a second frontend for the same YouTube engine, with YouTube Music as its source. Turn it on with `MUSIC_ENABLED=true` and restart. It needs `TUBE_ENABLED=true`, and each user who has YouTube access also has Music. Rate limits, the PO-token provider and the egress settings above apply to it as well.
+Music is a second frontend for the same YouTube engine, with YouTube Music as its source. Turn it on with `MUSIC_ENABLED=true` and restart. It needs `TUBE_ENABLED=true`, and each user who has YouTube access also has Music. The YouTube account, rate limits and the egress settings above apply to it as well.
 
 - **Streaming:** songs are proxied through McHub like YouTube videos. A song needs far less bandwidth than a video, about 130 kbit/s for each listener.
 - **Song cache:** with `MUSIC_SONG_CACHE=true`, played songs are kept on disk, and the ones not played for longest are removed when the limit is reached. The files are not part of McHub's backups and can be deleted at any time.
@@ -389,7 +416,7 @@ A bug that crashes one request or background job does not stop McHub. The reques
 
 > [!IMPORTANT]
 > For complete disaster recovery, also back up off-host:
-> - `$MCHUB_DATA_DIR/master.key` (if `MCHUB_SESSION_SECRET` is unset — without it, active encrypted tokens and Seerr links are invalidated and users simply sign in again). With a passphrase, keep the passphrase itself; McHub restores a missing `passphrase.salt` from the database
+> - `$MCHUB_DATA_DIR/master.key` (if `MCHUB_SESSION_SECRET` is unset — without it, active encrypted tokens and Seerr links are invalidated and users simply sign in again, and an admin has to sign in the YouTube account again). With a passphrase, keep the passphrase itself; McHub restores a missing `passphrase.salt` from the database
 > - `$MCHUB_DATA_DIR/vapid.key` (if Web Push is on and you didn't set the `MCHUB_VAPID_*` keys — without it, users must turn on browser notifications again)
 > - `$MCHUB_DATA_DIR/uploads/issues/` (sanitized screenshot attachments)
 > - Your `.env` or `/etc/mchub/mchub.env` configuration file
@@ -480,7 +507,7 @@ Official McHub releases from `>= 0.1.9-0` onward ship a detached classic Minisig
 - **Demo Mode guard:** `MCHUB_DEMO_MODE=true` refuses to start on any non-loopback `MCHUB_BIND` unless `MCHUB_DEMO_ALLOW_PUBLIC=true` is explicitly set.
 
 ### Credential Encryption & File Permissions
-- **Encrypted upstream tokens:** Plaintext passwords are used strictly in memory during sign-in and discarded immediately. Jellyfin tokens and Seerr cookies are encrypted at rest with AES-256-GCM (random 96-bit nonce per write) using a 64-hex key, an Argon2id passphrase (`>= 32` chars + persisted `$MCHUB_DATA_DIR/passphrase.salt`; legacy HKDF-SHA256 and SHA-256 ciphertexts still decrypt on read), or auto-generated `$MCHUB_DATA_DIR/master.key`.
+- **Encrypted upstream tokens:** Plaintext passwords are used strictly in memory during sign-in and discarded immediately. Jellyfin tokens, Seerr cookies and the YouTube account's cookies are encrypted at rest with AES-256-GCM (random 96-bit nonce per write) using a 64-hex key, an Argon2id passphrase (`>= 32` chars + persisted `$MCHUB_DATA_DIR/passphrase.salt`; legacy HKDF-SHA256 and SHA-256 ciphertexts still decrypt on read), or auto-generated `$MCHUB_DATA_DIR/master.key`.
 - **Strict Unix permissions:** `$MCHUB_DATA_DIR`, `backups/`, and `uploads/issues/` are tightened to `0700`; `mchub.sqlite` (`-wal`/`-shm`), `master.key`, `passphrase.salt`, backups, and screenshots are tightened to `0600`.
 
 ### Trusted Proxies, CSRF/CSWSH & Strict CSP

@@ -270,6 +270,7 @@ impl YouTubeEngine {
         let registry = self.inner.registry();
         if let Ok(web) = registry.metadata_profile() {
             self.inner.api.renew_visitor_ahead(web).await;
+            self.inner.api.renew_account_ahead(web).await;
         }
     }
 }

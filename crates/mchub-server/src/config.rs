@@ -204,12 +204,9 @@ impl Default for TubeConfig {
             enabled: true,
             max_height: 0,
             egress_family: "ipv4".to_string(),
-            clients: vec![
-                "visionos".to_string(),
-                "ios_producer".to_string(),
-                "tv_simply".to_string(),
-                "tv_downgraded".to_string(),
-            ],
+            clients: mchub_youtube::clients::ACCOUNT_PLAYER_CHAIN
+                .map(String::from)
+                .to_vec(),
             clients_override_file: None,
             jsc_mode: "subprocess".to_string(),
             pot_provider_url: None,

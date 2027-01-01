@@ -20,7 +20,7 @@ pub type VisitorPersistFn = Arc<dyn Fn(&str, DateTime<Utc>) + Send + Sync>;
 const VISITOR_ID_URL: &str = "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false";
 const SW_JS_DATA_URL: &str = "https://www.youtube.com/sw.js_data";
 const HOMEPAGE_URL: &str = "https://www.youtube.com/?hl=en&persist_hl=1";
-const MAX_BOOTSTRAP_BODY: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_BOOTSTRAP_BODY: usize = 4 * 1024 * 1024;
 
 /// Minimum age before a bot-check flag triggers another `visitor_id` bootstrap,
 /// preventing a single failing fallback chain from hammering `/visitor_id`

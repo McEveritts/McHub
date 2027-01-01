@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod account;
 pub mod clients;
 pub mod egress;
 pub mod engine;
@@ -25,6 +26,7 @@ pub mod rss;
 pub mod session;
 pub mod util;
 
+pub use account::{AccountManager, StoredAccount, MAX_COOKIE_TEXT};
 pub use clients::{
     ClientProfile, ClientRegistry, ClientRole, MusicClient, ANDROID_MUSIC_CLIENT_KEY,
     WEB_REMIX_CLIENT_KEY,
@@ -35,8 +37,8 @@ pub use egress::{
     FilteringResolver,
 };
 pub use engine::{
-    CanaryReport, EngineHealth, ExtractedAudio, ExtractedWatch, MusicCanaryReport, YouTubeEngine,
-    YouTubeEngineConfig, DEFAULT_MUSIC_CANARY_QUERY, DEFAULT_MUSIC_CANARY_VIDEO_ID,
+    CanaryReport, EngineHealth, ExtractedAudio, ExtractedWatch, MusicCanaryReport, PlayerAccess,
+    YouTubeEngine, YouTubeEngineConfig, DEFAULT_MUSIC_CANARY_QUERY, DEFAULT_MUSIC_CANARY_VIDEO_ID,
     LIMITED_SESSION_BYTES, MAX_MEDIA_REMINTS,
 };
 pub use error::YouTubeError;

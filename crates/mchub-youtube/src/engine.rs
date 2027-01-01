@@ -2,8 +2,10 @@
 
 mod extract;
 
+use crate::account::{AccountCookies, AccountManager};
 use crate::clients::{
-    ClientProfile, ClientRegistry, ClientRole, MusicClient, DEFAULT_PLAYER_CHAIN,
+    ClientProfile, ClientRegistry, ClientRole, MusicClient, ACCOUNT_PLAYER_CHAIN,
+    ANONYMOUS_PLAYER_CHAIN,
 };
 use crate::egress::{
     build_innertube_client, build_media_client, build_offline_client, build_playlist_client,
@@ -43,9 +45,9 @@ use crate::util::{read_text_limited, with_query_param, TtlCache};
 use chrono::{DateTime, SecondsFormat, Utc};
 use mchub_models::{
     is_valid_yt_channel_id, is_valid_yt_handle, is_valid_yt_playlist_id, is_valid_yt_video_id,
-    TubeAudioTrackOption, TubeCaptionTrack, TubeChannelDetail, TubeClientHealthEntry,
-    TubeCommentsResponse, TubeQualityOption, TubeRemotePlaylistDetail, TubeResolveResponse,
-    TubeSearchResponse, TubeVideoSummary, TubeWatchResponse,
+    TubeAccountStatus, TubeAudioTrackOption, TubeCaptionTrack, TubeChannelDetail,
+    TubeClientHealthEntry, TubeCommentsResponse, TubeQualityOption, TubeRemotePlaylistDetail,
+    TubeResolveResponse, TubeSearchResponse, TubeVideoSummary, TubeWatchResponse,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -85,10 +87,22 @@ pub const MAX_MEDIA_REMINTS: u8 = 2;
 /// A limited anonymous session gets this much of every file and `403` beyond it.
 pub const LIMITED_SESSION_BYTES: u64 = 1024 * 1024;
 
+/// Whom YouTube sees asking for videos. Search, channels, comments and the like are always
+/// asked for anonymously.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayerAccess {
+    /// The instance's account. Without one that is signed in no video can be extracted.
+    #[default]
+    Account,
+    /// An anonymous visitor: for tests and `tube-probe`.
+    Anonymous,
+}
+
 /// Engine configuration (mirrors `mchub-server`'s `TubeConfig`).
 #[derive(Clone, Debug)]
 pub struct YouTubeEngineConfig {
     pub egress_family: EgressFamily,
+    pub player_access: PlayerAccess,
     /// Player fallback chain keys (`TUBE_CLIENTS`).
     pub clients: Vec<String>,
     pub clients_override_file: Option<PathBuf>,
@@ -114,7 +128,8 @@ impl Default for YouTubeEngineConfig {
     fn default() -> Self {
         Self {
             egress_family: EgressFamily::Ipv4,
-            clients: DEFAULT_PLAYER_CHAIN.iter().map(|s| s.to_string()).collect(),
+            player_access: PlayerAccess::Account,
+            clients: ACCOUNT_PLAYER_CHAIN.map(String::from).to_vec(),
             clients_override_file: None,
             jsc_mode: JscMode::Subprocess,
             jsc_worker_exe: None,
@@ -130,6 +145,27 @@ impl Default for YouTubeEngineConfig {
             canary_video_id: DEFAULT_CANARY_VIDEO_ID.to_string(),
             music_canary_query: DEFAULT_MUSIC_CANARY_QUERY.to_string(),
             music_canary_video_id: DEFAULT_MUSIC_CANARY_VIDEO_ID.to_string(),
+        }
+    }
+}
+
+impl YouTubeEngineConfig {
+    /// The defaults for asking without an account.
+    pub fn anonymous() -> Self {
+        Self {
+            player_access: PlayerAccess::Anonymous,
+            clients: ANONYMOUS_PLAYER_CHAIN.map(String::from).to_vec(),
+            ..Self::default()
+        }
+    }
+
+    /// The configured player clients, in fallback order.
+    fn player_chain(&self, registry: &ClientRegistry) -> Vec<ClientProfile> {
+        match self.player_access {
+            PlayerAccess::Account => registry.account_chain(&self.clients),
+            PlayerAccess::Anonymous => {
+                registry.player_chain(&self.clients, self.pot_provider_url.is_some())
+            }
         }
     }
 }
@@ -282,6 +318,9 @@ pub struct EngineHealth {
     pub last_canary: Option<CanaryReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_music_canary: Option<MusicCanaryReport>,
+    /// `None` when videos are asked for anonymously.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<TubeAccountStatus>,
 }
 
 /// Result of [`YouTubeEngine::run_canary`].
@@ -355,6 +394,8 @@ struct EngineInner {
     override_watch: Mutex<OverrideWatch>,
     gate: Arc<PolitenessGate>,
     visitor: Arc<VisitorSessionManager>,
+    /// Asks for every video if set.
+    account: Option<Arc<AccountManager>>,
     api: InnerTubeApi,
     media_http: reqwest::Client,
     playlist_http: reqwest::Client,
@@ -383,7 +424,7 @@ struct EngineInner {
     next_flight: SingleFlight<String, Result<Arc<NextInfo>, YouTubeError>>,
     audio_flight: SingleFlight<String, AudioResult>,
     audio_audience: extract::Audience,
-    /// Clients whose media URLs were refused in a brand-new session as well.
+    /// Clients whose media URLs are refused, whatever the session.
     media_refused_clients: TtlCache<String, ()>,
     /// Videos that recently tripped `MAX_NON_POT_PRESSURE_HITS` clients so
     /// immediate retries of one odd video cannot exhaust reserve clients.
@@ -694,7 +735,7 @@ impl YouTubeEngine {
     ) -> Result<Self, YouTubeError> {
         let registry = ClientRegistry::load(config.clients_override_file.as_deref())?;
         let gate = Arc::new(gate);
-        for profile in registry.player_chain(&config.clients, config.pot_provider_url.is_some()) {
+        for profile in config.player_chain(&registry) {
             gate.register_client(&profile.key);
         }
         gate.register_client(&registry.metadata_profile()?.key);
@@ -704,6 +745,16 @@ impl YouTubeEngine {
             }
         }
         let visitor = Arc::new(VisitorSessionManager::new());
+        let account = (config.player_access == PlayerAccess::Account).then(Arc::default);
+        if account.is_some() {
+            let ignored = registry.without_sign_in(&config.clients);
+            if !ignored.is_empty() {
+                tracing::warn!(
+                    clients = ?ignored,
+                    "these player clients cannot use the youtube account; using the built-in list"
+                );
+            }
+        }
         let mut jsc = JscSolver::new(config.jsc_mode)?;
         if let Some(exe) = &config.jsc_worker_exe {
             jsc = jsc.with_worker_exe(exe.clone());
@@ -717,6 +768,7 @@ impl YouTubeEngine {
             transport,
             gate.clone(),
             visitor.clone(),
+            account.clone(),
             &config.hl,
             &config.gl,
         );
@@ -746,6 +798,7 @@ impl YouTubeEngine {
                 }),
                 gate,
                 visitor,
+                account,
                 api,
                 media_http,
                 playlist_http,
@@ -780,6 +833,41 @@ impl YouTubeEngine {
     /// Visitor session (seed from cache / register a persistence callback).
     pub fn visitor_session(&self) -> &VisitorSessionManager {
         &self.inner.visitor
+    }
+
+    /// Whether the media URLs in use may be good for no more than [`LIMITED_SESSION_BYTES`].
+    /// That happens to anonymous sessions only.
+    pub fn may_be_limited(&self) -> bool {
+        self.inner.account.is_none() && !self.inner.visitor.is_media_proven()
+    }
+
+    /// The account videos are asked for with: restore it at startup and register a persistence
+    /// callback. `None` for an anonymous engine.
+    pub fn account(&self) -> Option<&Arc<AccountManager>> {
+        self.inner.account.as_ref()
+    }
+
+    /// Signs in with a browser's cookies. The account used so far stays if YouTube does not
+    /// accept them.
+    pub async fn sign_in(&self, cookies: &str) -> Result<(), YouTubeError> {
+        let inner = &self.inner;
+        let cookies = AccountCookies::parse(cookies)?;
+        let registry = inner.registry();
+        let web = registry.metadata_profile()?;
+        inner.api.replace_account(web, cookies).await?;
+        // What was refused to the previous account may be fine for this one.
+        inner.refusals.clear();
+        inner.media_refused_clients.clear();
+        inner.pressure_failed_videos.clear();
+        inner.gate.reset_breakers();
+        Ok(())
+    }
+
+    /// Forgets the account. Videos that are playing keep the URLs they have. Returns whether
+    /// there was an account.
+    pub fn sign_out(&self) -> bool {
+        let account = self.inner.account.as_ref();
+        account.is_some_and(|account| account.remove())
     }
 
     /// Politeness gate (breaker state, lanes).
@@ -837,10 +925,12 @@ impl YouTubeEngine {
 
     /// Hydrate the in-memory audio and format caches from a persisted audio
     /// extraction (e.g. `tube-cache.sqlite` after restart). Ignored if expired,
-    /// not a player profile, or carrying an invalid media URL.
+    /// not a player profile, carrying an invalid media URL, or asked for
+    /// anonymously while this engine has an account for that.
     pub fn seed_cached_audio(&self, mut audio: ExtractedAudio) {
         if !is_valid_yt_video_id(&audio.video_id)
             || audio.client_profile.role != ClientRole::Player
+            || (self.inner.account.is_some() && !audio.client_profile.can_sign_in())
             || validate_googlevideo_url(&audio.format.url).is_err()
             || !audio.is_fresh()
         {
@@ -1343,6 +1433,7 @@ impl YouTubeEngine {
     /// cached extraction. An expired URL only needs a fresh one. A URL that should
     /// still work means the anonymous session is limited: it is replaced, and if
     /// the new one is refused as well the client goes last in the chain for a while.
+    /// The account is never limited like that, so there the client goes last at once.
     pub fn note_media_refused(&self, video_id: &str, client: &str, format: &MediaFormat) {
         if !url_still_fresh(format) {
             return;
@@ -1351,6 +1442,15 @@ impl YouTubeEngine {
         let Some(player) = self.player_behind(video_id, client, format) else {
             return;
         };
+        if self.inner.account.is_some() {
+            tracing::warn!(
+                client,
+                video_id,
+                "media URL refused; preferring other clients"
+            );
+            self.inner.put_client_last(client);
+            return;
+        }
         let Some(session_at) = player.session_at else {
             return;
         };
@@ -1373,11 +1473,7 @@ impl YouTubeEngine {
                     video_id,
                     "media URL refused in a new session too; preferring other clients"
                 );
-                self.inner.media_refused_clients.insert(
-                    client.to_string(),
-                    (),
-                    MEDIA_REFUSED_CLIENT_TTL,
-                );
+                self.inner.put_client_last(client);
             }
         }
     }
@@ -1385,7 +1481,7 @@ impl YouTubeEngine {
     /// Report that the media URL in `format` was served past the first
     /// [`LIMITED_SESSION_BYTES`]: its session is not a limited one.
     pub fn note_media_served(&self, video_id: &str, client: &str, format: &MediaFormat) {
-        if self.inner.visitor.is_media_proven() {
+        if !self.may_be_limited() {
             return;
         }
         let player = self.player_behind(video_id, client, format);
@@ -1418,6 +1514,7 @@ impl YouTubeEngine {
     ) -> Result<(MediaFormat, ClientProfile), YouTubeError> {
         self.inner.check_background_pressure(lane)?;
         validate_video_id(video_id)?;
+        self.inner.check_account()?;
         let registry = self.inner.registry();
         let original = registry
             .get(client)
@@ -1437,6 +1534,9 @@ impl YouTubeEngine {
             .and_then(|f| f.effective_content_length());
         let chain = self.inner.runnable_player_chain();
         let mut candidates = remint_candidates(&original, &chain);
+        if self.inner.account.is_some() {
+            candidates.retain(ClientProfile::can_sign_in);
+        }
         self.inner.put_refused_clients_last(&mut candidates);
 
         let mut errors = Vec::new();
@@ -1549,9 +1649,13 @@ impl YouTubeEngine {
         self.inner.player_under_pressure()
     }
 
-    /// Clear every client's circuit breaker cooldown and failure counters.
-    /// Returns how many clients had active cooldown/error state cleared.
+    /// Clear every client's circuit breaker cooldown and failure counters, and
+    /// have a signed-out account tried again. Returns how many clients had
+    /// active cooldown/error state cleared.
     pub fn reset_client_breakers(&self) -> usize {
+        if let Some(account) = &self.inner.account {
+            account.recheck_soon();
+        }
         self.inner.pressure_failed_videos.clear();
         self.inner.gate.reset_breakers()
     }
@@ -1605,6 +1709,7 @@ impl YouTubeEngine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            account: inner.account.as_ref().map(|account| account.status()),
         }
     }
 
@@ -1861,7 +1966,7 @@ impl EngineInner {
     fn reload_clients(&self) -> Result<String, YouTubeError> {
         let fresh = ClientRegistry::load(self.config.clients_override_file.as_deref())?;
         let revision = fresh.revision().to_string();
-        for profile in fresh.player_chain(&self.config.clients, self.pot.is_some()) {
+        for profile in self.config.player_chain(&fresh) {
             self.gate.register_client(&profile.key);
         }
         if let Ok(web) = fresh.metadata_profile() {
@@ -1925,8 +2030,7 @@ impl EngineInner {
     /// the current JSC and PO-token setup. When `JscMode::Off`, `needs_js`
     /// clients are omitted unless every configured player client requires JS.
     fn runnable_player_chain(&self) -> Vec<ClientProfile> {
-        let registry = self.registry();
-        let chain = registry.player_chain(&self.config.clients, self.pot.is_some());
+        let chain = self.config.player_chain(&self.registry());
         if self.jsc.is_enabled() {
             return chain;
         }
@@ -1972,14 +2076,24 @@ impl EngineInner {
         Ok(())
     }
 
+    /// An error if asking for a video is pointless because nobody is signed in.
+    fn check_account(&self) -> Result<(), YouTubeError> {
+        self.account.as_ref().map_or(Ok(()), |a| a.check())
+    }
+
+    /// Whether `client` asks with the account rather than with the visitor session.
+    fn asks_with_account(&self, client: &str) -> bool {
+        let registry = self.registry();
+        let profile = registry.get(client);
+        self.account.is_some() && profile.is_some_and(|p| p.role == ClientRole::Player)
+    }
+
     fn note_client_error(&self, client: &str, err: &YouTubeError) {
         match err {
-            YouTubeError::BotCheck(_) => {
-                self.visitor.mark_bot_check();
-                self.gate.record_failure(client, &err.to_string(), true);
-            }
-            YouTubeError::RateLimited(_) if !err.is_local_refusal() => {
-                self.visitor.mark_bot_check();
+            YouTubeError::BotCheck(_) | YouTubeError::RateLimited(_) if !err.is_local_refusal() => {
+                if !self.asks_with_account(client) {
+                    self.visitor.mark_bot_check();
+                }
                 self.gate.record_failure(client, &err.to_string(), true);
             }
             YouTubeError::Network(_)
@@ -2328,17 +2442,24 @@ impl EngineInner {
         Ok(self.cache_player(video_id, profile, player))
     }
 
+    fn put_client_last(&self, client: &str) {
+        self.media_refused_clients
+            .insert(client.to_string(), (), MEDIA_REFUSED_CLIENT_TTL);
+    }
+
     /// Stable: keeps the order within the refused and the other clients.
     fn put_refused_clients_last(&self, chain: &mut [ClientProfile]) {
         chain.sort_by_key(|p| self.media_refused_clients.get(&p.key).is_some());
     }
 
     /// Available runnable player clients for `video_id` in fallback order, or
-    /// an immediate `InvalidInput` / `RateLimited` error when none can be tried.
+    /// an immediate `AccountRequired` / `InvalidInput` / `RateLimited` error when
+    /// none can be tried.
     fn available_player_chain(
         &self,
         video_id: &str,
     ) -> Result<(Vec<ClientProfile>, usize), YouTubeError> {
+        self.check_account()?;
         let chain = self.runnable_player_chain();
         if chain.is_empty() {
             return Err(YouTubeError::InvalidInput(
@@ -2393,7 +2514,7 @@ mod tests {
     fn offline_engine() -> YouTubeEngine {
         YouTubeEngine::new(YouTubeEngineConfig {
             jsc_mode: JscMode::Off,
-            ..Default::default()
+            ..YouTubeEngineConfig::anonymous()
         })
         .expect("engine builds without network")
     }
@@ -2735,6 +2856,7 @@ mod tests {
             let reply = HttpReply {
                 status,
                 body: body.to_string().into(),
+                ..Default::default()
             };
             Box::pin(async move {
                 // Like a network, never answers before everybody else had a turn.
@@ -2854,7 +2976,7 @@ mod tests {
                 jsc_mode: JscMode::Off,
                 innertube_rps: 100.0,
                 background_rps: 100.0,
-                ..Default::default()
+                ..YouTubeEngineConfig::anonymous()
             },
             base.clone(),
             base,
@@ -3101,7 +3223,7 @@ mod tests {
                 jsc_mode: JscMode::Off,
                 innertube_rps: 100.0,
                 background_rps: 100.0,
-                ..Default::default()
+                ..YouTubeEngineConfig::anonymous()
             },
             yt_base,
             music_base,
@@ -3644,7 +3766,7 @@ mod tests {
                 jsc_mode: JscMode::Off,
                 innertube_rps: 100.0,
                 background_rps: 100.0,
-                ..Default::default()
+                ..YouTubeEngineConfig::anonymous()
             },
             yt_base,
             music_base,
@@ -3749,7 +3871,7 @@ mod tests {
                 jsc_mode: JscMode::Off,
                 innertube_rps: 100.0,
                 background_rps: 100.0,
-                ..YouTubeEngineConfig::default()
+                ..YouTubeEngineConfig::anonymous()
             },
             yt_base,
             music_base,

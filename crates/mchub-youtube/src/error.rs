@@ -23,6 +23,10 @@ pub enum YouTubeError {
     /// HTTP 429 or a local politeness/circuit-breaker refusal.
     #[error("rate limited: {0}")]
     RateLimited(String),
+    /// Videos are only asked for with the instance's YouTube account, and there is none or
+    /// YouTube no longer accepts it.
+    #[error("youtube account needed: {0}")]
+    AccountRequired(String),
     /// Transport error, timeout, or unexpected upstream HTTP status.
     #[error("network error: {0}")]
     Network(String),
@@ -52,6 +56,7 @@ impl YouTubeError {
             Self::Playability { .. } => "playability",
             Self::BotCheck(_) => "bot_check",
             Self::RateLimited(_) => "rate_limited",
+            Self::AccountRequired(_) => "account_required",
             Self::Network(_) => "network",
             Self::InvalidUpstreamUrl(_) => "invalid_upstream_url",
             Self::JscFailed(_) => "jsc_failed",
@@ -75,7 +80,7 @@ impl YouTubeError {
             Self::NotFound(_) => 404,
             Self::Playability { .. } if self.is_client_refusal() => 503,
             Self::Playability { .. } => 451,
-            Self::BotCheck(_) | Self::RateLimited(_) => 503,
+            Self::BotCheck(_) | Self::RateLimited(_) | Self::AccountRequired(_) => 503,
             Self::Network(_) | Self::InvalidUpstreamUrl(_) | Self::Parse(_) => 502,
             Self::JscFailed(_) | Self::PotUnavailable(_) | Self::NoPlayableFormats => 502,
         }
@@ -88,10 +93,10 @@ impl YouTubeError {
     }
 
     /// True when retrying with another InnerTube client cannot help
-    /// (bad input, removed/private video, premiere not started yet).
+    /// (bad input, removed/private video, premiere not started yet, no account to ask with).
     pub fn is_definitive(&self) -> bool {
         match self {
-            Self::InvalidInput(_) | Self::NotFound(_) => true,
+            Self::InvalidInput(_) | Self::NotFound(_) | Self::AccountRequired(_) => true,
             _ => self.is_live_offline(),
         }
     }
@@ -113,6 +118,7 @@ impl YouTubeError {
     pub(crate) fn severity_rank(&self) -> u8 {
         match self {
             Self::InvalidInput(_) => 100,
+            Self::AccountRequired(_) => 95,
             Self::NotFound(_) => 90,
             Self::Playability { .. } if self.is_client_refusal() => 5,
             Self::Playability { .. } => 80,
@@ -185,6 +191,9 @@ mod tests {
         assert!(YouTubeError::RateLimited("x".into()).is_bot_or_rate_limit());
         assert!(!YouTubeError::Network("x".into()).is_bot_or_rate_limit());
         assert!(YouTubeError::NotFound("x".into()).is_definitive());
+        let signed_out = YouTubeError::AccountRequired("x".into());
+        assert!(signed_out.is_definitive() && !signed_out.is_bot_or_rate_limit());
+        assert_eq!(signed_out.http_status_hint(), 503);
         assert!(YouTubeError::Playability {
             status: "LIVE_STREAM_OFFLINE".into(),
             reason: "Premieres soon".into()

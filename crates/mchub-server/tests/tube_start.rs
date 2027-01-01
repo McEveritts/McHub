@@ -55,6 +55,7 @@ impl Transport for FakeYouTube {
             Ok(HttpReply {
                 status: 200,
                 body: answer.into(),
+                ..Default::default()
             })
         })
     }
@@ -201,7 +202,7 @@ async fn spawn_server(community_answers: bool) -> TestServer {
     let youtube = Arc::new(FakeYouTube::default());
     let engine_config = YouTubeEngineConfig {
         jsc_mode: JscMode::Off,
-        ..Default::default()
+        ..YouTubeEngineConfig::anonymous()
     };
     let engine = YouTubeEngine::with_transport(engine_config, youtube.clone()).unwrap();
     let now = chrono::Utc::now();
