@@ -774,6 +774,9 @@ pub struct TubeService {
     pub keeper: TubeAccountKeeper,
     /// Wakes `tube::upkeep` as soon as YouTube signs the shared account out.
     pub signed_out_notify: Arc<tokio::sync::Notify>,
+    /// Opaque fingerprint of the dead session already alerted, preventing repeated alerts on
+    /// subsequent 10-minute upkeep ticks once the outbox row is delivered.
+    pub last_signed_out_alert_fp: Mutex<Option<String>>,
     pub sponsorblock: SponsorBlockClient,
     pub branding: BrandingClient,
     pub extras: ExtrasFlights,
@@ -956,6 +959,7 @@ impl TubeService {
             youtube_account,
             keeper: TubeAccountKeeper::new(tube_cfg.account_keeper_socket.clone()),
             signed_out_notify,
+            last_signed_out_alert_fp: Mutex::new(None),
             sponsorblock: SponsorBlockClient::from_config(http.clone(), tube_cfg),
             branding: BrandingClient::from_config(http, tube_cfg, crypto.clone()),
             extras: ExtrasFlights::default(),

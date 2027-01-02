@@ -1,3 +1,9 @@
+---
+name: Bug
+about: Something does not work
+labels: [bug]
+---
+
 ## Summary
 <!-- Concise description of the bug -->
 
@@ -12,5 +18,3 @@
 ## Environment / Logs
 ```text
 ```
-
-/label ~bug

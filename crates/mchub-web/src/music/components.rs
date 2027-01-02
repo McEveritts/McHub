@@ -1236,12 +1236,24 @@ pub(crate) fn MenuSheetPortal(
             }
         }));
         if let Some(doc) = win.document().filter(|_| !is_menu_sheet_viewport()) {
+            // Scroll events arrive a frame late, so one from before the menu opened can still come.
+            // Only a scroll that moved the button away from the menu closes it.
+            let button_spot = move || {
+                trigger_ref.try_get_untracked().flatten().map(|btn| {
+                    let rect = btn.get_bounding_client_rect();
+                    (rect.left(), rect.top())
+                })
+            };
+            let opened_at = button_spot();
             listeners.push(EventListener::new_with_options(
                 &doc,
                 "scroll",
                 EventListenerOptions::run_in_capture_phase(),
                 move |ev| {
-                    if !event_within(ev, ".mu-track-menu") {
+                    let stayed = opened_at.zip(button_spot()).is_some_and(|(then, now)| {
+                        (then.0 - now.0).abs() < 1.0 && (then.1 - now.1).abs() < 1.0
+                    });
+                    if !stayed && !event_within(ev, ".mu-track-menu") {
                         on_close.run(());
                     }
                 },

@@ -6,7 +6,7 @@
 
 ## Testing
 - [ ] Local checks pass
-- [ ] GitLab CI pipeline is green
+- [ ] Gitea Actions run is green
 
 ## Checklist
 - [ ] No secrets, tokens, or private hostnames/paths added

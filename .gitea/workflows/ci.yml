@@ -1,0 +1,164 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, nightly]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read # scripts/ci_reuse.py looks for earlier runs
+
+# A newer push cancels the checks of an older one.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # stops when any command in a pipe fails
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTC_WRAPPER: sccache
+
+# On a busy runner the long jobs can take more than an hour. Ending them there throws the work away and
+# starts it again, so they get two.
+jobs:
+  lint-and-test:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 120
+    steps:
+      - &checkout_with_history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Gitea lists a pull request's run under its newest commit, so that is the one to test, and not
+          # the merge with the target branch that Gitea offers. The next step relies on it.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 20 # the next step compares this commit with the ones before it
+      # Ends the work of a long job when Gitea's records show that the same job already passed on the same
+      # files, for example in the pull request that was just merged: every later step asks for its answer.
+      # Any other outcome, including an error in the script, runs the job. "Run workflow" always runs it all.
+      - &skip_if_already_passed
+        id: earlier
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          status=0
+          timeout 45 python3 scripts/ci_reuse.py "$GITHUB_JOB" || status=$?
+          if [ "$status" -eq 42 ]; then echo "already_passed=true" >> "$GITHUB_OUTPUT"; fi
+      - name: Self-tests
+        if: steps.earlier.outputs.already_passed != 'true'
+        run: |
+          python3 scripts/ci_reuse.py --self-test
+          python3 scripts/lean.py --self-test
+      - name: Format and Clippy
+        if: steps.earlier.outputs.already_passed != 'true'
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        if: steps.earlier.outputs.already_passed != 'true'
+        run: |
+          scripts/build_pot_helper.sh target/pot-provider
+          MCHUB_TEST_POT_HELPER_DIR="${GITHUB_WORKSPACE}/target/pot-provider" cargo test --locked
+      # `cargo test` above also ran the design contract (crate mchub-design). The switch is explained
+      # in wasm-and-dist, which builds the web app without it.
+      - name: Tests of the web app
+        if: steps.earlier.outputs.already_passed != 'true'
+        run: RUSTFLAGS="--cfg erase_components" cargo test --locked -p mchub-web --lib
+
+  wasm-and-dist:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 120
+    steps:
+      - *checkout_with_history
+      - *skip_if_already_passed
+      - name: Self-tests
+        if: steps.earlier.outputs.already_passed != 'true'
+        run: |
+          python3 scripts/check_wasm_size.py --self-test
+          python3 scripts/ci/nightly_tag.py --self-test
+          python3 scripts/web_dist.py --self-test
+          python3 scripts/finalize_dist.py --self-test
+          # Fails when a check in this file is no step of scripts/gate.py. This job reads every file that
+          # it looks at; lint-and-test would skip it after a change in e2e/.
+          python3 scripts/gate.py --self-test table
+          python3 .claude/hooks/endless_wait.py --self-test
+      # No separate `cargo check`: Clippy reports the same errors, and Trunk compiles the app again.
+      # `erase_components` makes Leptos use simpler view types, which halves the work of this step. It
+      # can hide a mismatch between view types, so Trunk has to build without it, as it does below.
+      - name: Clippy for the browser
+        if: steps.earlier.outputs.already_passed != 'true'
+        run: RUSTFLAGS="--cfg erase_components" cargo clippy --locked -p mchub-web --target wasm32-unknown-unknown --all-targets -- -D warnings
+      - name: Build the web app
+        if: steps.earlier.outputs.already_passed != 'true'
+        run: |
+          trunk build --release
+          test -f dist/index.html
+          python3 scripts/check_wasm_size.py
+      # scripts/web_dist.py takes this as the result of "trunk build --release".
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.earlier.outputs.already_passed != 'true'
+        with:
+          name: mchub-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The two audits take seconds and need nothing from the other jobs, so they do not wait for them.
+  # They always run: new advisories appear without any change here.
+  cargo-deny:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo deny check advisories bans licenses sources
+
+  security-audit:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo audit
+
+  # Opens the built app in a real browser against a demo-mode server. See e2e/README.md.
+  browser-smoke:
+    needs: [wasm-and-dist]
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 120
+    steps:
+      - *checkout_with_history
+      - *skip_if_already_passed
+      # A wasm-and-dist that stopped early leaves no app. This job then normally stops early too, but
+      # not when Gitea fails to answer it. Then the download fails, and this job builds the app itself.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: steps.earlier.outputs.already_passed != 'true'
+        continue-on-error: true
+        with:
+          name: mchub-dist
+          path: dist/
+      - name: Build the server
+        if: steps.earlier.outputs.already_passed != 'true'
+        run: |
+          # Also here, because lint-and-test skips when only the browser tests changed.
+          python3 scripts/ci_reuse.py --self-test
+          test -f dist/index.html || trunk build --release
+          cargo build --locked -p mchub-server
+      # Jobs share one machine, so runs that overlap need ports of their own.
+      - name: Browser tests
+        if: steps.earlier.outputs.already_passed != 'true'
+        working-directory: e2e
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          MCHUB_E2E_PORT=$((28620 + GITHUB_RUN_ID % 80)) npx playwright test
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: mchub-browser-smoke
+          path: e2e/test-results/
+          if-no-files-found: ignore
+          retention-days: 7

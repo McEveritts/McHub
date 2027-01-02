@@ -1,0 +1,31 @@
+name: Nightly tag
+
+# Every nightly gets its version here. The mirror copies the tag to GitHub, where
+# .github/workflows/release.yml waits for it, then builds and publishes it.
+on:
+  push:
+    branches: [main, nightly]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# One at a time, and never cancelled.
+concurrency:
+  group: nightly-tag
+  cancel-in-progress: false
+
+jobs:
+  nightly-tag:
+    if: github.event_name == 'push' || github.ref_name == 'nightly'
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # a push to main compares its history with nightly
+          persist-credentials: false
+      - env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          python3 scripts/ci/nightly_tag.py || { sleep 10; python3 scripts/ci/nightly_tag.py; }
