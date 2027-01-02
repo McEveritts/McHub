@@ -23,6 +23,8 @@ const REPLACE_ID: &str = "ops-tube-account-replace";
 const REMOVE_ID: &str = "ops-tube-account-remove";
 const CONFIRM_ID: &str = "ops-tube-account-confirm";
 const KEEPER_ID: &str = "ops-tube-account-keeper";
+const KEEPER_CONFIRM_ID: &str = "ops-tube-account-keeper-confirm";
+const KEEPER_ERROR_ID: &str = "ops-tube-account-keeper-error";
 
 fn focus_soon(id: &'static str) {
     spawn_local(async move {
@@ -136,16 +138,20 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
     let cookies = RwSignal::new(String::new());
     let replacing = RwSignal::new(false);
     let confirming = RwSignal::new(false);
+    let confirming_keeper = RwSignal::new(false);
     let signing_in = RwSignal::new(false);
     let using_keeper = RwSignal::new(false);
     let removing = RwSignal::new(false);
     let error = RwSignal::new(None::<String>);
+    let keeper_action_error = RwSignal::new(None::<String>);
     let busy = Memo::new(move |_| signing_in.get() || using_keeper.get() || removing.get());
     let form_shown = Memo::new(move |_| needed.get() || replacing.get());
 
     let close_form = move || {
         cookies.set(String::new());
         error.set(None);
+        keeper_action_error.set(None);
+        confirming_keeper.set(false);
         replacing.set(false);
         focus_soon(REPLACE_ID);
     };
@@ -162,7 +168,9 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
             return;
         }
         error.set(None);
+        keeper_action_error.set(None);
         confirming.set(false);
+        confirming_keeper.set(false);
         signing_in.set(true);
         spawn_local(async move {
             let request = TubeAccountRequest { cookies: pasted };
@@ -213,7 +221,9 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
             return;
         }
         error.set(None);
+        keeper_action_error.set(None);
         confirming.set(false);
+        confirming_keeper.set(false);
         using_keeper.set(true);
         spawn_local(async move {
             let res: Result<TubeAdminHealthResponse, ApiErr> =
@@ -228,7 +238,8 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
                     focus_soon(REPLACE_ID);
                 }
                 Err(err) => {
-                    let _ = error.try_set(Some(err.message));
+                    let _ = keeper_action_error.try_set(Some(err.message));
+                    focus_soon(KEEPER_ID);
                 }
             }
         });
@@ -292,9 +303,15 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
                             id=KEEPER_ID
                             type="button"
                             class="af-v2-btn af-v2-btn--sm"
+                            aria-expanded=move || confirming_keeper.get().to_string()
                             aria-busy=move || using_keeper.get().to_string()
                             disabled=move || busy.get()
-                            on:click=move |_| use_keeper()
+                            on:click=move |_| {
+                                confirming.set(false);
+                                keeper_action_error.set(None);
+                                confirming_keeper.set(true);
+                                focus_soon(KEEPER_CONFIRM_ID);
+                            }
                         >
                             <Icon name=IconName::ShieldCheck class="af-icon--sm" />
                             <span>{move || if using_keeper.get() { "Reading keeper…" } else { "Use keeper's account" }}</span>
@@ -308,7 +325,9 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
                             disabled=move || busy.get()
                             on:click=move |_| {
                                 confirming.set(false);
+                                confirming_keeper.set(false);
                                 error.set(None);
+                                keeper_action_error.set(None);
                                 replacing.set(true);
                                 focus_soon(COOKIES_ID);
                             }
@@ -326,6 +345,7 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
                         aria-expanded=move || confirming.get().to_string()
                         disabled=move || busy.get()
                         on:click=move |_| {
+                            confirming_keeper.set(false);
                             confirming.set(true);
                             focus_soon(CONFIRM_ID);
                         }
@@ -368,6 +388,42 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
                             on:click=move |_| remove()
                         >
                             {move || if removing.get() { "Removing…" } else { "Remove account" }}
+                        </button>
+                    </div>
+                </div>
+            }
+        })
+    };
+
+    let keeper_confirmation = move || {
+        confirming_keeper.get().then(|| {
+            view! {
+                <div class="mh-admin-chan-confirm" role="alert">
+                    <span class="mh-admin-chan-confirm-copy">
+                        "Replace the current YouTube account with the one signed in to the keeper browser?"
+                    </span>
+                    <div class="mh-admin-chan-confirm-btns">
+                        <button
+                            type="button"
+                            class="af-v2-btn af-v2-btn--sm"
+                            data-variant="ghost"
+                            disabled=move || busy.get()
+                            on:click=move |_| {
+                                confirming_keeper.set(false);
+                                focus_soon(KEEPER_ID);
+                            }
+                        >
+                            "Cancel"
+                        </button>
+                        <button
+                            id=KEEPER_CONFIRM_ID
+                            type="button"
+                            class="af-v2-btn-primary af-v2-btn-primary--sm"
+                            aria-busy=move || using_keeper.get().to_string()
+                            disabled=move || busy.get()
+                            on:click=move |_| use_keeper()
+                        >
+                            {move || if using_keeper.get() { "Reading keeper…" } else { "Use keeper's account" }}
                         </button>
                     </div>
                 </div>
@@ -465,12 +521,16 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
                         {actions}
                     </div>
                     {confirmation}
+                    {keeper_confirmation}
                     {move || state.get().and_then(problem).map(|(title, body)| view! {
                         <Callout tone="bad" title=title body=body />
                     })}
                     {form}
                     {move || error.get().map(|message| view! {
                         <p id=ERROR_ID class="af-v2-hint mh-field-error" role="alert">{message}</p>
+                    })}
+                    {move || keeper_action_error.get().map(|message| view! {
+                        <p id=KEEPER_ERROR_ID class="af-v2-hint mh-field-error" role="alert">{message}</p>
                     })}
                     {move || (!form_shown.get()).then(|| view! {
                         <p class="af-v2-hint">

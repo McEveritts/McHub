@@ -218,6 +218,14 @@ impl AccountCookies {
     }
 }
 
+/// Opaque SHA-256 fingerprint of the sign-in cookies in a cookie header or `cookies.txt`
+/// (never reveals raw values), returning `None` if `raw` does not parse as sign-in cookies.
+pub fn cookie_fingerprint(raw: &str) -> Option<String> {
+    AccountCookies::parse(raw)
+        .ok()
+        .map(|cookies| cookies.login_fingerprint())
+}
+
 fn is_sign_in_cookie(name: &str) -> bool {
     name == LOGIN_COOKIE || AUTH_SCHEMES.iter().any(|(_, names)| names.contains(&name))
 }
@@ -726,7 +734,10 @@ impl AccountManager {
             };
             match opened {
                 Ok((session, set_cookies)) => {
-                    worth_saving = account.cookies.apply(&set_cookies, Utc::now()).worth_saving;
+                    let learned_uid = session.user_session_id.is_some()
+                        && account.user_session_id != session.user_session_id;
+                    worth_saving =
+                        account.cookies.apply(&set_cookies, Utc::now()).worth_saving || learned_uid;
                     account.start(session);
                     Ok(())
                 }
@@ -774,13 +785,15 @@ impl AccountManager {
         Ok(())
     }
 
-    /// Refreshes an existing account's cookies without ever signing in a missing account,
-    /// switching to a different Google account, or resurrecting an account removed mid-refresh.
+    /// Refreshes an existing signed-out account's cookies without ever signing in a missing
+    /// account, switching to a different Google account, or overwriting an account that an admin
+    /// replaced or removed while the keeper was running.
     pub(crate) async fn refresh(
         &self,
         transport: &dyn Transport,
         user_agent: &str,
         mut cookies: AccountCookies,
+        expected_fingerprint: &str,
     ) -> Result<AccountRefreshOutcome, YouTubeError> {
         let _checking = self.checking.lock().await;
         let (generation, added_at, expected_uid, same_sapisid) = {
@@ -788,6 +801,11 @@ impl AccountManager {
             let Some(account) = &state.account else {
                 return Ok(AccountRefreshOutcome::NoAccount);
             };
+            if account.signed_out_at.is_none()
+                || account.cookies.login_fingerprint() != expected_fingerprint
+            {
+                return Ok(AccountRefreshOutcome::ChangedMeanwhile);
+            }
             let same_sapisid = account.cookies.same_sign_in(&cookies);
             if !same_sapisid && account.user_session_id.is_none() {
                 return Ok(AccountRefreshOutcome::OtherSignIn);
@@ -813,6 +831,14 @@ impl AccountManager {
         {
             let mut state = self.write();
             if state.generation != generation {
+                return Ok(AccountRefreshOutcome::ChangedMeanwhile);
+            }
+            let Some(current) = &state.account else {
+                return Ok(AccountRefreshOutcome::ChangedMeanwhile);
+            };
+            if current.signed_out_at.is_none()
+                || current.cookies.login_fingerprint() != expected_fingerprint
+            {
                 return Ok(AccountRefreshOutcome::ChangedMeanwhile);
             }
             let uid = session.user_session_id.clone().or(expected_uid);
@@ -1020,7 +1046,7 @@ pub(crate) mod tests {
         StoredAccount {
             cookies: cookies.into(),
             added_at: "2027-01-01T00:00:00Z".parse().unwrap(),
-            user_session_id: None,
+            user_session_id: Some("1234".into()),
         }
     }
 
@@ -1428,26 +1454,68 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn refresh_never_signs_in_missing_switches_accounts_or_resurrects_removed() {
+        // 0. Legacy restored account with no user_session_id persists once it learns it.
+        let legacy_changes = Arc::new(AtomicUsize::new(0));
+        let legacy = AccountManager::default();
+        legacy
+            .restore(&StoredAccount {
+                cookies: COOKIES.into(),
+                added_at: "2027-01-01T00:00:00Z".parse().unwrap(),
+                user_session_id: None,
+            })
+            .unwrap();
+        let lc = Arc::clone(&legacy_changes);
+        legacy.set_change_callback(Arc::new(move || {
+            lc.fetch_add(1, Ordering::Relaxed);
+        }));
+        legacy
+            .ready(&Pages::new([page(home_page(true))]), "ua")
+            .await
+            .unwrap();
+        assert_eq!(legacy_changes.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            legacy.stored().unwrap().user_session_id.as_deref(),
+            Some("1234")
+        );
+
         // 1. Missing account: never contacts YouTube.
         let empty = AccountManager::default();
         let pages = Pages::new([page(home_page(true))]);
         let fresh = AccountCookies::parse(COOKIES).unwrap();
+        let fp = fresh.login_fingerprint();
         assert_eq!(
-            empty.refresh(&pages, "ua", fresh.clone()).await.unwrap(),
+            empty
+                .refresh(&pages, "ua", fresh.clone(), &fp)
+                .await
+                .unwrap(),
             AccountRefreshOutcome::NoAccount
         );
         assert_eq!(pages.count(), 0);
         assert_eq!(empty.status().state, TubeAccountState::Missing);
 
-        // 2. Same SAPISID refreshes in place and preserves added_at.
+        // 2. Same SAPISID refreshes a signed-out account in place and preserves added_at.
         let manager = restored();
         let original_added = manager.stored().unwrap().added_at;
         let used = manager
             .ready(&Pages::new([page(home_page(true))]), "ua")
             .await
             .unwrap();
+        // While still SignedIn, refresh returns ChangedMeanwhile (no accidental overwrite).
+        assert_eq!(
+            manager
+                .refresh(
+                    &Pages::new([page(home_page(true))]),
+                    "ua",
+                    fresh.clone(),
+                    &fp,
+                )
+                .await
+                .unwrap(),
+            AccountRefreshOutcome::ChangedMeanwhile
+        );
         manager.refused(&used);
         assert_eq!(manager.status().state, TubeAccountState::SignedOut);
+        let dead_fp = manager.signed_out_fingerprint().unwrap();
 
         let rotated = AccountCookies::parse(
             "SAPISID=sapi/one; __Secure-3PAPISID=sapi/three; LOGIN_INFO=AFmmF2s:NEW; SIDCC=new",
@@ -1455,7 +1523,12 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(
             manager
-                .refresh(&Pages::new([page(home_page(true))]), "ua", rotated)
+                .refresh(
+                    &Pages::new([page(home_page(true))]),
+                    "ua",
+                    rotated,
+                    &dead_fp,
+                )
                 .await
                 .unwrap(),
             AccountRefreshOutcome::Done
@@ -1465,11 +1538,22 @@ pub(crate) mod tests {
         assert!(manager.stored().unwrap().cookies.contains("AFmmF2s:NEW"));
 
         // 3. Different SAPISID but matching USER_SESSION_ID (e.g. passive_signin rotation) succeeds.
+        let used2 = manager
+            .ready(&Pages::new([page(home_page(true))]), "ua")
+            .await
+            .unwrap();
+        manager.refused(&used2);
+        let dead_fp2 = manager.signed_out_fingerprint().unwrap();
         let rotated_sapisid =
             AccountCookies::parse("SAPISID=sapi/rotated; LOGIN_INFO=AFmmF2s:PASSIVE").unwrap();
         assert_eq!(
             manager
-                .refresh(&Pages::new([page(home_page(true))]), "ua", rotated_sapisid)
+                .refresh(
+                    &Pages::new([page(home_page(true))]),
+                    "ua",
+                    rotated_sapisid,
+                    &dead_fp2,
+                )
                 .await
                 .unwrap(),
             AccountRefreshOutcome::Done
@@ -1481,13 +1565,24 @@ pub(crate) mod tests {
             .contains("AFmmF2s:PASSIVE"));
 
         // 4. Different Google account (different SAPISID and different USER_SESSION_ID) is rejected.
+        let used3 = manager
+            .ready(&Pages::new([page(home_page(true))]), "ua")
+            .await
+            .unwrap();
+        manager.refused(&used3);
+        let dead_fp3 = manager.signed_out_fingerprint().unwrap();
         let other_page =
             home_page(false).replace(r#""USER_SESSION_ID":"1234""#, r#""USER_SESSION_ID":"9999""#);
         let other_cookies =
             AccountCookies::parse("SAPISID=sapi/someone-else; LOGIN_INFO=AFmmF2s:OTHER").unwrap();
         assert_eq!(
             manager
-                .refresh(&Pages::new([page(other_page)]), "ua", other_cookies)
+                .refresh(
+                    &Pages::new([page(other_page)]),
+                    "ua",
+                    other_cookies,
+                    &dead_fp3,
+                )
                 .await
                 .unwrap(),
             AccountRefreshOutcome::OtherSignIn
@@ -1514,12 +1609,21 @@ pub(crate) mod tests {
             }
         }
         let shared = Arc::new(restored());
+        let u = shared
+            .ready(&Pages::new([page(home_page(true))]), "ua")
+            .await
+            .unwrap();
+        shared.refused(&u);
+        let shared_fp = shared.signed_out_fingerprint().unwrap();
         let transport = RemoveWhileChecking {
             manager: Arc::clone(&shared),
             body: home_page(true),
         };
         assert_eq!(
-            shared.refresh(&transport, "ua", fresh).await.unwrap(),
+            shared
+                .refresh(&transport, "ua", fresh, &shared_fp)
+                .await
+                .unwrap(),
             AccountRefreshOutcome::ChangedMeanwhile
         );
         assert_eq!(shared.status().state, TubeAccountState::Missing);

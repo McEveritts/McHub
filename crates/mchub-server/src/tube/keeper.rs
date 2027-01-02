@@ -5,10 +5,12 @@
 //! - While `account.state == Missing`, McHub never contacts the keeper automatically. An admin
 //!   must explicitly click "Use keeper's account" (`POST /api/hub/admin/tube/account/keeper`),
 //!   which issues `read` (reading the closed profile without starting a browser).
-//! - When YouTube signs out an existing account (`SignedOut`), upkeep tries at most one recovery
-//!   per dead-session fingerprint: `read` + `refresh()`, and only if YouTube refuses those cookies,
-//!   one `renew` + `refresh()`. If recovery fails or the keeper holds another account, upkeep
-//!   stops and alerts admins.
+//! - When YouTube signs out an existing account (`SignedOut`), upkeep tries `read` + `refresh()`
+//!   first, and at most one `renew` browser visit per outage. Temporary `read` errors (busy login
+//!   window, unreachable socket, transient YouTube 429/5xx) do not permanently burn the `renew`
+//!   allowance so later upkeep ticks can retry `read` cleanly without launching a browser.
+//! - Every error/refresh re-verifies that the same dead session is still signed out, so a
+//!   concurrent admin sign-in or removal is never overwritten or contradicted.
 
 use crate::error::{ApiError, ApiResult};
 use crate::tube::youtube_account::YouTubeAccountStore;
@@ -22,6 +24,7 @@ use std::time::Duration;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const RENEW_TIMEOUT: Duration = Duration::from_secs(90);
+const RENEW_RETRY_DELAY: Duration = Duration::from_millis(250);
 const MAX_RESPONSE_BYTES: usize = MAX_COOKIE_TEXT + 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,10 +123,24 @@ pub enum KeeperRecoveryOutcome {
     Failed(String),
 }
 
+#[derive(Default)]
+struct AttemptState {
+    /// Dead-session fingerprint that already received a definitive non-recoverable answer
+    /// (`OtherSignIn`, `NoProfile`, or failed `renew`) and must stop retrying until an admin acts.
+    blocked_for: Option<String>,
+    /// Dead-session fingerprint for which a `renew` browser visit was already performed (caps
+    /// browser launches to at most one per outage).
+    renew_used_for: Option<String>,
+    /// Fingerprint of the session most recently installed by a `read` recovery; if that same
+    /// session immediately signs out again (e.g. home page accepted it but `/player` refused it),
+    /// the next pass escalates to at most one `renew` instead of looping on `read`.
+    last_read_recovered_fp: Option<String>,
+}
+
 pub struct TubeAccountKeeper {
     socket: Option<PathBuf>,
     io_lock: tokio::sync::Mutex<()>,
-    attempted_fingerprint: Mutex<Option<String>>,
+    attempts: Mutex<AttemptState>,
     last_error: RwLock<Option<String>>,
 }
 
@@ -135,12 +152,20 @@ impl fmt::Debug for TubeAccountKeeper {
     }
 }
 
+fn same_signed_out(engine: &YouTubeEngine, fingerprint: &str) -> bool {
+    engine
+        .account()
+        .and_then(|a| a.signed_out_fingerprint())
+        .as_deref()
+        == Some(fingerprint)
+}
+
 impl TubeAccountKeeper {
     pub fn new(socket: Option<PathBuf>) -> Self {
         Self {
             socket,
             io_lock: tokio::sync::Mutex::new(()),
-            attempted_fingerprint: Mutex::new(None),
+            attempts: Mutex::new(AttemptState::default()),
             last_error: RwLock::new(None),
         }
     }
@@ -163,18 +188,24 @@ impl TubeAccountKeeper {
     /// Clears recorded attempt and error state after an admin manually signs in, adopts the
     /// keeper's account, or removes the account.
     pub fn clear_state(&self) {
-        *self
-            .attempted_fingerprint
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.attempts.lock().unwrap_or_else(|e| e.into_inner()) = AttemptState::default();
         self.set_error(None);
     }
 
+    fn fail_if_unchanged(&self, engine: &YouTubeEngine, fingerprint: &str, msg: String) -> KeeperRecoveryOutcome {
+        if !same_signed_out(engine, fingerprint) {
+            return KeeperRecoveryOutcome::Aborted;
+        }
+        self.set_error(Some(msg.clone()));
+        KeeperRecoveryOutcome::Failed(msg)
+    }
+
     /// Explicitly adopts the keeper's currently saved browser cookies (`read` only — never starts
-    /// a browser) when an admin clicks "Use keeper's account".
+    /// a browser) when an admin clicks "Use keeper's account". Fails fast with 409 if a
+    /// background refresh is already talking to the keeper.
     pub async fn adopt_account(&self, engine: &YouTubeEngine) -> ApiResult<()> {
         let cookies = self
-            .ask(KeeperCommand::Read)
+            .ask_nonblocking(KeeperCommand::Read)
             .await
             .map_err(|err| err.into_api_error())?;
         match engine.sign_in(&cookies).await {
@@ -196,8 +227,13 @@ impl TubeAccountKeeper {
         }
     }
 
-    /// Attempts at most one automatic recovery for a `SignedOut` account with `fingerprint`:
-    /// first `read` (no browser), and if YouTube refuses those cookies, one `renew`.
+    /// Attempts recovery for a `SignedOut` account with `fingerprint`:
+    /// - First `read` (no browser) unless this exact session was just recovered via `read` and
+    ///   immediately signed out again.
+    /// - Only if `read` cookies are refused/signed out and `renew` has not yet been used for this
+    ///   outage, runs at most one `renew` browser visit.
+    /// - Temporary `read` errors (busy window, unreachable socket, transient YouTube error)
+    ///   report `Failed` without permanently burning `renew`, so later ticks retry `read` only.
     pub async fn try_recover_signed_out(
         &self,
         engine: &YouTubeEngine,
@@ -207,77 +243,138 @@ impl TubeAccountKeeper {
         if self.socket.is_none() {
             return KeeperRecoveryOutcome::NotConfigured;
         }
-        {
-            let mut attempted = self
-                .attempted_fingerprint
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if attempted.as_deref() == Some(fingerprint) {
+        let (skip_read_loop, renew_already_used) = {
+            let guard = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.blocked_for.as_deref() == Some(fingerprint) {
                 return KeeperRecoveryOutcome::AlreadyAttempted;
             }
-            *attempted = Some(fingerprint.to_string());
-        }
+            (
+                guard.last_read_recovered_fp.as_deref() == Some(fingerprint),
+                guard.renew_used_for.as_deref() == Some(fingerprint),
+            )
+        };
 
         // Step 1: try reading the closed profile without starting Chromium.
-        match self.ask(KeeperCommand::Read).await {
-            Ok(cookies) => match engine.refresh_account(&cookies).await {
-                Ok(AccountRefreshOutcome::Done) => {
-                    if let Err(err) = store.save_now(engine).await {
-                        tracing::warn!(error = %err, "Failed to persist refreshed YouTube account");
+        if !skip_read_loop {
+            match self.ask(KeeperCommand::Read).await {
+                Ok(cookies) => match engine.refresh_account(&cookies, fingerprint).await {
+                    Ok(AccountRefreshOutcome::Done) => {
+                        if let Err(err) = store.save_now(engine).await {
+                            tracing::warn!(error = %err, "Failed to persist refreshed YouTube account");
+                        }
+                        let new_fp = engine
+                            .account()
+                            .and_then(|a| a.stored())
+                            .and_then(|s| mchub_youtube::account::cookie_fingerprint(&s.cookies));
+                        {
+                            let mut guard =
+                                self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.blocked_for = None;
+                            guard.renew_used_for = None;
+                            guard.last_read_recovered_fp = new_fp;
+                        }
+                        self.set_error(None);
+                        tracing::info!("Refreshed McHub's YouTube account from the keeper profile");
+                        return KeeperRecoveryOutcome::Recovered;
                     }
-                    self.clear_state();
-                    tracing::info!("Refreshed McHub's YouTube account from the keeper profile");
-                    return KeeperRecoveryOutcome::Recovered;
+                    Ok(
+                        AccountRefreshOutcome::NoAccount
+                        | AccountRefreshOutcome::ChangedMeanwhile,
+                    ) => {
+                        return KeeperRecoveryOutcome::Aborted;
+                    }
+                    Ok(AccountRefreshOutcome::OtherSignIn) => {
+                        if !same_signed_out(engine, fingerprint) {
+                            return KeeperRecoveryOutcome::Aborted;
+                        }
+                        self.attempts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .blocked_for = Some(fingerprint.to_string());
+                        let msg = "The keeper browser is signed in to a different YouTube account. Open Admin Operations -> Pulse -> YouTube Engine and click Use keeper's account to switch.".to_string();
+                        return self.fail_if_unchanged(engine, fingerprint, msg);
+                    }
+                    Err(YouTubeError::AccountRequired(_)) => {
+                        // Stored profile cookies are also expired: fall through to one `renew`.
+                    }
+                    Err(err) => {
+                        // Transient verification error (network/429/5xx): keep `read` retryable.
+                        let msg = format!("Could not verify keeper cookies with YouTube: {err}");
+                        return self.fail_if_unchanged(engine, fingerprint, msg);
+                    }
+                },
+                Err(KeeperError::NoProfile(msg)) => {
+                    if !same_signed_out(engine, fingerprint) {
+                        return KeeperRecoveryOutcome::Aborted;
+                    }
+                    self.attempts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .blocked_for = Some(fingerprint.to_string());
+                    return self.fail_if_unchanged(engine, fingerprint, msg);
                 }
-                Ok(AccountRefreshOutcome::NoAccount | AccountRefreshOutcome::ChangedMeanwhile) => {
-                    return KeeperRecoveryOutcome::Aborted;
+                Err(err @ KeeperError::Busy(_) | err @ KeeperError::Unavailable(_)) => {
+                    // Temporary failure (open login window or stopped socket): do not burn renew.
+                    return self.fail_if_unchanged(engine, fingerprint, err.message().to_string());
                 }
-                Ok(AccountRefreshOutcome::OtherSignIn) => {
-                    let msg = "The keeper browser is signed in to a different YouTube account. Open Admin Operations -> Pulse -> YouTube Engine and click Use keeper's account to switch.".to_string();
-                    self.set_error(Some(msg.clone()));
-                    return KeeperRecoveryOutcome::Failed(msg);
+                Err(KeeperError::NotSignedIn(_)) => {
+                    // YouTube removed LOGIN_INFO from the profile: fall through to one `renew`.
                 }
-                Err(YouTubeError::AccountRequired(_)) => {
-                    // Stored profile cookies are also expired: fall through to one `renew`.
-                }
-                Err(err) => {
-                    let msg = format!("Could not verify keeper cookies with YouTube: {err}");
-                    self.set_error(Some(msg.clone()));
-                    return KeeperRecoveryOutcome::Failed(msg);
-                }
-            },
-            Err(
-                err @ KeeperError::Busy(_)
-                | err @ KeeperError::NoProfile(_)
-                | err @ KeeperError::Unavailable(_),
-            ) => {
-                let msg = err.message().to_string();
-                self.set_error(Some(msg.clone()));
-                return KeeperRecoveryOutcome::Failed(msg);
+                Err(KeeperError::Unconfigured) => return KeeperRecoveryOutcome::NotConfigured,
             }
-            Err(KeeperError::NotSignedIn(_)) => {
-                // If YouTube removed LOGIN_INFO from the profile, fall through to one `renew` so
-                // Google's passive_signin can restore YouTube if allowed by the keeper.
-            }
-            Err(KeeperError::Unconfigured) => return KeeperRecoveryOutcome::NotConfigured,
         }
 
-        // Step 2: run one bounded browser refresh cycle (`renew`) and verify with YouTube.
-        let cookies = match self.ask(KeeperCommand::Renew).await {
+        if renew_already_used {
+            self.attempts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .blocked_for = Some(fingerprint.to_string());
+            return KeeperRecoveryOutcome::AlreadyAttempted;
+        }
+        if !same_signed_out(engine, fingerprint) {
+            return KeeperRecoveryOutcome::Aborted;
+        }
+        {
+            let mut guard = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+            guard.renew_used_for = Some(fingerprint.to_string());
+        }
+
+        // Step 2: run one bounded browser refresh cycle (`renew`), retrying once on immediate
+        // socket reset/empty reply while a prior socket-activated worker finishes exiting.
+        let cookies = match self.ask_renew_with_retry().await {
             Ok(cookies) => cookies,
+            Err(err @ KeeperError::Busy(_) | err @ KeeperError::Unavailable(_)) => {
+                return self.fail_if_unchanged(engine, fingerprint, err.message().to_string());
+            }
             Err(err) => {
-                let msg = err.message().to_string();
-                self.set_error(Some(msg.clone()));
-                return KeeperRecoveryOutcome::Failed(msg);
+                if same_signed_out(engine, fingerprint) {
+                    self.attempts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .blocked_for = Some(fingerprint.to_string());
+                }
+                return self.fail_if_unchanged(engine, fingerprint, err.message().to_string());
             }
         };
 
-        match engine.refresh_account(&cookies).await {
+        match engine.refresh_account(&cookies, fingerprint).await {
             Ok(AccountRefreshOutcome::Done) => {
                 if let Err(err) = store.save_now(engine).await {
                     tracing::warn!(error = %err, "Failed to persist renewed YouTube account");
                 }
-                self.clear_state();
+                let new_fp = engine
+                    .account()
+                    .and_then(|a| a.stored())
+                    .and_then(|s| mchub_youtube::account::cookie_fingerprint(&s.cookies));
+                {
+                    let mut guard = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.blocked_for = None;
+                    guard.last_read_recovered_fp = None;
+                    // If the renewed cookies are identical to the dead ones or immediately sign
+                    // out again, prevent another browser launch loop on the same session.
+                    guard.renew_used_for = new_fp;
+                }
+                self.set_error(None);
                 tracing::info!("Renewed McHub's YouTube account via the keeper browser");
                 KeeperRecoveryOutcome::Recovered
             }
@@ -285,20 +382,39 @@ impl TubeAccountKeeper {
                 KeeperRecoveryOutcome::Aborted
             }
             Ok(AccountRefreshOutcome::OtherSignIn) => {
+                if same_signed_out(engine, fingerprint) {
+                    self.attempts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .blocked_for = Some(fingerprint.to_string());
+                }
                 let msg = "The keeper browser is signed in to a different YouTube account. Open Admin Operations -> Pulse -> YouTube Engine and click Use keeper's account to switch.".to_string();
-                self.set_error(Some(msg.clone()));
-                KeeperRecoveryOutcome::Failed(msg)
+                self.fail_if_unchanged(engine, fingerprint, msg)
             }
             Err(YouTubeError::AccountRequired(_)) => {
+                if same_signed_out(engine, fingerprint) {
+                    self.attempts
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .blocked_for = Some(fingerprint.to_string());
+                }
                 let msg = "YouTube still refused the account after refreshing the keeper browser. Sign in again manually on the host.".to_string();
-                self.set_error(Some(msg.clone()));
-                KeeperRecoveryOutcome::Failed(msg)
+                self.fail_if_unchanged(engine, fingerprint, msg)
             }
             Err(err) => {
                 let msg = format!("Could not verify renewed keeper cookies with YouTube: {err}");
-                self.set_error(Some(msg.clone()));
-                KeeperRecoveryOutcome::Failed(msg)
+                self.fail_if_unchanged(engine, fingerprint, msg)
             }
+        }
+    }
+
+    async fn ask_renew_with_retry(&self) -> Result<String, KeeperError> {
+        match self.ask(KeeperCommand::Renew).await {
+            Err(KeeperError::Unavailable(_)) => {
+                tokio::time::sleep(RENEW_RETRY_DELAY).await;
+                self.ask(KeeperCommand::Renew).await
+            }
+            other => other,
         }
     }
 
@@ -307,6 +423,18 @@ impl TubeAccountKeeper {
             return Err(KeeperError::Unconfigured);
         };
         let _guard = self.io_lock.lock().await;
+        self.ask_socket(path, cmd).await
+    }
+
+    async fn ask_nonblocking(&self, cmd: KeeperCommand) -> Result<String, KeeperError> {
+        let Some(path) = self.socket.as_deref() else {
+            return Err(KeeperError::Unconfigured);
+        };
+        let Ok(_guard) = self.io_lock.try_lock() else {
+            return Err(KeeperError::Busy(
+                "The YouTube cookie keeper is currently busy. Try again in a moment.".into(),
+            ));
+        };
         self.ask_socket(path, cmd).await
     }
 
@@ -411,6 +539,10 @@ mod tests {
         assert!(matches!(
             parse_keeper_reply(r#"{"ok":false,"code":"busy","message":"window open"}"#),
             Err(KeeperError::Busy(msg)) if msg == "window open"
+        ));
+        assert!(matches!(
+            parse_keeper_reply(r#"{"ok":false,"code":"no_profile","message":"run login"}"#),
+            Err(KeeperError::NoProfile(msg)) if msg == "run login"
         ));
         assert!(matches!(
             parse_keeper_reply(r#"{"ok":false,"code":"signed_out","message":"log in"}"#),

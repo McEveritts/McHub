@@ -253,19 +253,25 @@ impl InnerTubeApi {
             .await
     }
 
-    /// Refreshes an existing account's cookies without signing in a missing account or switching
-    /// to another account.
+    /// Refreshes an existing signed-out account's cookies without signing in a missing account,
+    /// switching accounts, or overwriting a concurrent admin change.
     pub async fn refresh_account(
         &self,
         metadata_profile: &ClientProfile,
         cookies: AccountCookies,
+        expected_fingerprint: &str,
     ) -> Result<crate::account::AccountRefreshOutcome, YouTubeError> {
         let Some(account) = &self.account else {
             return Ok(crate::account::AccountRefreshOutcome::NoAccount);
         };
         let _permit = self.permit(Lane::Foreground).await?;
         account
-            .refresh(&*self.transport, &metadata_profile.user_agent, cookies)
+            .refresh(
+                &*self.transport,
+                &metadata_profile.user_agent,
+                cookies,
+                expected_fingerprint,
+            )
             .await
     }
 

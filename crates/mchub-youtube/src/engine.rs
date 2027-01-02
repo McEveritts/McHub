@@ -863,17 +863,21 @@ impl YouTubeEngine {
         Ok(())
     }
 
-    /// Refreshes an existing account's cookies without signing in a missing account, switching
-    /// accounts, or resetting circuit breakers unnecessarily.
+    /// Refreshes an existing signed-out account's cookies without signing in a missing account,
+    /// switching accounts, overwriting a concurrent admin change, or resetting circuit breakers.
     pub async fn refresh_account(
         &self,
         cookies: &str,
+        expected_fingerprint: &str,
     ) -> Result<AccountRefreshOutcome, YouTubeError> {
         let inner = &self.inner;
         let cookies = AccountCookies::parse(cookies)?;
         let registry = inner.registry();
         let web = registry.metadata_profile()?;
-        let outcome = inner.api.refresh_account(web, cookies).await?;
+        let outcome = inner
+            .api
+            .refresh_account(web, cookies, expected_fingerprint)
+            .await?;
         if outcome == AccountRefreshOutcome::Done {
             inner.refusals.clear();
             inner.media_refused_clients.clear();
