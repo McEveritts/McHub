@@ -192,7 +192,12 @@ impl TubeAccountKeeper {
         self.set_error(None);
     }
 
-    fn fail_if_unchanged(&self, engine: &YouTubeEngine, fingerprint: &str, msg: String) -> KeeperRecoveryOutcome {
+    fn fail_if_unchanged(
+        &self,
+        engine: &YouTubeEngine,
+        fingerprint: &str,
+        msg: String,
+    ) -> KeeperRecoveryOutcome {
         if !same_signed_out(engine, fingerprint) {
             return KeeperRecoveryOutcome::Aborted;
         }
@@ -267,8 +272,7 @@ impl TubeAccountKeeper {
                             .and_then(|a| a.stored())
                             .and_then(|s| mchub_youtube::account::cookie_fingerprint(&s.cookies));
                         {
-                            let mut guard =
-                                self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut guard = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
                             guard.blocked_for = None;
                             guard.renew_used_for = None;
                             guard.last_read_recovered_fp = new_fp;
@@ -278,8 +282,7 @@ impl TubeAccountKeeper {
                         return KeeperRecoveryOutcome::Recovered;
                     }
                     Ok(
-                        AccountRefreshOutcome::NoAccount
-                        | AccountRefreshOutcome::ChangedMeanwhile,
+                        AccountRefreshOutcome::NoAccount | AccountRefreshOutcome::ChangedMeanwhile,
                     ) => {
                         return KeeperRecoveryOutcome::Aborted;
                     }
