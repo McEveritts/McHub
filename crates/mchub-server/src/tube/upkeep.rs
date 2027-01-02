@@ -11,15 +11,43 @@ use tokio::sync::watch;
 /// round that fails has several successors.
 const EVERY: Duration = Duration::from_secs(10 * 60);
 
-/// If the shared YouTube account is signed out, enqueues a deduplicated admin alert (keyed by
-/// the dead session's opaque cookie fingerprint so each outage notifies once).
+/// Records `fingerprint` as alerted and returns `true` only if this dead session has not yet been
+/// alerted in this process (preventing repeated alerts on subsequent upkeep ticks after delivery).
+pub fn claim_signed_out_alert(state: &AppState, fingerprint: &str) -> bool {
+    let mut last = state
+        .tube
+        .last_signed_out_alert_fp
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() == Some(fingerprint) {
+        return false;
+    }
+    *last = Some(fingerprint.to_string());
+    true
+}
+
+/// Clears the remembered signed-out alert fingerprint after sign-in, recovery, or removal.
+pub fn clear_signed_out_alert(state: &AppState) {
+    *state
+        .tube
+        .last_signed_out_alert_fp
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// If the shared YouTube account is signed out, enqueues at most one admin alert per dead session
+/// (keyed by its opaque cookie fingerprint so each outage notifies once, even after delivery).
 pub async fn handle_signed_out_if_needed(state: &Arc<AppState>) {
     let Some(account) = state.tube.engine.account() else {
         return;
     };
     let Some(fingerprint) = account.signed_out_fingerprint() else {
+        clear_signed_out_alert(state);
         return;
     };
+    if !claim_signed_out_alert(state, &fingerprint) {
+        return;
+    }
     webhooks::enqueue_and_dispatch(
         Arc::clone(state),
         AlertEvent::YouTubeAccountSignedOut {
@@ -42,12 +70,17 @@ pub async fn run_upkeep(state: Arc<AppState>, mut shutdown: watch::Receiver<bool
             _ = every.tick() => {
                 tokio::select! {
                     _ = shutdown.changed() => return,
-                    () = state.tube.engine.upkeep() => {}
+                    () = async {
+                        state.tube.engine.upkeep().await;
+                        handle_signed_out_if_needed(&state).await;
+                    } => {}
                 }
-                handle_signed_out_if_needed(&state).await;
             }
             _ = state.tube.signed_out_notify.notified() => {
-                handle_signed_out_if_needed(&state).await;
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    () = handle_signed_out_if_needed(&state) => {}
+                }
             }
         }
     }
