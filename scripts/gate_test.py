@@ -602,41 +602,50 @@ class ThisRepository(unittest.TestCase):
 
     def test_reading_the_ci_file(self) -> None:
         lines = ci_lines("""
-.first: &first
-  - |
-    one
-    two || exit 1
+defaults:
+  run:
+    shell: not this
+jobs:
+  job:
+    steps:
+      - &first
+        name: nor this
+        run: |
+          one
+          # nor this
+          two || exit 1
 
-job:
-  before_script:
-    - not this
-  script:
-    - *first
-    # nor this
-    - A="b c" N=$((1 + 2)) three x=y
-  artifacts:
-    - nor this
+      - *first
+      - run: three
+      # nor this
+      - env:
+          NOR: this
+        run: A="b c" N=$((1 + 2)) four x=y
+        with:
+          nor: this
 """)
-        self.assertEqual(lines, ["one", "two || exit 1", 'A="b c" N=$((1 + 2)) three x=y'])
-        self.assertEqual(split(lines[2]), ("three x=y", {"A": "b c", "N": "$((1 + 2))"}))
+        self.assertEqual(lines, ["one", "two || exit 1", "three", 'A="b c" N=$((1 + 2)) four x=y'])
+        self.assertEqual(split(lines[3]), ("four x=y", {"A": "b c", "N": "$((1 + 2))"}))
 
 
 def ci_lines(text: str) -> list:
-    """Every line that a GitLab CI file runs in a `script:`, with &anchors put in and blocks taken apart."""
-    blocks: dict = {}
-    name, depth = "", 0
+    """Every line that a workflow runs in a `run:`, with blocks taken apart. A step with an &anchor counts once."""
+    lines: list = []
+    block = None  # how far the `run:` of the block that we are in is indented
     for line in text.splitlines():
         words, indent = line.strip(), len(line) - len(line.lstrip())
-        header = re.match(r"(script):$|\S+ &(\w+)$", words)
-        if header:
-            name, depth = header[1] or header[2], indent
-            blocks.setdefault(name, [])
-        elif name and words and indent > depth:
-            blocks[name].append(re.sub("^- ", "", words))
-        elif words:
-            name = ""
-    lines = [part for line in blocks["script"] for part in (blocks[line[1:]] if line.startswith("*") else [line])]
-    return [line for line in lines if line != "|" and not line.startswith("#")]
+        if not words or words.startswith("#"):
+            continue
+        if block is not None and indent > block:
+            lines.append(words)
+            continue
+        block = None
+        found = re.match(r"( *(?:- )?)run: (.+)", line)
+        if found and found[2] == "|":
+            block = len(found[1])
+        elif found:
+            lines.append(found[2])
+    return lines
 
 
 def split(line: str) -> tuple:

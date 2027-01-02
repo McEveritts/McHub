@@ -49,7 +49,7 @@ Demo accounts:
 
 Runs `trunk build --release` (producing `./dist/`) and `cargo build --release -p mchub-server` (producing `./target/release/mchub-server`).
 
-If you have not changed the web app, `python3 scripts/web_dist.py` puts the bundle that CI built into `dist/` in seconds. It needs `glab`, logged in to GitLab, and builds when CI has none.
+If you have not changed the web app, `python3 scripts/web_dist.py` puts the bundle that CI built into `dist/` in seconds. It needs `gt`, logged in to Gitea, and builds when CI has none.
 
 ### Iterating on Frontend Code
 

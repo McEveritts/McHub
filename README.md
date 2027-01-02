@@ -185,7 +185,7 @@ For the full security model, trusted-proxy handling, rate limits, and private vu
 - [`crates/mchub-server`](crates/mchub-server) — Axum 0.8 backend, bundled SQLite (`rusqlite` WAL), AES-256-GCM vault, Jellyfin & Seerr v3+ clients, native player proxy, SyncPlay rooms, WebSocket broker, backup/S3 engine, and internal updater.
 - [`crates/mchub-web`](crates/mchub-web) — Leptos 0.8 CSR WebAssembly SPA styled via [`styles/mchub.css`](styles/mchub.css).
 - [`crates/mchub-design`](crates/mchub-design) — Runs the design-contract tests of `mchub-web` without compiling it.
-- [`site/`](site) — Static AetherFlow UI v2 GitHub Pages project site deployed by [`.github/workflows/pages.yml`](.github/workflows/pages.yml).
+- [`site/`](site) — Static AetherFlow UI v2 project site, published on GitHub Pages by [`.github/workflows/pages.yml`](.github/workflows/pages.yml) and on Gitea Pages by [`.gitea/workflows/pages.yml`](.gitea/workflows/pages.yml).
 - [`deploy/`](deploy) — Hardened `systemd` unit and Caddy/Nginx reverse-proxy examples.
 - [`helpers/pot-provider/`](helpers/pot-provider) — Build recipe for the PO-token helper shipped in the Linux release archives.
 - [`scripts/`](scripts) — `build.sh`, `dev.sh`, `gate.py` (every check of CI with one command), `web_dist.py` (gets the web app from CI, or builds it), `lean.py` (builds with less work, see [`docs/BUILDING.md`](docs/BUILDING.md)), `build_pot_helper.sh`, `finalize_dist.py`, `stage_pages.sh`, and reproducible player vendor scripts.

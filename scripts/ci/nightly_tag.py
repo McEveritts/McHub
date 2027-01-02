@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Create the next nightly version tag on GitLab.
+"""Create the next nightly version tag on Gitea.
 
-    python3 scripts/ci/nightly_tag.py              # used by the nightly-tag job in .gitlab-ci.yml
+    python3 scripts/ci/nightly_tag.py              # used by .gitea/workflows/nightly-tag.yml
     python3 scripts/ci/nightly_tag.py --self-test  # tests this script with throwaway repositories
 
 A push to `nightly` gets the next nightly tag. A push to `main` first moves `nightly` up to `main`,
-unless `nightly` has commits that `main` lacks. The push mirror copies both to GitHub, where
+unless `nightly` has commits that `main` lacks. The mirror copies both to GitHub, where
 .github/workflows/release.yml waits for the tag and then builds and publishes it.
 """
 
@@ -23,7 +23,7 @@ from pathlib import Path
 STABLE_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 NIGHTLY_RE = re.compile(r"^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.([0-9]+)\.[0-9]+$")
 # Reads the job token from the environment, so it never shows up in a command line or the job log.
-CREDENTIAL_HELPER = '!f() { echo username=gitlab-ci-token; echo "password=$CI_JOB_TOKEN"; }; f'
+CREDENTIAL_HELPER = '!f() { echo username=gitea-actions; echo "password=$GITEA_TOKEN"; }; f'
 
 
 def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -161,4 +161,5 @@ class SelfTest(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:] == ["--self-test"]:
         unittest.main(argv=sys.argv[:1])
-    print(tag_push(os.environ["CI_PROJECT_URL"] + ".git", os.environ["CI_COMMIT_BRANCH"], os.environ["CI_COMMIT_SHA"]))
+    repository = f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}.git"
+    print(tag_push(repository, os.environ["GITHUB_REF_NAME"], os.environ["GITHUB_SHA"]))

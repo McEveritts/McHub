@@ -5,7 +5,7 @@ on:
     branches:
       - main
       - nightly
-    # GitLab creates every tag and mirrors it here. The push to nightly already builds its nightly tag.
+    # Gitea creates every tag and mirrors it here. The push to nightly already builds its nightly tag.
     tags:
       - "v*"
       - "!v*-nightly.*"
@@ -135,10 +135,10 @@ jobs:
               return version
 
           def wait_for_nightly_tag(sha: str) -> str:
-              """Return GitLab's nightly tag for this commit, or "" when nightly moved on without one.
+              """Return Gitea's nightly tag for this commit, or "" when nightly moved on without one.
 
-              The nightly-tag job in .gitlab-ci.yml names every nightly. The mirror brings its tag here
-              shortly after the branch, or later when the GitLab runner is busy.
+              .gitea/workflows/nightly-tag.yml names every nightly. The mirror brings its tag here shortly
+              after the branch, or later when the Gitea runner is busy.
               """
               deadline = time.monotonic() + NIGHTLY_TAG_WAIT_SECONDS
               while True:
@@ -156,10 +156,10 @@ jobs:
                       return ""
                   if time.monotonic() >= deadline:
                       fail(
-                          f"GitLab has no nightly tag for {sha}. Check the nightly-tag job in the GitLab "
-                          "pipeline for this commit, then re-run this workflow."
+                          f"Gitea has no nightly tag for {sha}. Check the nightly-tag job in Gitea for this "
+                          "commit, then re-run this workflow."
                       )
-                  print(f"Waiting for GitLab's nightly tag for {sha}.", flush=True)
+                  print(f"Waiting for Gitea's nightly tag for {sha}.", flush=True)
                   time.sleep(15)
 
           def append_summary(markdown: str) -> None:
@@ -221,7 +221,7 @@ jobs:
                   print(f"::notice::nightly has moved on from {git_sha}; the newer commit gets the build.")
 
           elif event_name == "push" and source_ref == "refs/heads/main":
-              print("::notice::Checks only. GitLab moves nightly up to main, and that push builds the nightly.")
+              print("::notice::Checks only. Gitea moves nightly up to main, and that push builds the nightly.")
 
           elif event_name == "workflow_dispatch":
               if input_mode == "nightly":
@@ -1225,7 +1225,7 @@ jobs:
                   published_nightlies.append((key, tag))
 
           published_nightlies.sort(key=lambda item: item[0], reverse=True)
-          # Keep the tags: GitLab owns them, and its mirror would only push them back.
+          # Keep the tags: Gitea owns them, and its mirror would only push them back.
           for _, tag in published_nightlies[KEEP_COUNT:]:
               if tag == current_tag:
                   continue
