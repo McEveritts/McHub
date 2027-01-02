@@ -13,6 +13,7 @@ use mchub_models::{TubeAccountState, TubeAccountStatus};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use sha2::Sha256;
 use std::fmt;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -180,6 +181,26 @@ impl AccountCookies {
         }
         change
     }
+
+    /// Stable opaque hash of the sign-in cookies (never contains raw values), used to
+    /// deduplicate admin sign-out alerts per dead session.
+    pub(crate) fn login_fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        for name in [
+            LOGIN_COOKIE,
+            "SAPISID",
+            "__Secure-1PAPISID",
+            "__Secure-3PAPISID",
+        ] {
+            if let Some(value) = self.get(name) {
+                hasher.update(name.as_bytes());
+                hasher.update(b"=");
+                hasher.update(value.as_bytes());
+                hasher.update(b"\0");
+            }
+        }
+        hex::encode(hasher.finalize())
+    }
 }
 
 fn is_sign_in_cookie(name: &str) -> bool {
@@ -274,6 +295,7 @@ struct AccountSession {
     delegated_session_id: Option<String>,
     session_index: String,
     premium: bool,
+    device_bound: Option<bool>,
     started_at: DateTime<Utc>,
 }
 
@@ -300,12 +322,18 @@ impl AccountSession {
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'='))
             })
         };
+        let device_bound = match page_setting(html, "IS_DBSC").as_deref() {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => None,
+        };
         Ok(Self {
             visitor_data,
             user_session_id: id("USER_SESSION_ID"),
             delegated_session_id: id("DELEGATED_SESSION_ID"),
             session_index: id("SESSION_INDEX").unwrap_or_else(|| "0".into()),
             premium: html.contains("YOUTUBE_PREMIUM_LOGO"),
+            device_bound,
             started_at: now,
         })
     }
@@ -345,6 +373,7 @@ struct Account {
     added_at: DateTime<Utc>,
     session: Option<Arc<AccountSession>>,
     premium: Option<bool>,
+    device_bound: Option<bool>,
     signed_out_at: Option<DateTime<Utc>>,
     checked_at: Option<DateTime<Utc>>,
     /// Why the last check came to nothing.
@@ -358,6 +387,7 @@ impl Account {
             added_at,
             session: None,
             premium: None,
+            device_bound: None,
             signed_out_at: None,
             checked_at: None,
             check_error: None,
@@ -366,17 +396,21 @@ impl Account {
 
     fn start(&mut self, session: AccountSession) {
         self.premium = Some(session.premium);
+        self.device_bound = session.device_bound;
         self.checked_at = Some(session.started_at);
         self.signed_out_at = None;
         self.check_error = None;
         self.session = Some(Arc::new(session));
     }
 
-    fn end(&mut self, now: DateTime<Utc>) {
+    /// Marks the account signed out and returns `true` if it transitioned from not signed out.
+    fn end(&mut self, now: DateTime<Utc>) -> bool {
+        let transitioned = self.signed_out_at.is_none();
         self.session = None;
         self.signed_out_at = Some(now);
         self.checked_at = Some(now);
         self.check_error = None;
+        transitioned
     }
 
     /// Known to be signed out, and not due for another try.
@@ -429,6 +463,9 @@ impl SignedIn {
 /// Called without arguments when [`AccountManager::stored`] has something new to store.
 pub type AccountChangedFn = Arc<dyn Fn() + Send + Sync>;
 
+/// Called with the opaque dead-session fingerprint when the account transitions into `SignedOut`.
+pub type AccountSignedOutFn = Arc<dyn Fn(String) + Send + Sync>;
+
 /// Holds the account and keeps its session up to date.
 #[derive(Default)]
 pub struct AccountManager {
@@ -436,6 +473,7 @@ pub struct AccountManager {
     /// Held while the home page is asked, so that it is asked once.
     checking: tokio::sync::Mutex<()>,
     on_change: RwLock<Option<AccountChangedFn>>,
+    on_signed_out: RwLock<Option<AccountSignedOutFn>>,
 }
 
 impl fmt::Debug for AccountManager {
@@ -460,6 +498,15 @@ impl AccountManager {
         *self.on_change.write().unwrap_or_else(|e| e.into_inner()) = Some(callback);
     }
 
+    /// Called once when the account transitions into `SignedOut`, with an opaque hash of the
+    /// dead sign-in cookies. It may come from any thread and must not block.
+    pub fn set_signed_out_callback(&self, callback: AccountSignedOutFn) {
+        *self
+            .on_signed_out
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(callback);
+    }
+
     fn changed(&self) {
         let callback = self
             .on_change
@@ -469,6 +516,26 @@ impl AccountManager {
         if let Some(callback) = callback {
             callback();
         }
+    }
+
+    fn notify_signed_out(&self, fingerprint: String) {
+        let callback = self
+            .on_signed_out
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            callback(fingerprint);
+        }
+    }
+
+    /// Opaque fingerprint of the current account when it is signed out (`None` otherwise).
+    pub fn signed_out_fingerprint(&self) -> Option<String> {
+        let state = self.read();
+        let account = state.account.as_ref()?;
+        account
+            .signed_out_at
+            .map(|_| account.cookies.login_fingerprint())
     }
 
     /// Takes over an account stored earlier. Whether it is still signed in shows at first use.
@@ -503,6 +570,7 @@ impl AccountManager {
                 (None, None) => TubeAccountState::Unchecked,
             },
             premium: account.premium,
+            device_bound: account.device_bound,
             added_at: Some(text(account.added_at)),
             checked_at: account.checked_at.map(text),
             detail: account.check_error.clone(),
@@ -604,6 +672,7 @@ impl AccountManager {
         };
         let opened = open_session(transport, user_agent, &cookies).await;
         let mut worth_saving = false;
+        let mut signed_out_fp = None;
         let result = {
             let mut state = self.write();
             if state.generation != generation {
@@ -620,7 +689,9 @@ impl AccountManager {
                 }
                 Err(err @ YouTubeError::AccountRequired(_)) => {
                     tracing::warn!("youtube has signed the account out");
-                    account.end(Utc::now());
+                    if account.end(Utc::now()) {
+                        signed_out_fp = Some(account.cookies.login_fingerprint());
+                    }
                     Err(err)
                 }
                 Err(err) => {
@@ -631,6 +702,9 @@ impl AccountManager {
         };
         if worth_saving {
             self.changed();
+        }
+        if let Some(fp) = signed_out_fp {
+            self.notify_signed_out(fp);
         }
         result
     }
@@ -710,22 +784,32 @@ impl AccountManager {
     /// has only just confirmed it.
     fn doubt(&self, asked_as: &SignedIn) {
         let now = Utc::now();
-        let mut state = self.write();
-        if state.generation != asked_as.generation {
-            return;
-        }
-        let Some(account) = state.account.as_mut() else {
-            return;
-        };
-        match &account.session {
-            // Looked at again since.
-            Some(session) if session.started_at != asked_as.session.started_at => {}
-            Some(session) if session.older_than(JUST_CONFIRMED, now) => account.session = None,
-            Some(_) => {
-                tracing::warn!("youtube no longer accepts the account");
-                account.end(now);
+        let signed_out_fp = {
+            let mut state = self.write();
+            if state.generation != asked_as.generation {
+                return;
             }
-            None => {}
+            let Some(account) = state.account.as_mut() else {
+                return;
+            };
+            match &account.session {
+                // Looked at again since.
+                Some(session) if session.started_at != asked_as.session.started_at => None,
+                Some(session) if session.older_than(JUST_CONFIRMED, now) => {
+                    account.session = None;
+                    None
+                }
+                Some(_) => {
+                    tracing::warn!("youtube no longer accepts the account");
+                    account
+                        .end(now)
+                        .then(|| account.cookies.login_fingerprint())
+                }
+                None => None,
+            }
+        };
+        if let Some(fp) = signed_out_fp {
+            self.notify_signed_out(fp);
         }
     }
 }
@@ -1169,5 +1253,81 @@ pub(crate) mod tests {
         assert_eq!(changes.load(Ordering::Relaxed), 1);
         let cookies = manager.stored().unwrap().cookies;
         assert!(cookies.contains("LOGIN_INFO=renewed") && cookies.contains("SIDCC=new"));
+    }
+
+    #[tokio::test]
+    async fn reads_device_bound_flag_and_fires_signed_out_callback_once_per_session() {
+        let now = Utc::now();
+        let dbsc_page = home_page(true).replace(
+            r#""DELEGATED_SESSION_ID":null"#,
+            r#""DELEGATED_SESSION_ID":null,"IS_DBSC":true"#,
+        );
+        let non_dbsc_page = home_page(false).replace(
+            r#""DELEGATED_SESSION_ID":null"#,
+            r#""DELEGATED_SESSION_ID":null,"IS_DBSC":false"#,
+        );
+        assert_eq!(
+            AccountSession::read(&dbsc_page, now).unwrap().device_bound,
+            Some(true)
+        );
+        assert_eq!(
+            AccountSession::read(&non_dbsc_page, now)
+                .unwrap()
+                .device_bound,
+            Some(false)
+        );
+        assert_eq!(
+            AccountSession::read(&home_page(true), now)
+                .unwrap()
+                .device_bound,
+            None
+        );
+
+        let a = AccountCookies::parse(COOKIES).unwrap().login_fingerprint();
+        let a_with_pref = AccountCookies::parse(&format!("{COOKIES}; PREF=f6=4"))
+            .unwrap()
+            .login_fingerprint();
+        let b = AccountCookies::parse("SAPISID=other; LOGIN_INFO=AFmmF2s:other")
+            .unwrap()
+            .login_fingerprint();
+        assert_eq!(a, a_with_pref);
+        assert_ne!(a, b);
+        assert!(!a.contains("sapi/one") && !a.contains("AFmmF2s"));
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen_cb = Arc::clone(&seen);
+        let manager = restored();
+        manager.set_signed_out_callback(Arc::new(move |fp| {
+            seen_cb.lock().unwrap().push(fp);
+        }));
+
+        let pages = Pages::new([page(dbsc_page)]);
+        let used = manager.ready(&pages, "ua").await.unwrap();
+        assert_eq!(manager.status().device_bound, Some(true));
+        assert_eq!(manager.signed_out_fingerprint(), None);
+
+        // Refusal immediately after confirmation signs the account out and fires once.
+        manager.refused(&used);
+        manager.refused(&used);
+        assert_eq!(manager.status().state, TubeAccountState::SignedOut);
+        assert_eq!(
+            manager.signed_out_fingerprint().as_deref(),
+            Some(a.as_str())
+        );
+        assert_eq!(seen.lock().unwrap().as_slice(), std::slice::from_ref(&a));
+
+        // Re-signing in with another session and signing out fires again with its own fingerprint.
+        let fresh = AccountCookies::parse("SAPISID=other; LOGIN_INFO=AFmmF2s:other").unwrap();
+        manager
+            .replace(&Pages::new([page(non_dbsc_page)]), "ua", fresh)
+            .await
+            .unwrap();
+        assert_eq!(manager.status().device_bound, Some(false));
+        let used_b = manager
+            .ready(&Pages::new([page(home_page(false))]), "ua")
+            .await
+            .unwrap();
+        manager.refused(&used_b);
+        assert_eq!(seen.lock().unwrap().as_slice(), &[a, b]);
     }
 }

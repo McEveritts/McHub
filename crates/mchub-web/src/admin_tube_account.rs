@@ -56,6 +56,13 @@ fn premium_chip(account: &TubeAccountStatus) -> Option<(&'static str, &'static s
     })
 }
 
+fn device_bound_chip(account: &TubeAccountStatus) -> Option<(&'static str, &'static str)> {
+    if needs_sign_in(account.state) {
+        return None;
+    }
+    (account.device_bound == Some(true)).then_some(("warn", "Device-bound"))
+}
+
 /// What keeps videos from playing: a title and what to do about it.
 fn problem(state: TubeAccountState) -> Option<(&'static str, &'static str)> {
     match state {
@@ -192,6 +199,9 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
                     {premium_chip(a).map(|(tone, label)| view! {
                         <Chip tone=tone xs=true>{label}</Chip>
                     })}
+                    {device_bound_chip(a).map(|(tone, label)| view! {
+                        <Chip tone=tone xs=true>{label}</Chip>
+                    })}
                 }
             })
         })
@@ -206,8 +216,16 @@ pub fn AdminTubeAccount(health: RwSignal<Option<TubeAdminHealthResponse>>) -> im
                 let text = format!("The last check didn't work: {why}");
                 view! { <p class="mh-tube-account-meta">{text}</p> }
             });
+            let dbsc_hint = (device_bound_chip(a).is_some()).then(|| {
+                view! {
+                    <p class="mh-tube-account-meta">
+                        "Device-bound browser sessions (such as Chrome on Windows) can expire sooner than usual when copied to a server."
+                    </p>
+                }
+            });
             Some(view! {
                 {history}
+                {dbsc_hint}
                 {detail}
             })
         })
@@ -442,5 +460,25 @@ mod tests {
         assert!(toast(Some(false)));
         assert!(!toast(Some(true)));
         assert!(!toast(None));
+    }
+
+    #[test]
+    fn device_bound_chip_only_appears_for_active_device_bound_sessions() {
+        let chip = |state, device_bound| {
+            device_bound_chip(&TubeAccountStatus {
+                state,
+                device_bound,
+                ..Default::default()
+            })
+            .map(|(_, label)| label)
+        };
+        assert_eq!(
+            chip(TubeAccountState::SignedIn, Some(true)),
+            Some("Device-bound")
+        );
+        assert_eq!(chip(TubeAccountState::SignedIn, Some(false)), None);
+        assert_eq!(chip(TubeAccountState::SignedIn, None), None);
+        assert_eq!(chip(TubeAccountState::SignedOut, Some(true)), None);
+        assert_eq!(chip(TubeAccountState::Missing, Some(true)), None);
     }
 }

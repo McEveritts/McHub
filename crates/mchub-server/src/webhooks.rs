@@ -60,6 +60,11 @@ pub enum AlertEvent {
         state_label: String,
         summary: String,
     },
+    YouTubeAccountSignedOut {
+        /// Opaque hash of the dead sign-in cookies, deduplicating alerts per outage.
+        fingerprint: String,
+        detail: Option<String>,
+    },
 }
 
 impl AlertEvent {
@@ -70,6 +75,7 @@ impl AlertEvent {
             AlertEvent::VoteThreshold { .. } => "vote_threshold",
             AlertEvent::TestAlert { .. } => "test_alert",
             AlertEvent::SystemUpdate { .. } => "system_update",
+            AlertEvent::YouTubeAccountSignedOut { .. } => "youtube_account_signed_out",
         }
     }
 
@@ -81,6 +87,9 @@ impl AlertEvent {
             AlertEvent::TestAlert { .. } => format!("test_alert:{}", uuid::Uuid::new_v4()),
             AlertEvent::SystemUpdate { operation_id, .. } => {
                 format!("system_update:{operation_id}")
+            }
+            AlertEvent::YouTubeAccountSignedOut { fingerprint, .. } => {
+                format!("youtube_account_signed_out:{fingerprint}")
             }
         }
     }
@@ -305,6 +314,32 @@ pub fn format_alert(event: &AlertEvent, public_url: &str) -> FormattedAlert {
                 ("Operation".to_string(), operation_id.clone(), true),
             ],
         },
+        AlertEvent::YouTubeAccountSignedOut { detail, .. } => {
+            let mut body = String::from(
+                "YouTube signed out McHub's shared account. New YouTube videos and music will not play until an admin signs in again under Admin Operations -> Pulse -> YouTube Engine.",
+            );
+            if let Some(reason) = detail.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                body.push_str(&format!("\n\nDetails: {}", truncate(reason, 240)));
+            }
+            FormattedAlert {
+                title: "YouTube account signed out".to_string(),
+                body,
+                link_url: Some(base.to_string()),
+                ntfy_priority: "4",
+                ntfy_tags: "warning",
+                gotify_priority: 8,
+                pushover_priority: 1,
+                discord_color: 0xE5484D,
+                fields: vec![
+                    ("Subsystem".to_string(), "YouTube Engine".to_string(), true),
+                    (
+                        "Impact".to_string(),
+                        "New videos and music paused".to_string(),
+                        true,
+                    ),
+                ],
+            }
+        }
     }
 }
 
@@ -1172,6 +1207,22 @@ mod tests {
         );
         assert_eq!(test.title, "McHub test alert");
         assert!(test.body.contains("Taylor"));
+
+        let yt_event = AlertEvent::YouTubeAccountSignedOut {
+            fingerprint: "deadbeef1234".to_string(),
+            detail: Some("Keeper profile also signed out".to_string()),
+        };
+        assert_eq!(yt_event.kind_str(), "youtube_account_signed_out");
+        assert_eq!(
+            yt_event.dedupe_base(),
+            "youtube_account_signed_out:deadbeef1234"
+        );
+        let yt = format_alert(&yt_event, "https://hub.example.com/");
+        assert_eq!(yt.title, "YouTube account signed out");
+        assert!(yt.body.contains("Admin Operations"));
+        assert!(yt.body.contains("Keeper profile also signed out"));
+        assert_eq!(yt.link_url.as_deref(), Some("https://hub.example.com"));
+        assert_eq!(yt.ntfy_priority, "4");
     }
 
     #[test]

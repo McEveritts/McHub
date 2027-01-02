@@ -1007,6 +1007,7 @@ async fn sign_in_to_youtube(
         }
         Err(err) => return Err(crate::tube::proxy::map_yt_error(err)),
     }
+    crate::tube::upkeep::clear_signed_out_alert(&state);
     audit_youtube_account(
         &state,
         &auth,
@@ -1032,6 +1033,7 @@ async fn sign_out_of_youtube(
     require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     require_youtube_account(&state)?;
+    crate::tube::upkeep::clear_signed_out_alert(&state);
     if state.tube.engine.sign_out() {
         audit_youtube_account(
             &state,

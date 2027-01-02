@@ -770,6 +770,11 @@ pub struct TubeService {
     pub pages: TubePages,
     pub account: TubeAccountStore,
     pub youtube_account: YouTubeAccountStore,
+    /// Wakes `tube::upkeep` as soon as YouTube signs the shared account out.
+    pub signed_out_notify: Arc<tokio::sync::Notify>,
+    /// Opaque fingerprint of the dead session already alerted, preventing repeated alerts on
+    /// subsequent 10-minute upkeep ticks once the outbox row is delivered.
+    pub last_signed_out_alert_fp: Mutex<Option<String>>,
     pub sponsorblock: SponsorBlockClient,
     pub branding: BrandingClient,
     pub extras: ExtrasFlights,
@@ -915,6 +920,13 @@ impl TubeService {
         };
         wire_visitor_session(&engine, &cache);
         let youtube_account = YouTubeAccountStore::attach(&engine, db.clone(), crypto.clone());
+        let signed_out_notify = Arc::new(tokio::sync::Notify::new());
+        if let Some(account) = engine.account() {
+            let notify = Arc::clone(&signed_out_notify);
+            account.set_signed_out_callback(Arc::new(move |_fingerprint| {
+                notify.notify_one();
+            }));
+        }
         if config.demo_mode {
             if let Err(err) = demo::seed_demo_branding(&cache) {
                 tracing::warn!(error = %err, "Failed to seed demo DeArrow branding");
@@ -943,6 +955,8 @@ impl TubeService {
             pages: TubePages::default(),
             account: TubeAccountStore::new(db.clone(), crypto.clone()),
             youtube_account,
+            signed_out_notify,
+            last_signed_out_alert_fp: Mutex::new(None),
             sponsorblock: SponsorBlockClient::from_config(http.clone(), tube_cfg),
             branding: BrandingClient::from_config(http, tube_cfg, crypto.clone()),
             extras: ExtrasFlights::default(),

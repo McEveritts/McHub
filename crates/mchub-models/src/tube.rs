@@ -1547,6 +1547,10 @@ pub struct TubeAccountStatus {
     /// Whether it had YouTube Premium when it was last checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premium: Option<bool>,
+    /// Whether YouTube reported a device-bound session (`IS_DBSC`), which can expire quickly when
+    /// copied from a desktop browser such as Chrome on Windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_bound: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub added_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
