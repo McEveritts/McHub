@@ -5,7 +5,7 @@
     python3 scripts/web_dist.py --self-test  # tests this script, no build needed
 
 A checkout that changes only the server or the browser tests needs a bundle, but not a new one. CI
-keeps each bundle that it builds for 7 days. Taking it needs `glab`, logged in to GitLab. When that
+keeps each bundle that it builds for 7 days. Taking it needs `tea`, logged in to Gitea. When that
 fails, or when a file of the web app differs from what CI built, this runs `trunk build --release`.
 
 CI's bundle has the version label of the commit that CI built. It shows in crash messages. Run
@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # Files that cannot change the bundle. Crates that the web app does not need are left out as well.
 # Every other file counts, also a new one. In doubt remove a name here: that costs a build at worst.
 NOT_WEB = re.compile(
-    r"(\.claude|\.github|\.gitlab|assets|crates/mchub-web/tests|deploy|docs|e2e|helpers|site)/"
+    r"(\.claude|\.gitea|\.github|assets|crates/mchub-web/tests|deploy|docs|e2e|helpers|site)/"
     r"|scripts/(?!finalize_dist\.py)|[^/]+\.md$"
     r"|Dockerfile|LICENSE$|deny\.toml$|docker-compose\.yml$|\.dockerignore$|\.env\.example$"
 )
@@ -77,19 +77,17 @@ def changed(*commits: str) -> list[str]:
     return web_files("diff", "--name-only", "--no-renames", "-z", *commits, "--")
 
 
-def ci_job() -> tuple[int, str]:
-    """The newest CI job with a bundle of the same web files, and its commit."""
+def ci_bundle() -> tuple[int, str]:
+    """The newest bundle that CI built from the same web files, and its commit."""
     known = set(run("git", "rev-list", "--all", "HEAD").split())
     for page in range(1, 6):
-        query = f"projects/:id/jobs?scope[]=success&per_page=100&page={page}"
-        for job in json.loads(run("glab", "api", query)):
-            # A job that found an earlier pass on the same files has no archive.
-            archive = (job.get("artifacts_file") or {}).get("filename", "")
-            commit = job["commit"]["id"]
-            if not archive.startswith("mchub-dist-") or commit not in known:
+        query = f"repos/{{owner}}/{{repo}}/actions/artifacts?name=mchub-dist&limit=50&page={page}"
+        for bundle in json.loads(run("tea", "api", query))["artifacts"]:
+            commit = bundle["workflow_run"]["head_sha"]
+            if bundle["expired"] or commit not in known:
                 continue
             if not changed(commit, "HEAD"):
-                return job["id"], commit[:8]
+                return bundle["id"], commit[:8]
     raise LookupError("CI has no bundle of these web files")
 
 
@@ -100,15 +98,15 @@ def take_from_ci() -> str:
     own = changed("HEAD") + web_files("ls-files", "--others", "--exclude-standard", "-z")
     if own:
         raise LookupError(f"CI does not have your changes to {', '.join(own[:5])}")
-    number, commit = ci_job()
+    number, commit = ci_bundle()
     (ROOT / ".build-cache").mkdir(exist_ok=True)  # Git ignores this folder.
     with tempfile.TemporaryDirectory(dir=ROOT / ".build-cache") as name:
         temp, dist = Path(name), ROOT / "dist"
         with open(temp / "zip", "wb") as file:
-            command = ["glab", "api", f"projects/:id/jobs/{number}/artifacts"]
+            command = ["tea", "api", f"repos/{{owner}}/{{repo}}/actions/artifacts/{number}/zip"]
             subprocess.run(command, cwd=ROOT, stdout=file, check=True, timeout=300)
         with zipfile.ZipFile(temp / "zip") as archive:
-            archive.extractall(temp)
+            archive.extractall(temp / "dist")
         # The app says itself which commit it was built from.
         [app] = (temp / "dist").glob("*_bg.wasm")
         labels = set(re.findall(rb"\d+\.\d+\.\d+\+([0-9a-f]{8})", app.read_bytes()))
@@ -121,7 +119,7 @@ def take_from_ci() -> str:
 
 
 def self_test() -> None:
-    """Run this script in a small repository, with stand-ins for glab, cargo and trunk."""
+    """Run this script in a small repository, with stand-ins for tea, cargo and trunk."""
     with tempfile.TemporaryDirectory() as folder:
         tools, repo = Path(folder, "tools"), Path(folder, "repo")
         # In a Git hook, GIT_DIR names the real repository. This test must not touch that one.
@@ -150,8 +148,8 @@ def self_test() -> None:
 
         def archive(label: str) -> None:
             with zipfile.ZipFile(tools / "zip", "w") as file:
-                file.writestr("dist/index.html", "from CI")
-                file.writestr("dist/app_bg.wasm", f"0.2.3+{label[:8]}")
+                file.writestr("index.html", "from CI")
+                file.writestr("app_bg.wasm", f"0.2.3+{label[:8]}")
 
         needs = [{"name": "mchub-models", "kind": None}, {"name": "mchub-server", "kind": "dev"}]
         crates = {"mchub-web": needs, "mchub-models": [], "mchub-server": []}
@@ -159,10 +157,10 @@ def self_test() -> None:
         write(tools / "crates", json.dumps({"packages": packages}))
         write(tools / "cargo", '#!/bin/sh\ncat "${0%/*}/crates"')
         write(tools / "trunk", '#!/bin/sh\nmkdir -p dist; echo "$@" > dist/index.html')
-        write(tools / "glab", '''#!/bin/sh
+        write(tools / "tea", '''#!/bin/sh
 case $2 in
-    */jobs[?]*) cat "${0%/*}/jobs" ;;
-    */jobs/5/artifacts) cat "${0%/*}/zip" ;;
+    */artifacts[?]*) cat "${0%/*}/artifacts" ;;
+    */artifacts/5/zip) cat "${0%/*}/zip" ;;
     *) exit 1 ;;
 esac''')
         write(repo / "scripts/web_dist.py", Path(__file__).read_text(encoding="utf-8"))
@@ -170,8 +168,9 @@ esac''')
         write(repo / "crates/mchub-web/src/a.rs", "first")
         call("git init -q")
         first = commit()
-        job = {"id": 5, "commit": {"id": first}, "artifacts_file": {"filename": "mchub-dist-1.zip"}}
-        write(tools / "jobs", json.dumps([{"id": 6, "commit": {"id": first}}, job]))
+        bundle = {"id": 5, "expired": False, "workflow_run": {"head_sha": first}}
+        bundles = [{**bundle, "id": 6, "expired": True}, bundle]
+        write(tools / "artifacts", json.dumps({"artifacts": bundles}))
         archive(first)
 
         for name in ("crates/mchub-server/src/a.rs", "docs/a", "a.md", "scripts/a.py", "e2e/a.ts"):
@@ -200,7 +199,7 @@ esac''')
         assert result() == "build --release", "the app was built from another commit"
         archive(first)
         assert result() == "from CI"
-        for name in ("zip", "jobs", "glab"):
+        for name in ("zip", "artifacts", "tea"):
             write(tools / name, "broken")
             assert result() == "build --release", f"broken: {name}"
 

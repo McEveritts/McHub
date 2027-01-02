@@ -1,10 +1,10 @@
 """What scripts/gate.py runs in this repository. Plain data; the fields are explained in gate_inputs.py.
 
-A self-test (scripts/gate.py --self-test) fails when STEPS and .gitlab-ci.yml drift apart.
+A self-test (scripts/gate.py --self-test) fails when STEPS and CI_FILE drift apart.
 """
 
 PROJECT = "mchub"  # passes and logs are kept in ~/.cache/gate/<PROJECT>
-CI_FILE = ".gitlab-ci.yml"
+CI_FILE = ".gitea/workflows/ci.yml"
 CARGO_PREFIX = "scripts/lean.py"  # goes before every command that compiles, if this checkout has it
 
 # A step comes after the ones it needs. The quick checks come first, then the ones that fail most often:
@@ -65,12 +65,10 @@ STEPS = [
 CI_LINES_WITHOUT_STEP = [
     "test -f dist/index.html",  # a step that leaves no output has failed
     "test -f dist/index.html || trunk build --release",  # "browser" needs "web"
-    "cd e2e",  # see folder
-    "python3 scripts/ci/nightly_tag.py",  # only CI names a nightly
-    # Only CI skips a whole job this way, by GitLab's own records.
+    # Only CI skips a whole job this way, by Gitea's own records.
     "status=0",
-    'timeout 45 python3 scripts/ci_reuse.py "$CI_JOB_NAME" || status=$?',
-    'if [ "$status" -eq 42 ]; then exit 0; fi',
+    'timeout 45 python3 scripts/ci_reuse.py "$GITHUB_JOB" || status=$?',
+    'if [ "$status" -eq 42 ]; then echo "already_passed=true" >> "$GITHUB_OUTPUT"; fi',
 ]
 
 # Which files a step reads, in a few large groups. A file in none of them counts for every step, such
@@ -84,11 +82,11 @@ AREAS = {
             "public/", "Trunk.toml", "scripts/finalize_dist.py", "scripts/web_dist.py"],
     "web tests": ["crates/mchub-web/tests/"],
     "browser tests": ["e2e/"],
-    "ci": [".gitlab-ci.yml"],
+    "ci": [".gitea/workflows/ci.yml"],
     "hooks": [".claude/hooks/"],
     "read by no step": [
         "*.md", "*.log", "*.txt", "*.out", "*.png", "*.patch", "*.diff",  # at the top: often new and only notes
-        "LICENSE", "docs/", "site/", "assets/", "deploy/", ".gitlab/", ".github/", ".claude/",
+        "LICENSE", "docs/", "site/", "assets/", "deploy/", ".gitea/", ".github/", ".claude/",
         ".gitignore", ".env.example", ".dockerignore", "docker-compose.yml", "Dockerfile*",
         "scripts/build.sh", "scripts/dev.sh", "scripts/stage_pages.sh", "scripts/vendor_player_libs.sh",
         "scripts/player-vendor/", "scripts/gen_demo_player_assets.py", "scripts/generate_pwa_icons.py",
