@@ -5,7 +5,7 @@
     python3 scripts/web_dist.py --self-test  # tests this script, no build needed
 
 A checkout that changes only the server or the browser tests needs a bundle, but not a new one. CI
-keeps each bundle that it builds for 7 days. Taking it needs `tea`, logged in to Gitea. When that
+keeps each bundle that it builds for 7 days. Taking it needs `gt`, logged in to Gitea. When that
 fails, or when a file of the web app differs from what CI built, this runs `trunk build --release`.
 
 CI's bundle has the version label of the commit that CI built. It shows in crash messages. Run
@@ -82,7 +82,7 @@ def ci_bundle() -> tuple[int, str]:
     known = set(run("git", "rev-list", "--all", "HEAD").split())
     for page in range(1, 6):
         query = f"repos/{{owner}}/{{repo}}/actions/artifacts?name=mchub-dist&limit=50&page={page}"
-        for bundle in json.loads(run("tea", "api", query))["artifacts"]:
+        for bundle in json.loads(run("gt", "api", query))["artifacts"]:
             commit = bundle["workflow_run"]["head_sha"]
             if bundle["expired"] or commit not in known:
                 continue
@@ -103,7 +103,7 @@ def take_from_ci() -> str:
     with tempfile.TemporaryDirectory(dir=ROOT / ".build-cache") as name:
         temp, dist = Path(name), ROOT / "dist"
         with open(temp / "zip", "wb") as file:
-            command = ["tea", "api", f"repos/{{owner}}/{{repo}}/actions/artifacts/{number}/zip"]
+            command = ["gt", "api", f"repos/{{owner}}/{{repo}}/actions/artifacts/{number}/zip"]
             subprocess.run(command, cwd=ROOT, stdout=file, check=True, timeout=300)
         with zipfile.ZipFile(temp / "zip") as archive:
             archive.extractall(temp / "dist")
@@ -119,7 +119,7 @@ def take_from_ci() -> str:
 
 
 def self_test() -> None:
-    """Run this script in a small repository, with stand-ins for tea, cargo and trunk."""
+    """Run this script in a small repository, with stand-ins for gt, cargo and trunk."""
     with tempfile.TemporaryDirectory() as folder:
         tools, repo = Path(folder, "tools"), Path(folder, "repo")
         # In a Git hook, GIT_DIR names the real repository. This test must not touch that one.
@@ -157,7 +157,7 @@ def self_test() -> None:
         write(tools / "crates", json.dumps({"packages": packages}))
         write(tools / "cargo", '#!/bin/sh\ncat "${0%/*}/crates"')
         write(tools / "trunk", '#!/bin/sh\nmkdir -p dist; echo "$@" > dist/index.html')
-        write(tools / "tea", '''#!/bin/sh
+        write(tools / "gt", '''#!/bin/sh
 case $2 in
     */artifacts[?]*) cat "${0%/*}/artifacts" ;;
     */artifacts/5/zip) cat "${0%/*}/zip" ;;
@@ -199,7 +199,7 @@ esac''')
         assert result() == "build --release", "the app was built from another commit"
         archive(first)
         assert result() == "from CI"
-        for name in ("zip", "artifacts", "tea"):
+        for name in ("zip", "artifacts", "gt"):
             write(tools / name, "broken")
             assert result() == "build --release", f"broken: {name}"
 
