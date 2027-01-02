@@ -1580,6 +1580,12 @@ pub struct TubeAdminHealthResponse {
     /// `None` from a server that doesn't sign in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<TubeAccountStatus>,
+    /// True when `TUBE_ACCOUNT_KEEPER_SOCKET` is configured on the server.
+    #[serde(default)]
+    pub account_keeper_configured: bool,
+    /// Last non-secret error from the external YouTube cookie keeper, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_keeper_error: Option<String>,
     pub pot_configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pot_healthy: Option<bool>,

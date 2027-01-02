@@ -2,7 +2,7 @@
 
 mod extract;
 
-use crate::account::{AccountCookies, AccountManager};
+use crate::account::{AccountCookies, AccountManager, AccountRefreshOutcome};
 use crate::clients::{
     ClientProfile, ClientRegistry, ClientRole, MusicClient, ACCOUNT_PLAYER_CHAIN,
     ANONYMOUS_PLAYER_CHAIN,
@@ -861,6 +861,25 @@ impl YouTubeEngine {
         inner.pressure_failed_videos.clear();
         inner.gate.reset_breakers();
         Ok(())
+    }
+
+    /// Refreshes an existing account's cookies without signing in a missing account, switching
+    /// accounts, or resetting circuit breakers unnecessarily.
+    pub async fn refresh_account(
+        &self,
+        cookies: &str,
+    ) -> Result<AccountRefreshOutcome, YouTubeError> {
+        let inner = &self.inner;
+        let cookies = AccountCookies::parse(cookies)?;
+        let registry = inner.registry();
+        let web = registry.metadata_profile()?;
+        let outcome = inner.api.refresh_account(web, cookies).await?;
+        if outcome == AccountRefreshOutcome::Done {
+            inner.refusals.clear();
+            inner.media_refused_clients.clear();
+            inner.pressure_failed_videos.clear();
+        }
+        Ok(outcome)
     }
 
     /// Forgets the account. Videos that are playing keep the URLs they have. Returns whether

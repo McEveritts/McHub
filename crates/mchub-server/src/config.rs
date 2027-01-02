@@ -196,6 +196,8 @@ pub struct TubeConfig {
     pub gl: String,
     pub archive_dir: Option<PathBuf>,
     pub archive_hook_cmd: Option<String>,
+    /// Optional Unix socket path for an external YouTube cookie keeper service.
+    pub account_keeper_socket: Option<PathBuf>,
 }
 
 impl Default for TubeConfig {
@@ -226,6 +228,7 @@ impl Default for TubeConfig {
             gl: "US".to_string(),
             archive_dir: None,
             archive_hook_cmd: None,
+            account_keeper_socket: None,
         }
     }
 }
@@ -307,6 +310,7 @@ impl TubeConfig {
         let gl = env_non_empty("TUBE_GL").unwrap_or(defaults.gl);
         let archive_dir = env_non_empty("TUBE_ARCHIVE_DIR").map(PathBuf::from);
         let archive_hook_cmd = env_non_empty("TUBE_ARCHIVE_HOOK_CMD");
+        let account_keeper_socket = env_non_empty("TUBE_ACCOUNT_KEEPER_SOCKET").map(PathBuf::from);
         Ok(Self {
             enabled,
             max_height,
@@ -331,6 +335,7 @@ impl TubeConfig {
             gl,
             archive_dir,
             archive_hook_cmd,
+            account_keeper_socket,
         })
     }
 }

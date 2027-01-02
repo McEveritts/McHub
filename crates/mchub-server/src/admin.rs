@@ -88,6 +88,7 @@ pub fn api_router() -> Router<Arc<AppState>> {
             "/tube/account",
             put(sign_in_to_youtube).delete(sign_out_of_youtube),
         )
+        .route("/tube/account/keeper", post(sign_in_from_keeper))
         .route("/tube/users", get(list_tube_users))
         .route("/tube/users/{user_id}", patch(update_tube_user_access))
         .route("/music/health", get(crate::music::admin::health_handler))
@@ -870,6 +871,12 @@ async fn build_tube_health(
         enabled: state.config.tube.enabled,
         demo_mode: state.config.demo_mode,
         account: engine.account.filter(|_| !state.config.demo_mode),
+        account_keeper_configured: !state.config.demo_mode && tube.keeper.is_configured(),
+        account_keeper_error: if state.config.demo_mode {
+            None
+        } else {
+            tube.keeper.last_error()
+        },
         pot_configured: engine.pot_configured,
         pot_healthy: engine.pot_healthy,
         pot_last_error: engine.pot_last_error,
@@ -1007,11 +1014,39 @@ async fn sign_in_to_youtube(
         }
         Err(err) => return Err(crate::tube::proxy::map_yt_error(err)),
     }
+    state.tube.keeper.clear_state();
     audit_youtube_account(
         &state,
         &auth,
         "tube_account_signed_in",
         "Signed McHub in to YouTube",
+    )
+    .await;
+    state
+        .tube
+        .youtube_account
+        .save_now(&state.tube.engine)
+        .await?;
+    Ok(Json(build_tube_health(&state, true).await?))
+}
+
+/// `POST /api/hub/admin/tube/account/keeper`: explicitly adopts the signed-in cookies currently
+/// stored by the external cookie keeper (`read` only — never launches a browser).
+async fn sign_in_from_keeper(
+    State(state): State<Arc<AppState>>,
+    mut auth: AuthUser,
+    headers: HeaderMap,
+    remote: auth::OptionalConnectInfo,
+) -> ApiResult<Json<TubeAdminHealthResponse>> {
+    require_admin_revalidated(&state, &mut auth).await?;
+    auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
+    require_youtube_account(&state)?;
+    state.tube.keeper.adopt_account(&state.tube.engine).await?;
+    audit_youtube_account(
+        &state,
+        &auth,
+        "tube_account_signed_in",
+        "Signed McHub in to YouTube from the keeper",
     )
     .await;
     state
@@ -1032,6 +1067,7 @@ async fn sign_out_of_youtube(
     require_admin_revalidated(&state, &mut auth).await?;
     auth::verify_csrf_origin_for_peer(&state.config, &headers, remote.0)?;
     require_youtube_account(&state)?;
+    state.tube.keeper.clear_state();
     if state.tube.engine.sign_out() {
         audit_youtube_account(
             &state,

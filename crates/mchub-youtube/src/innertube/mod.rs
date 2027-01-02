@@ -253,6 +253,22 @@ impl InnerTubeApi {
             .await
     }
 
+    /// Refreshes an existing account's cookies without signing in a missing account or switching
+    /// to another account.
+    pub async fn refresh_account(
+        &self,
+        metadata_profile: &ClientProfile,
+        cookies: AccountCookies,
+    ) -> Result<crate::account::AccountRefreshOutcome, YouTubeError> {
+        let Some(account) = &self.account else {
+            return Ok(crate::account::AccountRefreshOutcome::NoAccount);
+        };
+        let _permit = self.permit(Lane::Foreground).await?;
+        account
+            .refresh(&*self.transport, &metadata_profile.user_agent, cookies)
+            .await
+    }
+
     /// POST `youtubei/v1/{endpoint}` and turn the answer into `T` with `read`, which runs on the
     /// blocking pool when the answer is large. An `Err` is a failure of the call itself; what
     /// `read` makes of the document is up to `T`.

@@ -1419,6 +1419,7 @@ mod tests {
             .restore(&mchub_youtube::StoredAccount {
                 cookies: "SAPISID=sapi/one; LOGIN_INFO=AFmmF2s:QUQ3".into(),
                 added_at: Utc::now(),
+                user_session_id: None,
             })
             .unwrap();
 
