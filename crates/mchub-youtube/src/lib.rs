@@ -26,7 +26,7 @@ pub mod rss;
 pub mod session;
 pub mod util;
 
-pub use account::{AccountManager, StoredAccount, MAX_COOKIE_TEXT};
+pub use account::{AccountManager, AccountSignedOutFn, StoredAccount, MAX_COOKIE_TEXT};
 pub use clients::{
     ClientProfile, ClientRegistry, ClientRole, MusicClient, ANDROID_MUSIC_CLIENT_KEY,
     WEB_REMIX_CLIENT_KEY,

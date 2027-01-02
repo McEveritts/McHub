@@ -163,6 +163,7 @@ McHub asks YouTube for every video and song with one YouTube account that an adm
 - **Remove** deletes the cookies from McHub but doesn't end the session at Google. Do that under **Your devices** in the Google account.
 - Videos that are already loaded keep playing for a while after the account is removed or signed out.
 - McHub doesn't report what people watch to YouTube, and everyone's history, likes and subscriptions stay in McHub.
+- If YouTube reports a device-bound session (`IS_DBSC`, typical of Chrome on Windows), Admin Operations shows a **Device-bound** badge because those cookies can expire quickly when copied to a server. Signing in from a Linux browser avoids device-bound sessions.
 
 #### PO-token provider
 Videos played with the YouTube account don't use PO tokens, so a provider currently makes no difference to playback. Set `TUBE_POT_PROVIDER_URL=` (empty) to save its memory.
@@ -268,7 +269,7 @@ Quick setup by service:
 
 ### Outbound Admin Alert Webhooks
 
-Alerts fire on new issues, `Outage` severity reports, when an issue's `Me too` votes reach `MCHUB_ALERT_VOTE_THRESHOLD`, and when a `systemd` update fails, is undone automatically, or needs a manual rollback. An update stopped by its checks before anything changed sends no alert.
+Alerts fire on new issues, `Outage` severity reports, when an issue's `Me too` votes reach `MCHUB_ALERT_VOTE_THRESHOLD`, when YouTube signs out McHub's shared account (once per dead session), and when a `systemd` update fails, is undone automatically, or needs a manual rollback. An update stopped by its checks before anything changed sends no alert.
 
 - **Durable queue & dedupe:** Every outbound alert (including test alerts from `POST /api/hub/admin/alerts/test`) is queued in SQLite's `alert_outbox` table per configured channel and deduplicated while pending.
 - **Concurrency & backoff:** Delivered independently with bounded concurrency (`4` concurrent requests, `10s` per-request timeout), deterministic exponential backoff (`30s`, `2m`, `8m`, `30m`, `2h`, capped at `6` attempts), and HTTP `429 Retry-After` handling.

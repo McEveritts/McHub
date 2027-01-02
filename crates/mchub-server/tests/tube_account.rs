@@ -46,7 +46,7 @@ impl Transport for FakeYouTube {
         };
         let answer = match endpoint {
             "home" if self.accepts_cookies.load(Ordering::SeqCst) => {
-                r#"<script>ytcfg.set({"LOGGED_IN":true,"VISITOR_DATA":"CgtBY2NvdW50VmlzaXQ%3D","USER_SESSION_ID":"1234","SESSION_INDEX":"0","DELEGATED_SESSION_ID":null});var logo={"iconType":"YOUTUBE_PREMIUM_LOGO"};</script>"#.to_string()
+                r#"<script>ytcfg.set({"LOGGED_IN":true,"VISITOR_DATA":"CgtBY2NvdW50VmlzaXQ%3D","USER_SESSION_ID":"1234","SESSION_INDEX":"0","DELEGATED_SESSION_ID":null,"IS_DBSC":false});var logo={"iconType":"YOUTUBE_PREMIUM_LOGO"};</script>"#.to_string()
             }
             "home" => r#"<script>ytcfg.set({"LOGGED_IN":false,"VISITOR_DATA":"CgtBbm9ueW1vdXM%3D"});</script>"#.to_string(),
             "player" => player().to_string(),
@@ -110,6 +110,10 @@ struct TestServer {
 
 /// McHub with an admin and a viewer, on what an earlier one left in `dir`.
 async fn spawn_server(dir: &Path) -> TestServer {
+    spawn_server_with(dir, |_| {}).await
+}
+
+async fn spawn_server_with(dir: &Path, configure: impl FnOnce(&mut Config)) -> TestServer {
     let [data_dir, dist_dir] = ["data", "dist"].map(|name| dir.join(name));
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&dist_dir).unwrap();
@@ -121,6 +125,7 @@ async fn spawn_server(dir: &Path) -> TestServer {
     config.public_origin = Some(origin.clone());
     config.session_secret = Some("0123456789abcdef0123456789abcdef".to_string());
     config.demo_mode = false;
+    configure(&mut config);
 
     let youtube = Arc::new(FakeYouTube::default());
     let engine_config = YouTubeEngineConfig {
@@ -311,4 +316,43 @@ async fn only_admins_manage_the_account() {
     }
     assert!(server.youtube.cookies_for("home").is_empty());
     assert_eq!(server.stored(), None);
+}
+
+#[tokio::test]
+async fn signed_out_account_queues_one_alert_per_dead_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = spawn_server_with(dir.path(), |cfg| {
+        cfg.alert_ntfy_url = Some("http://127.0.0.1:1/mchub-test".to_string());
+    })
+    .await;
+
+    server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+    let (status, health) = server.sign_in(COOKIES).await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    assert_eq!(health["account"]["device_bound"], false);
+
+    // Restart with the stored account while YouTube now refuses its cookies.
+    let server = spawn_server_with(dir.path(), |cfg| {
+        cfg.alert_ntfy_url = Some("http://127.0.0.1:1/mchub-test".to_string());
+    })
+    .await;
+    let (status, _) = server.play().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+    mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+
+    let count = |state: &AppState| -> i64 { state.db.alert_outbox_health().unwrap().pending_count };
+    assert_eq!(count(&server.state), 1);
+
+    // A second, distinct account that later signs out gets its own alert.
+    server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+    assert_eq!(server.sign_in(OTHER_COOKIES).await.0, StatusCode::OK);
+    let server = spawn_server_with(dir.path(), |cfg| {
+        cfg.alert_ntfy_url = Some("http://127.0.0.1:1/mchub-test".to_string());
+    })
+    .await;
+    assert_eq!(server.play().await.0, StatusCode::SERVICE_UNAVAILABLE);
+    mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+    assert_eq!(count(&server.state), 2);
 }
