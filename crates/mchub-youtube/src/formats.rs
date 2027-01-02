@@ -168,6 +168,9 @@ pub struct MediaFormat {
     /// CICP transfer characteristics (16 = PQ, 18 = HLG) when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer_characteristics: Option<u8>,
+    /// Enhanced-bitrate YouTube Premium video rendition (`1080p Premium`, `1080p60 Premium`).
+    #[serde(default)]
+    pub is_premium: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loudness_db: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -270,6 +273,22 @@ fn proto_length_fields(buf: &[u8], field: u64) -> Vec<&[u8]> {
     out
 }
 
+/// Known YouTube enhanced-bitrate ("Premium") video itags:
+/// - `356`: 1080p VP9 Premium (DASH WebM)
+/// - `616`: 1080p VP9 Premium (HLS MP4)
+/// - `721`: 1080p / 1080p60 AV1 Premium (DASH MP4)
+pub fn is_premium_video_itag(itag: u32) -> bool {
+    matches!(itag, 356 | 616 | 721)
+}
+
+/// True when YouTube's `qualityLabel` denotes an enhanced-bitrate Premium rendition
+/// (e.g. `"1080p Premium"`, `"1080p60 Premium"`).
+pub fn quality_label_is_premium(label: &str) -> bool {
+    label
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word.eq_ignore_ascii_case("premium"))
+}
+
 impl MediaFormat {
     /// `mp4` / `webm` / other subtype of the MIME type.
     pub fn container(&self) -> &str {
@@ -278,6 +297,20 @@ impl MediaFormat {
 
     pub fn is_video(&self) -> bool {
         matches!(self.kind, FormatKind::VideoOnly | FormatKind::Progressive)
+    }
+
+    /// True when this is an enhanced-bitrate YouTube Premium video stream.
+    ///
+    /// Also checks `quality_label` and known Premium video itags (`356`, `616`, `721`)
+    /// so cached formats serialized before `is_premium` existed are still recognized.
+    pub fn is_premium_video(&self) -> bool {
+        self.is_video()
+            && (self.is_premium
+                || is_premium_video_itag(self.itag)
+                || self
+                    .quality_label
+                    .as_deref()
+                    .is_some_and(quality_label_is_premium))
     }
 
     pub fn is_audio_only(&self) -> bool {
@@ -617,14 +650,15 @@ impl FormatSelection {
         !self.video.is_empty() && !self.audio.is_empty()
     }
 
-    /// Distinct quality options (height/fps/codec), best first.
+    /// Distinct quality options (height/fps/codec/premium/HDR), best first.
     pub fn qualities(&self) -> Vec<TubeQualityOption> {
         let mut seen = Vec::new();
         let mut out = Vec::new();
         for f in &self.video {
             let height = f.quality_height().unwrap_or(0).min(u32::from(u16::MAX)) as u16;
             let fps = f.fps.unwrap_or(30).min(u32::from(u16::MAX)) as u16;
-            let key = (height, fps, f.codec_family);
+            let is_premium = f.is_premium_video();
+            let key = (height, fps, f.codec_family, is_premium, f.is_hdr);
             if seen.contains(&key) {
                 continue;
             }
@@ -634,12 +668,17 @@ impl FormatSelection {
             } else {
                 String::new()
             };
+            let premium = if is_premium { " Premium" } else { "" };
             let hdr = if f.is_hdr { " HDR" } else { "" };
             out.push(TubeQualityOption {
                 height,
                 fps,
                 codec: f.codec_family.as_str().to_string(),
-                label: format!("{height}p{fps_suffix}{hdr} · {}", f.codec_family.label()),
+                label: format!(
+                    "{height}p{fps_suffix}{premium}{hdr} · {}",
+                    f.codec_family.label()
+                ),
+                is_premium,
             });
         }
         out
@@ -689,6 +728,7 @@ pub(crate) fn cap_and_rank_video(
         b.quality_height()
             .cmp(&a.quality_height())
             .then(b.fps.cmp(&a.fps))
+            .then(b.is_premium_video().cmp(&a.is_premium_video()))
             .then(b.bandwidth().cmp(&a.bandwidth()))
     });
     let capped = video.len() < before;
@@ -924,6 +964,7 @@ struct VideoGroupKey {
     family: CodecFamily,
     mime: String,
     hdr: bool,
+    premium: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -979,6 +1020,7 @@ fn write_mpd(
                 family: f.codec_family,
                 mime: f.mime_type.clone(),
                 hdr: f.is_hdr,
+                premium: f.is_premium_video(),
             })
             .or_default()
             .push(f);
@@ -1036,7 +1078,12 @@ fn write_mpd(
                 .write_inner_content(|w| {
                     let mut set_id = 0u32;
                     for (key, mut reps) in video_groups {
-                        reps.sort_by(|a, b| b.quality_height().cmp(&a.quality_height()).then(b.bitrate.cmp(&a.bitrate)));
+                        reps.sort_by(|a, b| {
+                            b.quality_height()
+                                .cmp(&a.quality_height())
+                                .then(b.fps.cmp(&a.fps))
+                                .then(b.bandwidth().cmp(&a.bandwidth()))
+                        });
                         let max_w = reps.iter().filter_map(|f| f.width).max().unwrap_or(0).to_string();
                         let max_h = reps.iter().filter_map(|f| f.height).max().unwrap_or(0).to_string();
                         let max_fps = reps.iter().filter_map(|f| f.fps).max().unwrap_or(30).to_string();
@@ -1058,6 +1105,9 @@ fn write_mpd(
                                         .with_attribute(("schemeIdUri", "urn:mpeg:mpegB:cicp:TransferCharacteristics"))
                                         .with_attribute(("value", tc.as_str()))
                                         .write_empty()?;
+                                }
+                                if key.premium {
+                                    write_text_element(w, "Label", "Premium")?;
                                 }
                                 for f in reps {
                                     let rep_id = f.representation_id();
@@ -1470,6 +1520,7 @@ mod tests {
             is_drc: false,
             is_hdr: false,
             transfer_characteristics: None,
+            is_premium: false,
             loudness_db: None,
             last_modified: None,
             is_otf: false,
@@ -2028,5 +2079,137 @@ mod tests {
         let first_block = &first_audio[..first_audio.find("</AdaptationSet>").unwrap()];
         assert!(first_block.contains(r#"lang="ja""#), "{first_block}");
         assert!(first_block.contains(r#"value="main""#), "{first_block}");
+    }
+
+    #[test]
+    fn premium_video_formats_rank_above_standard_stay_distinct_and_label_mpd_sets() {
+        // 1080p30: VP9 standard (248) vs VP9 Premium (356), plus AV1 standard (399) and H.264 (137).
+        let mut f137 = video(137, 1080, "avc1.640028", "video/mp4");
+        f137.bitrate = 2_500_000;
+        let mut f248 = video(248, 1080, "vp9", "video/webm");
+        f248.bitrate = 1_500_000;
+        let mut f399 = video(399, 1080, "av01.0.08M.08", "video/mp4");
+        f399.bitrate = 1_000_000;
+        let mut f356 = video(356, 1080, "vp9", "video/webm");
+        f356.bitrate = 4_500_000;
+        f356.quality_label = Some("1080p Premium".into());
+        // Leave `is_premium = false` to verify fallback recognition by itag/quality_label.
+        assert!(f356.is_premium_video());
+        assert!(!f248.is_premium_video());
+
+        // 1080p60: AV1 Premium (721) has lower numeric bitrate than H.264 (299) / VP9 (303),
+        // yet must rank ahead of standard 1080p60 and remain distinct from standard AV1 (399).
+        let mut f299 = video(299, 1080, "avc1.64002a", "video/mp4");
+        f299.fps = Some(60);
+        f299.bitrate = 3_690_000;
+        let mut f303 = video(303, 1080, "vp9", "video/webm");
+        f303.fps = Some(60);
+        f303.bitrate = 2_605_000;
+        let mut f399_60 = video(399, 1080, "av01.0.09M.08", "video/mp4");
+        f399_60.fps = Some(60);
+        f399_60.bitrate = 1_374_000;
+        let mut f721 = video(721, 1080, "av01.0.09M.08", "video/mp4");
+        f721.fps = Some(60);
+        f721.bitrate = 1_942_000;
+        f721.quality_label = Some("1080p60 Premium".into());
+        f721.is_premium = true;
+
+        // Future unknown itag flagged purely via qualityLabel.
+        let mut future_prem = video(999, 1080, "vp9", "video/webm");
+        future_prem.quality_label = Some("1080p Premium HDR".into());
+        future_prem.is_hdr = true;
+        assert!(future_prem.is_premium_video());
+
+        let en_audio = audio(
+            140,
+            "mp4a.40.2",
+            "audio/mp4",
+            Some(("en.4", "English original", true)),
+            Some("lang=en:acont=original"),
+        );
+
+        let sel = select_formats(
+            &[
+                f137,
+                f248,
+                f399,
+                f356,
+                f299,
+                f303,
+                f399_60,
+                f721,
+                en_audio.clone(),
+            ],
+            1080,
+        );
+        assert!(!sel.capped_by_max_height, "1080p cap keeps 1080p Premium");
+        let ranked_itags: Vec<u32> = sel.video.iter().map(|f| f.itag).collect();
+        assert_eq!(ranked_itags[0], 721, "1080p60 Premium ranks first");
+        assert_eq!(
+            ranked_itags[4], 356,
+            "1080p Premium ranks ahead of 1080p standard"
+        );
+
+        let qualities = sel.qualities();
+        assert_eq!(qualities[0].label, "1080p60 Premium · AV1");
+        assert!(qualities[0].is_premium);
+        assert!(
+            qualities
+                .iter()
+                .any(|q| q.label == "1080p60 · AV1" && !q.is_premium),
+            "standard AV1 1080p60 stays separate from Premium: {qualities:?}"
+        );
+        assert!(
+            qualities
+                .iter()
+                .any(|q| q.label == "1080p Premium · VP9" && q.is_premium),
+            "1080p Premium VP9 present: {qualities:?}"
+        );
+        assert!(
+            qualities
+                .iter()
+                .any(|q| q.label == "1080p · VP9" && !q.is_premium),
+            "standard VP9 1080p stays separate from Premium: {qualities:?}"
+        );
+
+        // MPD emits separate video AdaptationSets with <Label>Premium</Label> and NO <Role>
+        // (so Shaka ABR keeps standard + Premium in the same AdaptationSet).
+        let mpd = synthesize_dash_mpd(180.0, &sel.video, &sel.audio, &[], |f| {
+            format!("/s/{}", f.representation_id())
+        });
+        assert_eq!(
+            mpd.matches("<Label>Premium</Label>").count(),
+            2,
+            "one Premium AdaptationSet per codec (vp9 + av01):\n{mpd}"
+        );
+        let video_blocks: Vec<&str> = mpd
+            .split("<AdaptationSet ")
+            .skip(1)
+            .filter(|b| b.contains(r#"contentType="video""#))
+            .collect();
+        assert_eq!(video_blocks.len(), 5, "3 standard + 2 premium sets");
+        for block in &video_blocks {
+            assert!(
+                !block.contains("<Role "),
+                "video sets must not split Shaka ABR roles:\n{block}"
+            );
+            if block.contains("<Label>Premium</Label>") {
+                assert!(
+                    block.contains(r#"id="356""#) || block.contains(r#"id="721""#),
+                    "only premium reps in Premium set:\n{block}"
+                );
+                assert!(
+                    !block.contains(r#"id="248""#) && !block.contains(r#"id="399""#),
+                    "standard reps must not be in Premium set:\n{block}"
+                );
+            }
+        }
+
+        // Height cap below 1080p removes 1080p Premium too.
+        let mut f136 = video(136, 720, "avc1.4d401f", "video/mp4");
+        f136.bitrate = 1_200_000;
+        let capped = select_formats(&[f136, future_prem, en_audio], 720);
+        assert!(capped.capped_by_max_height);
+        assert!(capped.video.iter().all(|f| !f.is_premium_video()));
     }
 }

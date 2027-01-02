@@ -1156,10 +1156,22 @@ fn demo_media_url(video_id: &str, asset: Option<&str>) -> String {
 }
 
 fn qualities_for(max_height: u16) -> Vec<TubeQualityOption> {
-    [2160u16, 1440, 1080, 720, 480, 360]
-        .into_iter()
-        .filter(|h| *h <= max_height.max(360))
-        .map(|height| TubeQualityOption {
+    let cap = max_height.max(360);
+    let mut out = Vec::new();
+    for height in [2160u16, 1440, 1080, 720, 480, 360] {
+        if height > cap {
+            continue;
+        }
+        if height == 1080 {
+            out.push(TubeQualityOption {
+                height: 1080,
+                fps: 60,
+                codec: "av01".to_string(),
+                label: "1080p60 Premium · AV1".to_string(),
+                is_premium: true,
+            });
+        }
+        out.push(TubeQualityOption {
             height,
             fps: if height >= 1080 { 60 } else { 30 },
             codec: if height > 1080 { "vp9" } else { "avc1" }.to_string(),
@@ -1169,8 +1181,10 @@ fn qualities_for(max_height: u16) -> Vec<TubeQualityOption> {
                 1080 => "1080p60 HD".to_string(),
                 h => format!("{h}p"),
             },
-        })
-        .collect()
+            is_premium: false,
+        });
+    }
+    out
 }
 
 fn related_for(crypto: &Crypto, video: &DemoVideo, now: i64) -> Vec<TubeVideoSummary> {
@@ -1675,6 +1689,14 @@ mod tests {
         assert_eq!(watch.captions.len(), 2);
         assert!(watch.captions[0].vtt_url.ends_with("/captions.en.vtt"));
         assert_eq!(watch.qualities[0].height, 2160);
+        assert!(watch
+            .qualities
+            .iter()
+            .any(|q| q.height == 1080 && q.is_premium));
+        assert!(watch
+            .qualities
+            .iter()
+            .any(|q| q.height == 1080 && !q.is_premium));
         assert!(watch.storyboard.is_some());
         let cats: HashSet<_> = watch
             .sponsor_segments

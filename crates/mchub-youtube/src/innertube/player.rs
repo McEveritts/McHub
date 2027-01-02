@@ -11,7 +11,8 @@ use crate::egress::{
 };
 use crate::error::YouTubeError;
 use crate::formats::{
-    xtags_is_drc, AudioTrackInfo, ByteRange, CodecFamily, FormatKind, MediaFormat,
+    is_premium_video_itag, quality_label_is_premium, xtags_is_drc, AudioTrackInfo, ByteRange,
+    CodecFamily, FormatKind, MediaFormat,
 };
 use crate::jsc::JscSolution;
 use crate::live::{is_text_mime, parse_live_facts, LiveFacts};
@@ -230,6 +231,12 @@ fn transfer_from_color(v: &Value) -> Option<u8> {
 
 /// Parse one entry of `streamingData.formats[]` / `adaptiveFormats[]`.
 pub fn parse_format(v: &Value, from_progressive_list: bool) -> Option<PendingFormat> {
+    if v.get("drmFamilies")
+        .and_then(Value::as_array)
+        .is_some_and(|families| !families.is_empty())
+    {
+        return None;
+    }
     let itag = u32::try_from(json_u64(v.get("itag")?)?).ok()?;
     let (mime_type, codecs) = split_mime(v.get("mimeType").and_then(Value::as_str)?);
     let (base_url, sig_challenge, sig_param) =
@@ -299,13 +306,20 @@ pub fn parse_format(v: &Value, from_progressive_list: bool) -> Option<PendingFor
         }
     });
     let xtags = v.get("xtags").and_then(Value::as_str).map(String::from);
+    let quality_label = v
+        .get("qualityLabel")
+        .and_then(Value::as_str)
+        .map(String::from);
     let transfer = transfer_from_color(v);
     let is_hdr = matches!(transfer, Some(16 | 18))
         || v.pointer("/colorInfo/primaries").and_then(Value::as_str)
             == Some("COLOR_PRIMARIES_BT2020")
-        || v.get("qualityLabel")
-            .and_then(Value::as_str)
-            .is_some_and(|q| q.contains("HDR"));
+        || quality_label.as_deref().is_some_and(|q| q.contains("HDR"));
+    let is_premium = !is_audio
+        && (is_premium_video_itag(itag)
+            || quality_label
+                .as_deref()
+                .is_some_and(quality_label_is_premium));
     let format = MediaFormat {
         itag,
         url: base_url,
@@ -327,10 +341,7 @@ pub fn parse_format(v: &Value, from_progressive_list: bool) -> Option<PendingFor
             .get("fps")
             .and_then(json_u64)
             .and_then(|f| u32::try_from(f).ok()),
-        quality_label: v
-            .get("qualityLabel")
-            .and_then(Value::as_str)
-            .map(String::from),
+        quality_label,
         content_length: v.get("contentLength").and_then(json_u64),
         approx_duration_ms: v.get("approxDurationMs").and_then(json_u64),
         init_range: byte_range(v.get("initRange")),
@@ -349,6 +360,7 @@ pub fn parse_format(v: &Value, from_progressive_list: bool) -> Option<PendingFor
         xtags,
         is_hdr,
         transfer_characteristics: transfer,
+        is_premium,
         loudness_db: v.get("loudnessDb").and_then(Value::as_f64),
         last_modified: v
             .get("lastModified")
@@ -1095,5 +1107,84 @@ mod tests {
             chapters_from_description("1:00 a\n2:00 b\n3:00 c").is_empty(),
             "must start at 0:00"
         );
+    }
+
+    #[test]
+    fn parse_format_detects_premium_video_and_skips_drm_streams() {
+        let base_url =
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?expire=1900000000&clen=9000000";
+        let f356 = parse_format(
+            &json!({
+                "itag": 356,
+                "url": base_url,
+                "mimeType": "video/webm; codecs=\"vp9\"",
+                "bitrate": 4_500_000,
+                "width": 1920,
+                "height": 1080,
+                "fps": 30,
+                "qualityLabel": "1080p Premium",
+                "contentLength": "9000000",
+                "initRange": {"start": "0", "end": "219"},
+                "indexRange": {"start": "220", "end": "1400"}
+            }),
+            false,
+        )
+        .expect("356 parses");
+        assert!(f356.format.is_premium);
+        assert!(f356.format.is_premium_video());
+        assert_eq!(f356.format.quality_label.as_deref(), Some("1080p Premium"));
+
+        let f721 = parse_format(
+            &json!({
+                "itag": 721,
+                "url": base_url,
+                "mimeType": "video/mp4; codecs=\"av01.0.09M.08\"",
+                "bitrate": 2_200_000,
+                "width": 1920,
+                "height": 1080,
+                "fps": 60,
+                "qualityLabel": "1080p60 Premium",
+                "contentLength": "9000000",
+                "initRange": {"start": "0", "end": "699"},
+                "indexRange": {"start": "700", "end": "1400"}
+            }),
+            false,
+        )
+        .expect("721 parses");
+        assert!(f721.format.is_premium);
+        assert!(f721.format.is_premium_video());
+        assert_eq!(f721.format.fps, Some(60));
+
+        // Audio streams are never flagged as Premium video even if an unexpected label appears.
+        let audio_141 = parse_format(
+            &json!({
+                "itag": 141,
+                "url": base_url,
+                "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                "bitrate": 256_000,
+                "qualityLabel": "Premium",
+                "contentLength": "9000000"
+            }),
+            false,
+        )
+        .expect("141 parses");
+        assert!(!audio_141.format.is_premium);
+        assert!(!audio_141.format.is_premium_video());
+
+        // DRM-protected streams cannot play through MSE without a CDM license and are skipped.
+        let drm = parse_format(
+            &json!({
+                "itag": 356,
+                "url": base_url,
+                "mimeType": "video/webm; codecs=\"vp9\"",
+                "bitrate": 4_500_000,
+                "width": 1920,
+                "height": 1080,
+                "qualityLabel": "1080p Premium",
+                "drmFamilies": ["WIDEVINE", "PLAYREADY"]
+            }),
+            false,
+        );
+        assert!(drm.is_none(), "DRM formats must be skipped");
     }
 }

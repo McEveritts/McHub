@@ -7,9 +7,12 @@
 // NativeTextDisplayer: captions are native <video> TextTrack/VTTCue cues (styled via `video::cue`)
 // that keep rendering in iPhone native fullscreen and Picture-in-Picture.
 
-export const API_VERSION = 3;
+export const API_VERSION = 4;
 
 const SHAKA_URL = "/player/vendor/shaka-player-5.3.8/shaka-player.compiled.js";
+// Known YouTube enhanced-bitrate ("Premium") video itags:
+//   356 = 1080p VP9 (DASH), 616 = 1080p VP9 (HLS), 721 = 1080p / 1080p60 AV1 (DASH).
+const PREMIUM_VIDEO_ITAGS = new Set(["356", "616", "721"]);
 const REEXTRACT_HEADER = "x-tube-reextract";
 const STREAM_PATH = "/api/hub/tube/s/";
 const HTTP_GONE = 410;
@@ -244,6 +247,7 @@ function videoPreferences(codec) {
 }
 
 function startupConfig(options) {
+  const explicitCodec = codecPrefixes(options.codec).length > 0;
   return {
     abr: {
       enabled: true,
@@ -254,7 +258,10 @@ function startupConfig(options) {
     // Our own manifests declare a cautious minBufferTime that would delay the first frame. A
     // broadcast derives its distance from the edge from it, so there it stays.
     manifest: { dash: { ignoreMinBufferTime: !options.live } },
-    streaming: { rebufferingGoal: 0 },
+    // When codec is Auto, keep every browser-supported video codec family so Shaka's
+    // lowest-bandwidth-per-resolution filter does not drop 1080p Premium VP9 (356)
+    // when lower-bitrate standard AV1 (399) is present at the same resolution.
+    streaming: { rebufferingGoal: 0, dontChooseCodecs: !explicitCodec },
     preferredAudio: buildPreferredAudio(options.audioLang, options.audioLabel),
     preferredVideo: videoPreferences(options.codec),
   };
@@ -278,6 +285,23 @@ function dropPreload(state) {
   manager?.then((m) => m?.destroy()).catch(() => {});
 }
 
+function isPremiumVideoTrack(t) {
+  if (/\bpremium\b/i.test(String(t.videoLabel || ""))) {
+    return true;
+  }
+  const origId = String(t.originalVideoId || "").trim();
+  if (!origId) {
+    return false;
+  }
+  // Matches DASH Representation ids ("356", "721", "356-deadbeef") and HLS
+  // rendition URIs ("616/index.m3u8", "616-2/index.m3u8").
+  return origId.split(",").some((part) => {
+    const seg = part.trim().split("/")[0] || "";
+    const itag = seg.split("-")[0] || "";
+    return PREMIUM_VIDEO_ITAGS.has(itag);
+  });
+}
+
 function toVariantInfo(t) {
   return {
     id: Number(t.id),
@@ -289,6 +313,9 @@ function toVariantInfo(t) {
     bandwidth: Number(t.bandwidth || 0),
     language: String(t.language || ""),
     label: String(t.label || ""),
+    videoLabel: String(t.videoLabel || ""),
+    originalVideoId: String(t.originalVideoId || ""),
+    isPremium: isPremiumVideoTrack(t),
     audioRoles: Array.isArray(t.audioRoles) ? t.audioRoles.map(String) : [],
     active: Boolean(t.active),
   };
@@ -311,7 +338,7 @@ function codecPrefixes(raw) {
       return ["avc1", "avc3"];
     case "vp9":
     case "vp09":
-      return ["vp09", "vp9"];
+      return ["vp9", "vp09"];
     case "av1":
     case "av01":
       return ["av01"];
@@ -547,6 +574,7 @@ export function preloadShaka(player, optionsJson) {
   };
   config.manifest.dash.ignoreMinBufferTime = wanted.manifest.dash.ignoreMinBufferTime;
   config.streaming.rebufferingGoal = 0;
+  config.streaming.dontChooseCodecs = wanted.streaming.dontChooseCodecs;
   config.preferredAudio = wanted.preferredAudio;
   config.preferredVideo = wanted.preferredVideo;
   const start = Number(options.start);

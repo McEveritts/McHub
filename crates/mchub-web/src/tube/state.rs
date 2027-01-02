@@ -1417,14 +1417,14 @@ impl TubeUiContext {
                     None => {
                         shaka.set_abr(true, self.effective_max_height());
                         self.abr_auto.set(true);
-                        self.note_choice(|c| c.height_fps = None);
+                        self.note_choice(|c| c.quality = None);
                     }
                     Some(id) => {
                         if shaka.select_variant(id) {
                             self.abr_auto.set(false);
                             let picked = shaka.variants().into_iter().find(|v| v.id == id);
                             self.note_choice(|c| {
-                                c.height_fps = picked.map(|v| (v.height, v.high_frame_rate()));
+                                c.quality = picked.map(|v| v.quality_key());
                             });
                         }
                     }

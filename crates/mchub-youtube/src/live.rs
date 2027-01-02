@@ -703,10 +703,17 @@ impl LiveManifest<'_> {
 
     fn write_video(&self, w: &mut Writer<Vec<u8>>, set_id: &mut u32) -> XmlResult {
         let same_set = |a: &MediaFormat, b: &MediaFormat| {
-            a.codec_family == b.codec_family && a.mime_type == b.mime_type && a.is_hdr == b.is_hdr
+            a.codec_family == b.codec_family
+                && a.mime_type == b.mime_type
+                && a.is_hdr == b.is_hdr
+                && a.is_premium_video() == b.is_premium_video()
         };
         for set in grouped(self.video, same_set) {
-            adaptation_set(set_id, "video", &set[0].mime_type).write(w, |w| {
+            let mut element = adaptation_set(set_id, "video", &set[0].mime_type);
+            if set[0].is_premium_video() {
+                element.label = Some("Premium".to_string());
+            }
+            element.write(w, |w| {
                 if let Some(tc) = set.iter().find_map(|f| f.transfer_characteristics) {
                     w.create_element("SupplementalProperty")
                         .with_attribute((
@@ -1473,6 +1480,39 @@ pub(crate) mod tests {
         assert!(xml.contains(r#"type="static" mediaPresentationDuration="PT10.000S""#));
         assert!(xml.contains(r#"presentationTimeOffset="2000" startNumber="0""#));
         assert!(!xml.contains("minimumUpdatePeriod") && !xml.contains("UTCTiming"));
+    }
+
+    #[test]
+    fn live_manifest_splits_and_labels_premium_video_sets() {
+        let mut t = LiveTimeline::new(0, 0, 5000);
+        t.append(1, 5000, 5000);
+        let json = broadcast(json!({}));
+        let mut formats = formats_of(&json);
+        let mut prem = formats
+            .iter()
+            .find(|f| f.is_video() && f.codec_family == CodecFamily::Vp9)
+            .expect("vp9 format")
+            .clone();
+        prem.itag = 356;
+        prem.height = Some(1080);
+        prem.width = Some(1920);
+        prem.quality_label = Some("1080p Premium".into());
+        prem.is_premium = true;
+        prem.bitrate = 5_000_000;
+        formats.push(prem);
+        let selection = select_live_formats(&formats, 0);
+        let xml = LiveManifest {
+            timeline: &t,
+            window_ms: 60_000,
+            from_ms: None,
+            video: &selection.video,
+            audio: &selection.audio,
+            captions: &[],
+            clock: LiveClock::Ended { zero_ms: 0 },
+        }
+        .to_xml();
+        assert_eq!(xml.matches("<Label>Premium</Label>").count(), 1, "{xml}");
+        assert!(xml.contains(r#"id="356""#), "{xml}");
     }
 
     #[test]

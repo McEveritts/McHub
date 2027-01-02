@@ -266,6 +266,9 @@ pub struct TubeQualityOption {
     pub fps: u16,
     pub codec: String,
     pub label: String,
+    /// Enhanced-bitrate YouTube Premium rendition (`1080p Premium`, `1080p60 Premium`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_premium: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
@@ -1763,5 +1766,31 @@ mod tests {
             serde_json::to_string(&selection).expect("serialize"),
             r#"{"type":"group","kind":"artist","selected":true}"#
         );
+    }
+
+    #[test]
+    fn quality_option_premium_flag_roundtrips_and_defaults_false() {
+        let legacy: TubeQualityOption =
+            serde_json::from_str(r#"{"height":1080,"fps":30,"codec":"vp9","label":"1080p · VP9"}"#)
+                .expect("legacy json without is_premium");
+        assert!(!legacy.is_premium);
+        let serialized_standard = serde_json::to_string(&legacy).expect("serialize standard");
+        assert!(
+            !serialized_standard.contains("is_premium"),
+            "non-premium should omit default flag: {serialized_standard}"
+        );
+
+        let premium = TubeQualityOption {
+            height: 1080,
+            fps: 60,
+            codec: "av01".into(),
+            label: "1080p60 Premium · AV1".into(),
+            is_premium: true,
+        };
+        let serialized_premium = serde_json::to_string(&premium).expect("serialize premium");
+        assert!(serialized_premium.contains(r#""is_premium":true"#));
+        let back: TubeQualityOption =
+            serde_json::from_str(&serialized_premium).expect("deserialize premium");
+        assert_eq!(back, premium);
     }
 }
