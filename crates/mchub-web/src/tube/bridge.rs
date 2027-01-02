@@ -16,7 +16,7 @@ use web_sys::{HtmlElement, HtmlVideoElement};
 use crate::tube::prefetch::LinkHints;
 
 /// Must match `API_VERSION` exported by `js/youtube-bridge.js`.
-pub const TUBE_BRIDGE_API_VERSION: u32 = 3;
+pub const TUBE_BRIDGE_API_VERSION: u32 = 4;
 
 /// Shaka `shaka.util.Error.Severity.CRITICAL`.
 pub const SHAKA_SEVERITY_CRITICAL: u8 = 2;
@@ -41,13 +41,45 @@ pub struct ShakaVariantInfo {
     pub bandwidth: f64,
     pub language: String,
     pub label: String,
+    pub video_label: String,
+    pub original_video_id: String,
+    pub is_premium: bool,
     pub audio_roles: Vec<String>,
     pub active: bool,
+}
+
+fn original_video_id_is_premium(raw: &str) -> bool {
+    raw.split(',').any(|part| {
+        let seg = part.trim().split('/').next().unwrap_or_default();
+        let itag = seg.split('-').next().unwrap_or_default();
+        matches!(itag, "356" | "616" | "721")
+    })
 }
 
 impl ShakaVariantInfo {
     pub fn is_audio_only(&self) -> bool {
         self.height == 0
+    }
+
+    /// True when this variant is an enhanced-bitrate YouTube Premium rendition
+    /// (`1080p Premium` / `1080p60 Premium`).
+    pub fn is_premium_quality(&self) -> bool {
+        !self.is_audio_only()
+            && (self.is_premium
+                || self
+                    .video_label
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| w.eq_ignore_ascii_case("premium"))
+                || original_video_id_is_premium(&self.original_video_id))
+    }
+
+    /// Bucket key separating resolution, high frame rate, and Premium enhanced bitrate.
+    pub fn quality_key(&self) -> (u32, Option<u32>, bool) {
+        (
+            self.height,
+            self.high_frame_rate(),
+            self.is_premium_quality(),
+        )
     }
 
     /// True when two variants share the same audio rendition (language, label and roles).
@@ -63,14 +95,19 @@ impl ShakaVariantInfo {
         (fps.is_finite() && fps > 30.0).then_some(fps as u32)
     }
 
-    /// Human label such as `1080p60`, `720p`, or `Audio`.
+    /// Human label such as `1080p60 Premium`, `1080p Premium`, `1080p60`, `720p`, or `Audio`.
     pub fn quality_label(&self) -> String {
         if self.is_audio_only() {
             return "Audio".to_string();
         }
-        match self.high_frame_rate() {
+        let base = match self.high_frame_rate() {
             Some(fps) => format!("{}p{fps}", self.height),
             None => format!("{}p", self.height),
+        };
+        if self.is_premium_quality() {
+            format!("{base} Premium")
+        } else {
+            base
         }
     }
 
@@ -279,9 +316,10 @@ pub fn parse_text_tracks_json(raw: &str) -> Vec<ShakaTextTrackInfo> {
 }
 
 /// Collapses Shaka's variant list (one entry per audio x video pairing) into a quality menu:
-/// one entry per `height` + high-frame-rate bucket, scoped to the active audio track so changing
-/// resolution never switches the audio language, preferring the active variant and otherwise the
-/// highest bandwidth. Audio-only variants are excluded. Sorted best-first.
+/// one entry per `height` + high-frame-rate + Premium bucket, scoped to the active audio track so
+/// changing resolution never switches the audio language, preferring the active variant and
+/// otherwise the highest bandwidth. Audio-only variants are excluded. Sorted best-first, with
+/// Premium enhanced-bitrate rungs ahead of standard rungs at the same resolution and frame rate.
 pub fn quality_ladder(variants: &[ShakaVariantInfo]) -> Vec<ShakaVariantInfo> {
     let video_variants: Vec<&ShakaVariantInfo> =
         variants.iter().filter(|v| !v.is_audio_only()).collect();
@@ -307,11 +345,8 @@ pub fn quality_ladder(variants: &[ShakaVariantInfo]) -> Vec<ShakaVariantInfo> {
     };
     let mut ladder: Vec<ShakaVariantInfo> = Vec::new();
     for v in scoped {
-        let key = (v.height, v.high_frame_rate());
-        match ladder
-            .iter_mut()
-            .find(|e| (e.height, e.high_frame_rate()) == key)
-        {
+        let key = v.quality_key();
+        match ladder.iter_mut().find(|e| e.quality_key() == key) {
             Some(existing) => {
                 let better = (v.active && !existing.active)
                     || (v.active == existing.active && v.bandwidth > existing.bandwidth);
@@ -323,13 +358,35 @@ pub fn quality_ladder(variants: &[ShakaVariantInfo]) -> Vec<ShakaVariantInfo> {
         }
     }
     ladder.sort_by(|a, b| {
-        b.height.cmp(&a.height).then_with(|| {
-            b.high_frame_rate()
-                .unwrap_or(0)
-                .cmp(&a.high_frame_rate().unwrap_or(0))
-        })
+        b.height
+            .cmp(&a.height)
+            .then_with(|| {
+                b.high_frame_rate()
+                    .unwrap_or(0)
+                    .cmp(&a.high_frame_rate().unwrap_or(0))
+            })
+            .then_with(|| b.is_premium_quality().cmp(&a.is_premium_quality()))
     });
     ladder
+}
+
+/// Finds the ladder entry matching a previously chosen `(height, high_frame_rate, is_premium)`.
+/// Falls back to the same `(height, high_frame_rate)` if a re-extraction no longer carries the
+/// Premium rendition (e.g. after falling back to a non-Premium client).
+pub fn find_quality_variant(
+    variants: &[ShakaVariantInfo],
+    wanted: (u32, Option<u32>, bool),
+) -> Option<ShakaVariantInfo> {
+    let ladder = quality_ladder(variants);
+    ladder
+        .iter()
+        .find(|v| v.quality_key() == wanted)
+        .or_else(|| {
+            ladder
+                .iter()
+                .find(|v| (v.height, v.high_frame_rate()) == (wanted.0, wanted.1))
+        })
+        .cloned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,6 +1150,9 @@ mod tests {
             bandwidth: bw,
             language: "en".into(),
             label: "English".into(),
+            video_label: String::new(),
+            original_video_id: String::new(),
+            is_premium: false,
             audio_roles: vec!["main".into()],
             active,
         }
@@ -1309,5 +1369,113 @@ mod tests {
         assert!(!is_in_pip());
         update_tube_position_state(10.0, 1.0, 5.0);
         clear_tube_media_session();
+    }
+
+    #[test]
+    fn premium_variants_annotate_label_bucket_and_restore_cleanly() {
+        // Parses explicit isPremium, DASH videoLabel, DASH originalVideoId, and HLS originalVideoId.
+        let raw = r#"[
+            {"id":1,"width":1920,"height":1080,"frameRate":30,"videoCodec":"vp9","bandwidth":4500000,"language":"en","label":"English","videoLabel":"Premium","originalVideoId":"356","isPremium":true,"audioRoles":["main"],"active":true},
+            {"id":2,"width":1920,"height":1080,"frameRate":30,"videoCodec":"avc1.640028","bandwidth":2500000,"language":"en","label":"English","originalVideoId":"137","audioRoles":["main"],"active":false},
+            {"id":3,"width":1920,"height":1080,"frameRate":60,"videoCodec":"av01.0.09M.08","bandwidth":1942000,"language":"en","label":"English","videoLabel":"Premium","originalVideoId":"721","audioRoles":["main"],"active":false},
+            {"id":4,"width":1920,"height":1080,"frameRate":60,"videoCodec":"avc1.64002a","bandwidth":3690000,"language":"en","label":"English","originalVideoId":"299","audioRoles":["main"],"active":false},
+            {"id":5,"width":1280,"height":720,"frameRate":30,"videoCodec":"avc1.4d401f","bandwidth":1200000,"language":"en","label":"English","originalVideoId":"136","audioRoles":["main"],"active":false}
+        ]"#;
+        let variants = parse_variants_json(raw);
+        assert_eq!(variants.len(), 5);
+        assert!(variants[0].is_premium_quality());
+        assert_eq!(variants[0].quality_label(), "1080p Premium");
+        assert!(!variants[1].is_premium_quality());
+        assert_eq!(variants[1].quality_label(), "1080p");
+        assert!(variants[2].is_premium_quality());
+        assert_eq!(variants[2].quality_label(), "1080p60 Premium");
+        assert!(!variants[3].is_premium_quality());
+        assert_eq!(variants[3].quality_label(), "1080p60");
+
+        // HLS itag 616 and hashed DASH ids are recognized even without isPremium/videoLabel.
+        let hls_616 = parse_variant_json(
+            r#"{"id":9,"height":1080,"frameRate":30,"videoCodec":"vp09.00.40.08","originalVideoId":"616/index.m3u8"}"#,
+        )
+        .unwrap();
+        assert!(hls_616.is_premium_quality());
+        assert_eq!(hls_616.quality_label(), "1080p Premium");
+        let dashed_356 = parse_variant_json(
+            r#"{"id":10,"height":1080,"frameRate":30,"videoCodec":"vp9","originalVideoId":"356-deadbeef"}"#,
+        )
+        .unwrap();
+        assert!(dashed_356.is_premium_quality());
+        let audio_only =
+            parse_variant_json(r#"{"id":11,"height":0,"isPremium":true,"videoLabel":"Premium"}"#)
+                .unwrap();
+        assert!(!audio_only.is_premium_quality());
+        assert_eq!(audio_only.quality_label(), "Audio");
+
+        // Ladder keeps Premium separate from and ahead of standard at both 60fps and 30fps,
+        // even when 1080p60 Premium AV1 (1.94 Mbps) has lower bitrate than 1080p60 H.264 (3.69 Mbps).
+        let ladder = quality_ladder(&variants);
+        let labels: Vec<String> = ladder.iter().map(|v| v.quality_label()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "1080p60 Premium",
+                "1080p60",
+                "1080p Premium",
+                "1080p",
+                "720p",
+            ]
+        );
+        assert_eq!(ladder[0].id, 3);
+        assert_eq!(ladder[1].id, 4);
+        assert_eq!(ladder[2].id, 1);
+        assert_eq!(ladder[3].id, 2);
+
+        // Choice restoration distinguishes Premium vs standard, and falls back to standard if
+        // Premium disappears on a fallback client.
+        assert_eq!(
+            find_quality_variant(&variants, (1080, Some(60), true)).map(|v| v.id),
+            Some(3)
+        );
+        assert_eq!(
+            find_quality_variant(&variants, (1080, Some(60), false)).map(|v| v.id),
+            Some(4)
+        );
+        assert_eq!(
+            find_quality_variant(&variants, (1080, None, true)).map(|v| v.id),
+            Some(1)
+        );
+        assert_eq!(
+            find_quality_variant(&variants, (1080, None, false)).map(|v| v.id),
+            Some(2)
+        );
+        let standard_only: Vec<ShakaVariantInfo> = variants
+            .iter()
+            .filter(|v| !v.is_premium_quality())
+            .cloned()
+            .collect();
+        assert_eq!(
+            find_quality_variant(&standard_only, (1080, None, true)).map(|v| v.id),
+            Some(2),
+            "falls back to standard 1080p if Premium is no longer offered"
+        );
+    }
+
+    #[test]
+    fn js_bridge_keeps_auto_codecs_and_exports_premium_variant_fields() {
+        let bridge = include_str!("../../js/youtube-bridge.js");
+        assert!(
+            bridge.contains(&format!(
+                "export const API_VERSION = {TUBE_BRIDGE_API_VERSION};"
+            )),
+            "JS API_VERSION must match TUBE_BRIDGE_API_VERSION"
+        );
+        for token in [
+            "dontChooseCodecs",
+            "videoLabel",
+            "originalVideoId",
+            "isPremium",
+            "PREMIUM_VIDEO_ITAGS",
+        ] {
+            assert!(bridge.contains(token), "bridge missing {token}");
+        }
     }
 }

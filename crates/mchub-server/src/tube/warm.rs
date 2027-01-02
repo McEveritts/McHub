@@ -357,4 +357,38 @@ mod tests {
         let none = FormatSelection::default();
         assert!(first_formats(&none, &TubePrefs::default(), &StartPicks::default()).is_empty());
     }
+
+    #[test]
+    fn premium_1080p_is_warmed_ahead_of_standard_at_the_same_height() {
+        let mut formats = vec![
+            video(247, "vp9", 720, 30),
+            video(248, "vp9", 1080, 30),
+            video(356, "vp9", 1080, 30),
+            audio(140, "en-US", true, false),
+        ];
+        formats[2]["quality_label"] = "1080p Premium".into();
+        formats[2]["is_premium"] = true.into();
+        formats[2]["bitrate"] = 4_500_000.into();
+        let formats: Vec<MediaFormat> = formats
+            .into_iter()
+            .map(|mut f| {
+                f["content_length"] = 1_000_000.into();
+                f["init_range"] = serde_json::json!({ "start": 0, "end": 99 });
+                f["index_range"] = serde_json::json!({ "start": 100, "end": 199 });
+                serde_json::from_value(f).expect("format")
+            })
+            .collect();
+        let sel = select_formats(&formats, 0);
+        let picks = StartPicks {
+            video: vec![pick(CodecFamily::Vp9, 1080, false)],
+            audio_itags: vec![140],
+        };
+        assert_eq!(
+            first_formats(&sel, &TubePrefs::default(), &picks)
+                .into_iter()
+                .map(|(f, _)| f.itag)
+                .collect::<Vec<_>>(),
+            vec![356, 140]
+        );
+    }
 }

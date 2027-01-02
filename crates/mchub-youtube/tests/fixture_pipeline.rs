@@ -284,6 +284,87 @@ fn format_selection_and_dash_synthesis() {
 }
 
 #[test]
+fn premium_video_pipeline_preserves_356_and_721_in_mpd_and_qualities() {
+    let mut json = json_fixture("player_tv_cipher.json");
+    let adaptive = json["streamingData"]["adaptiveFormats"]
+        .as_array_mut()
+        .expect("adaptiveFormats");
+    let base_url =
+        "https://rr1---sn-test.googlevideo.com/videoplayback?expire=1900000000&n=nChallengeA&clen=48000000";
+    adaptive.push(serde_json::json!({
+        "itag": 356,
+        "url": base_url,
+        "mimeType": "video/webm; codecs=\"vp9\"",
+        "bitrate": 4_800_000,
+        "width": 1920,
+        "height": 1080,
+        "fps": 30,
+        "qualityLabel": "1080p Premium",
+        "contentLength": "48000000",
+        "approxDurationMs": "213000",
+        "initRange": {"start": "0", "end": "219"},
+        "indexRange": {"start": "220", "end": "1400"}
+    }));
+    adaptive.push(serde_json::json!({
+        "itag": 721,
+        "url": base_url,
+        "mimeType": "video/mp4; codecs=\"av01.0.09M.08\"",
+        "bitrate": 2_400_000,
+        "width": 1920,
+        "height": 1080,
+        "fps": 60,
+        "qualityLabel": "1080p60 Premium",
+        "contentLength": "48000000",
+        "approxDurationMs": "213000",
+        "initRange": {"start": "0", "end": "699"},
+        "indexRange": {"start": "700", "end": "1400"}
+    }));
+    adaptive.push(serde_json::json!({
+        "itag": 356,
+        "url": base_url,
+        "mimeType": "video/webm; codecs=\"vp9\"",
+        "bitrate": 5_000_000,
+        "width": 1920,
+        "height": 1080,
+        "fps": 30,
+        "qualityLabel": "1080p Premium",
+        "drmFamilies": ["WIDEVINE"]
+    }));
+
+    check_playability(&json).expect("playable");
+    let player = parse_player_response(&json, VID).expect("player parses");
+    let solution = fake_solution(&player.n_challenges(), &player.sig_challenges());
+    let formats = finalize_formats(&player.formats, Some(&solution), None, true);
+    let selection = select_formats(&formats, 0);
+
+    // DRM duplicate was skipped; both 721 and 356 survived and rank ahead of standard 1080p.
+    let video_itags: Vec<u32> = selection.video.iter().map(|f| f.itag).collect();
+    assert_eq!(video_itags[0], 721, "{video_itags:?}");
+    assert_eq!(video_itags[1], 356, "{video_itags:?}");
+    assert_eq!(
+        video_itags.iter().filter(|&&id| id == 356).count(),
+        1,
+        "DRM 356 must be dropped"
+    );
+
+    let qualities = selection.qualities();
+    assert_eq!(qualities[0].label, "1080p60 Premium · AV1");
+    assert!(qualities[0].is_premium);
+    assert_eq!(qualities[1].label, "1080p Premium · VP9");
+    assert!(qualities[1].is_premium);
+    assert!(qualities
+        .iter()
+        .any(|q| q.label == "1080p · VP9" && !q.is_premium));
+
+    let mpd = synthesize_dash_mpd(213.0, &selection.video, &selection.audio, &[], |f| {
+        format!("/api/hub/tube/s/{}", f.representation_id())
+    });
+    assert_eq!(mpd.matches("<Label>Premium</Label>").count(), 2, "{mpd}");
+    assert!(mpd.contains(r#"id="356""#));
+    assert!(mpd.contains(r#"id="721""#));
+}
+
+#[test]
 fn search_initial_page_reads_primary_contents_despite_response_commands() {
     let json = json_fixture("search_initial.json");
     let page = parse_search_response(&json, "rust", "all");

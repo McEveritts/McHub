@@ -101,7 +101,7 @@ fn add_extras(answer: TubeSegmentsResponse, watch: &mut TubeWatchResponse) -> bo
 /// What the viewer picked in the player menus. A repair that loads the video again puts it back.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Choices {
-    pub height_fps: Option<(u32, Option<u32>)>,
+    pub quality: Option<(u32, Option<u32>, bool)>,
     pub audio: Option<TubeAudioTrackOption>,
     pub caption: Option<Option<String>>,
 }
@@ -1867,6 +1867,7 @@ mod tests {
                     fps: 30,
                     codec: (*c).to_string(),
                     label: "720p".into(),
+                    is_premium: false,
                 })
                 .collect(),
             ..TubeWatchResponse::default()

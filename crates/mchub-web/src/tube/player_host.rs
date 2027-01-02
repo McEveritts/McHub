@@ -634,9 +634,17 @@ async fn load_media(tube: TubeUiContext, epoch: u64) {
                     frame_rate: f64::from(q.fps),
                     video_codec: q.codec.clone(),
                     audio_codec: "mp4a.40.2".to_string(),
-                    bandwidth: f64::from(q.height) * 4_000.0,
+                    bandwidth: f64::from(q.height) * 4_000.0
+                        + if q.is_premium { 2_000_000.0 } else { 0.0 },
                     language: "en".to_string(),
                     label: "English".to_string(),
+                    video_label: if q.is_premium {
+                        "Premium".to_string()
+                    } else {
+                        String::new()
+                    },
+                    original_video_id: String::new(),
+                    is_premium: q.is_premium,
                     audio_roles: vec!["main".to_string()],
                     active: q.height == 360,
                 })
@@ -702,11 +710,8 @@ fn restore_choices(tube: TubeUiContext, player: &ShakaPlayer) {
     if let Some(track) = choices.audio {
         tube.select_audio_track(track);
     }
-    if let Some(picked) = choices.height_fps {
-        let same = quality_ladder(&player.variants())
-            .into_iter()
-            .find(|v| (v.height, v.high_frame_rate()) == picked);
-        if let Some(variant) = same {
+    if let Some(picked) = choices.quality {
+        if let Some(variant) = bridge::find_quality_variant(&player.variants(), picked) {
             tube.select_quality(Some(variant.id));
         }
     }
@@ -2463,7 +2468,7 @@ fn PlayerControls(
                                     .map(|v| {
                                         let id = v.id;
                                         let label = quality_option_label(&v);
-                                        let (h, fps) = (v.height, v.high_frame_rate());
+                                        let key = v.quality_key();
                                         view! {
                                             <MenuItem
                                                 label=label
@@ -2472,7 +2477,7 @@ fn PlayerControls(
                                                         && tube
                                                             .active_variant
                                                             .get()
-                                                            .is_some_and(|a| a.height == h && a.high_frame_rate() == fps)
+                                                            .is_some_and(|a| a.quality_key() == key)
                                                 })
                                                 on_select=Callback::new(move |_| tube.select_quality(Some(id)))
                                                 menu=menu
@@ -3549,6 +3554,14 @@ mod tests {
 
         assert_eq!(quality_value_label(true, Some("1080p")), "Auto (1080p)");
         assert_eq!(quality_value_label(true, Some("1080p60")), "Auto (1080p60)");
+        assert_eq!(
+            quality_value_label(true, Some("1080p Premium")),
+            "Auto (1080p Premium)"
+        );
+        assert_eq!(
+            quality_value_label(false, Some("1080p60 Premium")),
+            "1080p60 Premium"
+        );
         assert_eq!(quality_value_label(true, None), "Auto");
         assert_eq!(quality_value_label(true, Some("  ")), "Auto");
         assert_eq!(quality_value_label(false, Some("720p")), "720p");
@@ -3561,6 +3574,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(quality_option_label(&vp9_4k), "2160p60 · VP9");
+        let vp9_1080_premium = ShakaVariantInfo {
+            height: 1080,
+            frame_rate: 30.0,
+            video_codec: "vp9".to_string(),
+            is_premium: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            quality_option_label(&vp9_1080_premium),
+            "1080p Premium · VP9"
+        );
+        let av1_1080p60_premium = ShakaVariantInfo {
+            height: 1080,
+            frame_rate: 60.0,
+            video_codec: "av01.0.09M.08".to_string(),
+            video_label: "Premium".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            quality_option_label(&av1_1080p60_premium),
+            "1080p60 Premium · AV1"
+        );
         let unknown_720 = ShakaVariantInfo {
             height: 720,
             frame_rate: 30.0,
