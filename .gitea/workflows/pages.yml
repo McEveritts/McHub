@@ -1,0 +1,51 @@
+name: Pages
+
+# Publishes the project site on Gitea Pages: https://gitea-pages.mcbuild.site/mcflow-group/McHub/
+# Gitea Pages serves the gh-pages branch, which holds only the newest build. GitHub Pages has its own
+# workflow in .github/workflows/pages.yml.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "docs/screenshots/**"
+      - "docs/social-preview.png"
+      - "assets/icon.svg"
+      - "public/fonts/**"
+      - "public/icons/icon-192.png"
+      - "public/apple-touch-icon.png"
+      - "public/LICENSE-Lucide.txt"
+      - "scripts/stage_pages.sh"
+      - ".gitea/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: [self-hosted, linux]
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: bash scripts/stage_pages.sh _pages
+      - name: Push the site to gh-pages
+        working-directory: _pages
+        env:
+          GITEA_TOKEN: ${{ secrets.GITEA_TOKEN }}
+        run: |
+          test -s index.html
+          git init -q -b gh-pages
+          git add -A -f
+          git -c user.name=gitea-actions -c user.email=gitea-actions@noreply.localhost \
+            commit -qm "Site from $GITHUB_SHA"
+          git -c credential.helper= \
+            -c credential.helper='!f() { echo username=gitea-actions; echo "password=$GITEA_TOKEN"; }; f' \
+            push -q --force "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" gh-pages
