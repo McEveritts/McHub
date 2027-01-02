@@ -17,8 +17,8 @@ A pass counts only when all of this holds:
 - It ran for a pull request, or for a push to a protected branch. Runs started by hand never count
   and never skip: use "Run workflow" to get a full run.
 - It ran on this runner, after the newest change to the tools it uses, in the last MAX_AGE_DAYS.
-- It did the work itself. A job that stopped early because of an older pass does not count, or such
-  jobs could vouch for each other for ever.
+- It did the work itself: the step named in LAST_WORK_STEP succeeded. A job that stopped early
+  because of an older pass does not count, or such jobs could vouch for each other for ever.
 
 Gitea cannot see a change to the runner's settings or to the repository's Actions variables and
 secrets. After one of those, use "Run workflow" as well.
@@ -50,10 +50,13 @@ ALREADY_PASSED = 42
 RUN_THE_JOB = 1
 
 MAX_AGE_DAYS = 7
-# A job that did the work took at least this many seconds; the shortest one on record took 157. A job
-# that stops early takes its checkout (34 s at most so far) plus this script, which the workflow
-# stops after 45 s.
-SHORTEST_REAL_RUN = 120
+# A job that stops early ends as a success too, but Gitea lists the steps it left out as skipped. So
+# this step tells the two apart. The time a job took does not, because it depends on the machine.
+LAST_WORK_STEP = {
+    "lint-and-test": "Tests of the web app",
+    "wasm-and-dist": "Build the web app",
+    "browser-smoke": "Browser tests",
+}
 # How far to look: commits in the history, and how many of those to ask Gitea about.
 MAX_COMMITS = 100
 MAX_LOOKUPS = 8
@@ -181,8 +184,10 @@ def counts(event: str, path: str) -> bool:
 def passed(entry: dict, job: str, runner: str, not_before: datetime) -> bool:
     if (entry["name"], entry["conclusion"], entry["runner_name"]) != (job, "success", runner):
         return False
-    started, ended = (datetime.fromisoformat(entry[key]) for key in ("started_at", "completed_at"))
-    return started > not_before and (ended - started).total_seconds() >= SHORTEST_REAL_RUN
+    if datetime.fromisoformat(entry["started_at"]) <= not_before:
+        return False
+    work = (LAST_WORK_STEP[job], "success")
+    return any((step["name"], step["conclusion"]) == work for step in entry["steps"])
 
 
 def find_pass(
@@ -328,9 +333,13 @@ class FingerprintTest(unittest.TestCase):
     def test_a_job_that_stops_early_is_never_taken_for_a_real_run(self) -> None:
         workflows = Path(__file__).resolve().parents[1] / ".gitea/workflows"
         ci = (workflows / WORKFLOW).read_text(encoding="utf-8")
-        limits = re.findall(r"timeout (\d+) python3 scripts/ci_reuse\.py", ci)
-        self.assertEqual(len(limits), 1)
-        self.assertLessEqual(int(limits[0]) + 60, SHORTEST_REAL_RUN)
+        # ["", name of job 1, text of job 1, name of job 2, ...]
+        parts = re.split(r"^  ([\w-]+):\n", ci.partition("\njobs:\n")[2], flags=re.MULTILINE)
+        jobs = dict(zip(parts[1::2], parts[2::2], strict=True))
+        skipped = "        if: steps.earlier.outputs.already_passed != 'true'\n"
+        self.assertEqual(LAST_WORK_STEP.keys(), NOT_READ.keys())
+        for job, step in LAST_WORK_STEP.items():
+            self.assertEqual(jobs[job].count(f"      - name: {step}\n{skipped}"), 1, job)
 
     def test_no_crate_or_browser_test_opens_an_unread_file(self) -> None:
         root = Path(__file__).resolve().parents[1]
@@ -365,7 +374,16 @@ class FindPassTest(unittest.TestCase):
         "completed_at": "2026-01-03T00:10:00Z",
         "runner_name": "this",
         "html_url": "https://gitea.example/job",
+        "steps": [
+            {"name": "Tests", "conclusion": "success"},
+            {"name": "Tests of the web app", "conclusion": "success"},
+        ],
     }
+    STOPPED_EARLY = [
+        {"name": "Set up job", "conclusion": "success"},
+        {"name": "Tests", "conclusion": "skipped"},
+        {"name": "Tests of the web app", "conclusion": "skipped"},
+    ]
 
     def proven(self, run: dict | None = None, job: dict | None = None) -> bool:
         def fetch(path: str, **query: str) -> list[dict]:
@@ -385,6 +403,9 @@ class FindPassTest(unittest.TestCase):
         self.assertTrue(self.proven())
         self.assertTrue(self.proven({"event": "push", "path": "ci.yml@refs/heads/nightly"}))
 
+    def test_a_quick_pass_counts(self) -> None:
+        self.assertTrue(self.proven(job={"completed_at": "2026-01-03T00:00:44Z"}))
+
     def test_other_runs_do_not_count(self) -> None:
         for run in (
             {"id": 9},  # this one
@@ -403,8 +424,8 @@ class FindPassTest(unittest.TestCase):
             {"conclusion": "cancelled"},
             {"conclusion": None, "completed_at": None},  # still running
             {"runner_name": "other"},
-            {"completed_at": "2026-01-03T00:00:09Z"},  # stopped early itself
-            {"completed_at": "2026-01-03T00:01:20Z"},  # the same on a busy machine
+            {"steps": self.STOPPED_EARLY},
+            {"steps": []},
             {"started_at": "2026-01-01T00:00:00Z"},  # before the tools changed
         ):
             self.assertFalse(self.proven(job=job), job)
@@ -495,7 +516,15 @@ class CommandTest(unittest.TestCase):
             "started_at": (now - timedelta(minutes=10)).isoformat(),
             "completed_at": now.isoformat(),
         }
-        return [{**FindPassTest.JOB, "name": job, **times} for job in self.passed_jobs]
+        return [
+            {
+                **FindPassTest.JOB,
+                "name": job,
+                "steps": [{"name": LAST_WORK_STEP[job], "conclusion": "success"}],
+                **times,
+            }
+            for job in self.passed_jobs
+        ]
 
     def run_for(self, job: str) -> tuple[int, str]:
         with contextlib.redirect_stdout(io.StringIO()) as output:
