@@ -1,6 +1,6 @@
 name: Pages
 
-# Publishes the project site on Gitea Pages: https://gitea-pages.mcbuild.site/mcflow-group/McHub/
+# Publishes the project site on Gitea Pages: https://pages.mcbuild.site/mcflow-group/McHub/
 # Gitea Pages serves the gh-pages branch, which holds only the newest build. GitHub Pages has its own
 # workflow in .github/workflows/pages.yml.
 
