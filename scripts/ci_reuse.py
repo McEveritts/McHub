@@ -1,27 +1,27 @@
 #!/usr/bin/env python3
-"""Tell a GitLab CI job that the same job already passed on the same files.
+"""Tell a CI job that the same job already passed on the same files.
 
-    python3 scripts/ci_reuse.py "$CI_JOB_NAME"   # inside a CI job
-    python3 scripts/ci_reuse.py --self-test      # tests this script, no network needed
+    python3 scripts/ci_reuse.py "$GITHUB_JOB"  # inside a CI job
+    python3 scripts/ci_reuse.py --self-test    # tests this script, no network needed
 
 Exit codes: 42 the job already passed on these files, so it can stop here. Anything else,
 including a crash of this script, means "run the job".
 
 A pass counts only when all of this holds:
 
-- GitLab's own job list says so. Nothing on the runner's disk is trusted, because every job and
+- Gitea's own job list says so. Nothing on the runner's disk is trusted, because every job and
   every local process on that machine could write it.
 - The commit it ran on has the same files as this one, apart from those listed in NOT_READ for the
-  job. `.gitlab-ci.yml`, this script and rust-toolchain.toml always count, so a change to what a
-  job does or to the pinned toolchain runs everything again.
-- It ran for a merge request, or for a push to a protected branch. Runs started by hand never count
-  and never skip: use "Run pipeline" to get a full run.
+  job. The workflow, this script and rust-toolchain.toml always count, so a change to what a job
+  does or to the pinned toolchain runs everything again.
+- It ran for a pull request, or for a push to a protected branch. Runs started by hand never count
+  and never skip: use "Run workflow" to get a full run.
 - It ran on this runner, after the newest change to the tools it uses, in the last MAX_AGE_DAYS.
 - It did the work itself. A job that stopped early because of an older pass does not count, or such
   jobs could vouch for each other for ever.
 
-GitLab cannot see a change to the runner's settings or to the project's CI/CD variables. After one
-of those, use "Run pipeline" as well.
+Gitea cannot see a change to the runner's settings or to the repository's Actions variables and
+secrets. After one of those, use "Run workflow" as well.
 """
 
 from __future__ import annotations
@@ -51,13 +51,14 @@ RUN_THE_JOB = 1
 
 MAX_AGE_DAYS = 7
 # A job that did the work took at least this many seconds; the shortest one on record took 157. A job
-# that stops early takes its checkout (34 s at most so far) plus this script, which .gitlab-ci.yml
+# that stops early takes its checkout (34 s at most so far) plus this script, which the workflow
 # stops after 45 s.
 SHORTEST_REAL_RUN = 120
-# How far to look: commits in the history, and how many of those to ask GitLab about.
+# How far to look: commits in the history, and how many of those to ask Gitea about.
 MAX_COMMITS = 100
 MAX_LOOKUPS = 8
-PROTECTED_BRANCHES = ("main", "nightly")
+WORKFLOW = "ci.yml"
+PROTECTED_BRANCHES = ("refs/heads/main", "refs/heads/nightly")
 
 # Files no job reads. A path that ends in "/" covers the whole folder.
 # Anything not listed counts as read, so a new file or folder is safe by default.
@@ -65,7 +66,8 @@ DOCUMENTS = (
     ".dockerignore",
     ".env.example",
     ".github/",
-    ".gitlab/",
+    ".gitea/issue_template/",
+    ".gitea/pull_request_template.md",
     "AGENTS.md",
     "ARCHITECTURE.md",
     "CHANGELOG.md",
@@ -168,21 +170,19 @@ def tools_changed_at(job: str) -> datetime:
     return datetime.fromtimestamp(max(file.stat().st_ctime for file in files), timezone.utc)
 
 
-def counts(pipeline: dict) -> bool:
-    source = pipeline["source"]
-    return source == "merge_request_event" or (
-        source == "push" and pipeline["ref"] in PROTECTED_BRANCHES
+def counts(event: str, path: str) -> bool:
+    """`path` is the workflow and what it ran for, such as "ci.yml@refs/pull/1/head"."""
+    workflow, _, ref = path.partition("@")
+    return workflow == WORKFLOW and (
+        event == "pull_request" or (event == "push" and ref in PROTECTED_BRANCHES)
     )
 
 
-def passed(entry: dict, job: str, runner: int, not_before: datetime) -> bool:
-    return (
-        entry["name"] == job
-        and entry["status"] == "success"
-        and (entry["duration"] or 0) >= SHORTEST_REAL_RUN
-        and (entry["runner"] or {}).get("id") == runner
-        and datetime.fromisoformat(entry["started_at"]) > not_before
-    )
+def passed(entry: dict, job: str, runner: str, not_before: datetime) -> bool:
+    if (entry["name"], entry["conclusion"], entry["runner_name"]) != (job, "success", runner):
+        return False
+    started, ended = (datetime.fromisoformat(entry[key]) for key in ("started_at", "completed_at"))
+    return started > not_before and (ended - started).total_seconds() >= SHORTEST_REAL_RUN
 
 
 def find_pass(
@@ -190,43 +190,45 @@ def find_pass(
     commits: Iterable[str],
     fetch: Callable[..., list[dict]],
     *,
-    this_pipeline: int,
-    runner: int,
+    this_run: int,
+    runner: str,
     not_before: datetime,
 ) -> dict:
-    """The earlier job that proves this one, as GitLab describes it."""
+    """The earlier job that proves this one, as Gitea describes it."""
     for commit in list(commits)[:MAX_LOOKUPS]:
-        for pipeline in fetch("pipelines", sha=commit):
-            if pipeline["id"] == this_pipeline or pipeline["sha"] != commit or not counts(pipeline):
+        for run in fetch("runs", head_sha=commit):
+            if run["id"] == this_run or run["head_sha"] != commit:
                 continue
-            for entry in fetch(f"pipelines/{int(pipeline['id'])}/jobs"):
+            if not counts(run["event"], run["path"]):
+                continue
+            for entry in fetch(f"runs/{int(run['id'])}/jobs"):
                 if passed(entry, job, runner, not_before):
                     return entry
     raise Unproven("no earlier pass on the same files")
 
 
-def fetch_from_gitlab(path: str, **query: str) -> list[dict]:
+def fetch_from_gitea(path: str, **query: str) -> list[dict]:
     env = os.environ
-    url = f"{env['CI_API_V4_URL']}/projects/{int(env['CI_PROJECT_ID'])}/{path}?" + (
-        urllib.parse.urlencode({**query, "per_page": "100"})
+    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/{path}?" + (
+        urllib.parse.urlencode({**query, "limit": "50"})
     )
     request = urllib.request.Request(url)
-    # "Unredirected": the token is never passed on if GitLab answers with a redirect.
-    request.add_unredirected_header("JOB-TOKEN", env["CI_JOB_TOKEN"])
+    # "Unredirected": the token is never passed on if Gitea answers with a redirect.
+    request.add_unredirected_header("Authorization", f"token {env['GITEA_TOKEN']}")
     with urllib.request.urlopen(request, timeout=10) as response:
-        return json.load(response)
+        return json.load(response)["jobs" if path.endswith("/jobs") else "workflow_runs"]
 
 
-def refusals(pipeline: int, commit: str) -> list[str]:
-    """What GitLab does not let this job read.
+def refusals(run: int, commit: str) -> list[str]:
+    """What Gitea does not let this job read.
 
-    Asked first, because the search below only reads a job list when it finds an older pipeline.
+    Asked first, because the search below only reads a job list when it finds an older run.
     Without this, a missing permission could look like "no earlier pass" for a long time.
     """
     problems = []
-    for path, query in (("pipelines", {"sha": commit}), (f"pipelines/{pipeline}/jobs", {})):
+    for path, query in (("runs", {"head_sha": commit}), (f"runs/{run}/jobs", {})):
         try:
-            fetch_from_gitlab(path, **query)
+            fetch_from_gitea(path, **query)
         except urllib.error.HTTPError as err:
             answer = err.read(300).decode(errors="replace")
             problems.append(f"{path} gave {err.code} {answer}")
@@ -237,19 +239,19 @@ def check(job: str) -> dict:
     env = os.environ
     if job not in NOT_READ:
         raise Unproven("this job always runs")
-    if not counts({"source": env["CI_PIPELINE_SOURCE"], "ref": env["CI_COMMIT_REF_NAME"]}):
-        raise Unproven("this pipeline was started by hand")
-    if problems := refusals(int(env["CI_PIPELINE_ID"]), env["CI_COMMIT_SHA"]):
-        raise Unproven("GitLab refused to answer: " + "; ".join(problems))
+    if not counts(env["GITHUB_EVENT_NAME"], f"{WORKFLOW}@{env['GITHUB_REF']}"):
+        raise Unproven("this run was started by hand")
+    if problems := refusals(int(env["GITHUB_RUN_ID"]), env["GITHUB_SHA"]):
+        raise Unproven("Gitea refused to answer: " + "; ".join(problems))
     oldest = datetime.now(timezone.utc) - timedelta(days=MAX_AGE_DAYS)
 
     def earlier_pass(name: str) -> dict:
         return find_pass(
             name,
             commits_with_same_files(name),
-            fetch_from_gitlab,
-            this_pipeline=int(env["CI_PIPELINE_ID"]),
-            runner=int(env["CI_RUNNER_ID"]),
+            fetch_from_gitea,
+            this_run=int(env["GITHUB_RUN_ID"]),
+            runner=env["RUNNER_NAME"],
             not_before=max(oldest, tools_changed_at(name)),
         )
 
@@ -282,12 +284,12 @@ def main(argv: list[str] | None = None) -> int:
         problem = f"{type(err).__name__}: {err}"
         print(f"Running {args.job}: could not look for an earlier pass ({problem}).")
         return RUN_THE_JOB
-    print(f"{args.job} already passed on the same files: {earlier['web_url']}")
+    print(f"{args.job} already passed on the same files: {earlier['html_url']}")
     return ALREADY_PASSED
 
 
 class FingerprintTest(unittest.TestCase):
-    BASE = {"crates/a.rs": "1", "docs/a.md": "1", "e2e/a.ts": "1", ".gitlab-ci.yml": "1"}
+    BASE = {"crates/a.rs": "1", "docs/a.md": "1", "e2e/a.ts": "1", ".gitea/workflows/ci.yml": "1"}
 
     def fingerprint(self, job: str, **changed: str | None) -> str:
         files = {**self.BASE, **{path: blob for path, blob in changed.items() if blob}}
@@ -303,7 +305,14 @@ class FingerprintTest(unittest.TestCase):
         for job in NOT_READ:
             self.assertTrue(self.same(job, **{"docs/a.md": "2"}), job)
             self.assertTrue(self.same(job, **{"docs/a.md": None, "docs/new/b.md": "1"}), job)
-            for path in ("crates/a.rs", ".gitlab-ci.yml", "new/file", "docs.rs", "x/README.md"):
+            for path in (
+                "crates/a.rs",
+                ".gitea/workflows/ci.yml",
+                ".gitea/workflows/new.yml",
+                "new/file",
+                "docs.rs",
+                "x/README.md",
+            ):
                 self.assertFalse(self.same(job, **{path: "2"}), f"{job} {path}")
             self.assertFalse(self.same(job, **{"crates/a.rs": None}), job)
 
@@ -313,11 +322,12 @@ class FingerprintTest(unittest.TestCase):
 
     def test_what_defines_a_job_always_counts(self) -> None:
         for job in NOT_READ:
-            for path in (".gitlab-ci.yml", "scripts/ci_reuse.py", "rust-toolchain.toml"):
+            for path in (".gitea/workflows/ci.yml", "scripts/ci_reuse.py", "rust-toolchain.toml"):
                 self.assertTrue(is_read(path, job), f"{job} {path}")
 
     def test_a_job_that_stops_early_is_never_taken_for_a_real_run(self) -> None:
-        ci = (Path(__file__).resolve().parents[1] / ".gitlab-ci.yml").read_text(encoding="utf-8")
+        workflows = Path(__file__).resolve().parents[1] / ".gitea/workflows"
+        ci = (workflows / WORKFLOW).read_text(encoding="utf-8")
         limits = re.findall(r"timeout (\d+) python3 scripts/ci_reuse\.py", ci)
         self.assertEqual(len(limits), 1)
         self.assertLessEqual(int(limits[0]) + 60, SHORTEST_REAL_RUN)
@@ -342,61 +352,60 @@ class FingerprintTest(unittest.TestCase):
 
 class FindPassTest(unittest.TestCase):
     SINCE = datetime(2026, 1, 2, tzinfo=timezone.utc)
-    PIPELINE = {
+    RUN = {
         "id": 7,
-        "sha": "aaa",
-        "source": "merge_request_event",
-        "ref": "refs/merge-requests/1/head",
+        "head_sha": "aaa",
+        "event": "pull_request",
+        "path": "ci.yml@refs/pull/1/head",
     }
     JOB = {
         "name": "lint-and-test",
-        "status": "success",
-        "started_at": "2026-01-03T00:00:00.000Z",
-        "duration": 600.5,
-        "runner": {"id": 5},
-        "web_url": "https://gitlab.example/job",
+        "conclusion": "success",
+        "started_at": "2026-01-03T00:00:00Z",
+        "completed_at": "2026-01-03T00:10:00Z",
+        "runner_name": "this",
+        "html_url": "https://gitea.example/job",
     }
 
-    def proven(self, pipeline: dict | None = None, job: dict | None = None) -> bool:
+    def proven(self, run: dict | None = None, job: dict | None = None) -> bool:
         def fetch(path: str, **query: str) -> list[dict]:
-            if path == "pipelines":
-                return [{**self.PIPELINE, **(pipeline or {})}]
+            if path == "runs":
+                return [{**self.RUN, **(run or {})}]
             return [{**self.JOB, **(job or {})}]
 
         try:
             find_pass(
-                "lint-and-test", ["aaa"], fetch, this_pipeline=9, runner=5, not_before=self.SINCE
+                "lint-and-test", ["aaa"], fetch, this_run=9, runner="this", not_before=self.SINCE
             )
         except Unproven:
             return False
         return True
 
-    def test_a_pass_for_a_merge_request_or_a_protected_branch_counts(self) -> None:
+    def test_a_pass_for_a_pull_request_or_a_protected_branch_counts(self) -> None:
         self.assertTrue(self.proven())
-        self.assertTrue(self.proven({"source": "push", "ref": "nightly"}))
+        self.assertTrue(self.proven({"event": "push", "path": "ci.yml@refs/heads/nightly"}))
 
-    def test_other_pipelines_do_not_count(self) -> None:
-        for pipeline in (
+    def test_other_runs_do_not_count(self) -> None:
+        for run in (
             {"id": 9},  # this one
-            {"sha": "bbb"},
-            {"source": "push", "ref": "some-branch"},
-            {"source": "web", "ref": "nightly"},
-            {"source": "api", "ref": "nightly"},
+            {"head_sha": "bbb"},
+            {"path": "other.yml@refs/pull/1/head"},
+            {"event": "push", "path": "ci.yml@refs/heads/some-branch"},
+            {"event": "push", "path": "ci.yml@refs/tags/nightly"},
+            {"event": "workflow_dispatch", "path": "ci.yml@refs/heads/nightly"},
         ):
-            self.assertFalse(self.proven(pipeline), pipeline)
+            self.assertFalse(self.proven(run), run)
 
     def test_other_jobs_do_not_count(self) -> None:
         for job in (
             {"name": "wasm-and-dist"},
-            {"status": "failed"},
-            {"status": "canceled"},
-            {"status": "running"},
-            {"runner": {"id": 6}},
-            {"runner": None},
-            {"duration": 9.5},  # stopped early itself
-            {"duration": 80},  # the same on a busy machine
-            {"duration": None},
-            {"started_at": "2026-01-01T00:00:00.000Z"},  # before the tools changed
+            {"conclusion": "failure"},
+            {"conclusion": "cancelled"},
+            {"conclusion": None, "completed_at": None},  # still running
+            {"runner_name": "other"},
+            {"completed_at": "2026-01-03T00:00:09Z"},  # stopped early itself
+            {"completed_at": "2026-01-03T00:01:20Z"},  # the same on a busy machine
+            {"started_at": "2026-01-01T00:00:00Z"},  # before the tools changed
         ):
             self.assertFalse(self.proven(job=job), job)
 
@@ -404,7 +413,7 @@ class FindPassTest(unittest.TestCase):
         fetch = mock.Mock(return_value=[])
         with self.assertRaises(Unproven):
             find_pass(
-                "lint-and-test", ["c"] * 50, fetch, this_pipeline=9, runner=5, not_before=self.SINCE
+                "lint-and-test", ["c"] * 50, fetch, this_run=9, runner="this", not_before=self.SINCE
             )
         self.assertEqual(fetch.call_count, MAX_LOOKUPS)
 
@@ -439,14 +448,14 @@ class InstalledBrowsersTest(unittest.TestCase):
 
 
 class CommandTest(unittest.TestCase):
-    """Runs the whole command in a small repository, with GitLab's answers made up."""
+    """Runs the whole command in a small repository, with Gitea's answers made up."""
 
     ENV = {
-        "CI_PIPELINE_SOURCE": "push",
-        "CI_COMMIT_REF_NAME": "nightly",
-        "CI_PIPELINE_ID": "9",
-        "CI_COMMIT_SHA": "bbb",
-        "CI_RUNNER_ID": "5",
+        "GITHUB_EVENT_NAME": "push",
+        "GITHUB_REF": "refs/heads/nightly",
+        "GITHUB_RUN_ID": "9",
+        "GITHUB_SHA": "bbb",
+        "RUNNER_NAME": "this",
         "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_AUTHOR_NAME": "t",
         "GIT_AUTHOR_EMAIL": "t@example.com",
@@ -468,7 +477,7 @@ class CommandTest(unittest.TestCase):
         git("init", "--quiet")
         self.tested = self.commit("code.rs", "1")
         self.passed_jobs = ["lint-and-test", "wasm-and-dist", "browser-smoke"]
-        self.enterContext(mock.patch(f"{__name__}.fetch_from_gitlab", self.gitlab))
+        self.enterContext(mock.patch(f"{__name__}.fetch_from_gitea", self.gitea))
 
     def commit(self, path: str, text: str) -> str:
         Path(path).parent.mkdir(exist_ok=True)
@@ -477,12 +486,16 @@ class CommandTest(unittest.TestCase):
         git("commit", "--quiet", "--message", "x")
         return git("rev-parse", "HEAD").decode().strip()
 
-    def gitlab(self, path: str, **query: str) -> list[dict]:
-        if path == "pipelines":
-            known = {**FindPassTest.PIPELINE, "sha": self.tested}
-            return [known] if query["sha"] == self.tested else []
-        now = datetime.now(timezone.utc).isoformat()
-        return [{**FindPassTest.JOB, "name": job, "started_at": now} for job in self.passed_jobs]
+    def gitea(self, path: str, **query: str) -> list[dict]:
+        if path == "runs":
+            known = {**FindPassTest.RUN, "head_sha": self.tested}
+            return [known] if query["head_sha"] == self.tested else []
+        now = datetime.now(timezone.utc)
+        times = {
+            "started_at": (now - timedelta(minutes=10)).isoformat(),
+            "completed_at": now.isoformat(),
+        }
+        return [{**FindPassTest.JOB, "name": job, **times} for job in self.passed_jobs]
 
     def run_for(self, job: str) -> tuple[int, str]:
         with contextlib.redirect_stdout(io.StringIO()) as output:
@@ -493,7 +506,7 @@ class CommandTest(unittest.TestCase):
         for job in NOT_READ:
             code, output = self.run_for(job)
             self.assertEqual(code, ALREADY_PASSED, output)
-            self.assertIn("https://gitlab.example/job", output)
+            self.assertIn("https://gitea.example/job", output)
 
     def test_changed_files_run(self) -> None:
         self.commit("code.rs", "2")
@@ -512,8 +525,8 @@ class CommandTest(unittest.TestCase):
         self.assertIn("browser-smoke needs its files", output)
         self.assertEqual(self.run_for("lint-and-test")[0], ALREADY_PASSED)
 
-    def test_a_pipeline_started_by_hand_runs_everything(self) -> None:
-        with mock.patch.dict(os.environ, {"CI_PIPELINE_SOURCE": "web"}):
+    def test_a_run_started_by_hand_runs_everything(self) -> None:
+        with mock.patch.dict(os.environ, {"GITHUB_EVENT_NAME": "workflow_dispatch"}):
             self.assertEqual(self.run_for("lint-and-test")[0], RUN_THE_JOB)
 
     def test_jobs_that_are_not_listed_always_run(self) -> None:
@@ -523,19 +536,19 @@ class CommandTest(unittest.TestCase):
         def refuse(path: str, **query: str) -> list[dict]:
             raise urllib.error.HTTPError(path, 403, "Forbidden", {}, io.BytesIO(b"no permission"))
 
-        with mock.patch(f"{__name__}.fetch_from_gitlab", refuse):
+        with mock.patch(f"{__name__}.fetch_from_gitea", refuse):
             code, output = self.run_for("lint-and-test")
         self.assertEqual(code, RUN_THE_JOB)
-        self.assertIn("pipelines gave 403 no permission", output)
-        self.assertIn("pipelines/9/jobs gave 403 no permission", output)
+        self.assertIn("runs gave 403 no permission", output)
+        self.assertIn("runs/9/jobs gave 403 no permission", output)
 
     def test_any_error_runs_the_job(self) -> None:
-        with mock.patch(f"{__name__}.fetch_from_gitlab", side_effect=OSError("no network")):
+        with mock.patch(f"{__name__}.fetch_from_gitea", side_effect=OSError("no network")):
             code, output = self.run_for("lint-and-test")
         self.assertEqual(code, RUN_THE_JOB)
         self.assertIn("no network", output)
         with mock.patch.dict(os.environ):
-            del os.environ["CI_RUNNER_ID"]
+            del os.environ["RUNNER_NAME"]
             self.assertEqual(self.run_for("lint-and-test")[0], RUN_THE_JOB)
 
 

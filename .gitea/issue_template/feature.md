@@ -1,3 +1,9 @@
+---
+name: Feature
+about: Suggest an improvement
+labels: [feature]
+---
+
 ## Problem / Motivation
 <!-- What need does this address? -->
 
@@ -6,5 +12,3 @@
 
 ## Acceptance Criteria
 - [ ] 
-
-/label ~feature
