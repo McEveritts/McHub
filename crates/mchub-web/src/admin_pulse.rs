@@ -153,6 +153,7 @@ fn audit_action_label(slug: &str) -> String {
         "announcement_created" => "Published announcement".to_string(),
         "announcement_deleted" => "Removed announcement".to_string(),
         "tube_account_signed_in" => "YouTube account signed in".to_string(),
+        "tube_account_refreshed" => "YouTube account refreshed".to_string(),
         "tube_account_removed" => "YouTube account removed".to_string(),
         "music_canary_run" => "Music canary run".to_string(),
         "music_cache_purged" => "Music cache purged".to_string(),

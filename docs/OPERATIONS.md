@@ -164,6 +164,7 @@ McHub asks YouTube for every video and song with one YouTube account that an adm
 - Videos that are already loaded keep playing for a while after the account is removed or signed out.
 - McHub doesn't report what people watch to YouTube, and everyone's history, likes and subscriptions stay in McHub.
 - If YouTube reports a device-bound session (`IS_DBSC`, typical of Chrome on Windows), Admin Operations shows a **Device-bound** badge because those cookies can expire quickly when copied to a server. Signing in from a Linux browser avoids device-bound sessions.
+- **Optional on-demand cookie keeper (`TUBE_ACCOUNT_KEEPER_SOCKET`):** On Linux, you can point `TUBE_ACCOUNT_KEEPER_SOCKET` at a local systemd Unix socket (for example `/run/mchub-youtube-keeper.sock`, mode `0660`, group `mchub`) backed by an isolated browser profile that you sign into manually. McHub never contacts the keeper automatically while no account is configured; an admin opts in by clicking **Use keeper's account** under **Admin Operations → Pulse → YouTube Engine** (which sends `read\n` to read the closed profile without starting a browser). Only if YouTube later signs out that account does McHub ask the keeper once (`read\n`, then at most one `renew\n`), refusing to switch to a different account or resurrect an account an admin removed, and alerting admins if recovery fails.
 
 #### PO-token provider
 Videos played with the YouTube account don't use PO tokens, so a provider currently makes no difference to playback. Set `TUBE_POT_PROVIDER_URL=` (empty) to save its memory.
@@ -203,6 +204,7 @@ Open **Admin Operations → Pulse → YouTube Engine** (or scrape `GET /api/hub/
 | `DEARROW_API_URL` | DeArrow API base URL. | `https://sponsor.ajay.app` | No |
 | `TUBE_ARCHIVE_DIR` | Folder for **Save to Jellyfin**. Unset = the feature is off, unless `TUBE_ARCHIVE_HOOK_CMD` is set. See below. | — (disabled) | No |
 | `TUBE_ARCHIVE_HOOK_CMD` | Command that saves the video instead of the built-in downloader. See below. | — | No |
+| `TUBE_ACCOUNT_KEEPER_SOCKET` | Optional Unix socket path for an external on-demand YouTube cookie keeper (e.g. `/run/mchub-youtube-keeper.sock`). Never contacted automatically while no account is configured. | — (disabled) | No |
 
 #### Stream Limits (`TUBE_STREAMS_*`)
 A request over any of the three limits waits up to 4 seconds for a free slot, then gets `503` with `Retry-After: 2`. One playing video can use more than one slot, and **Save to Jellyfin** downloads use slots too. `mchub_tube_active_streams` in `/metrics` shows how many are in use.

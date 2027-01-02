@@ -1,7 +1,9 @@
 //! Keeps the connection to YouTube ready, so that the first video after a quiet night starts as
-//! fast as any other, and alerts admins if YouTube signs the shared account out.
+//! fast as any other, recovers a signed-out account via the optional keeper socket once, and
+//! alerts admins at most once per dead session if recovery is unconfigured or fails.
 
 use crate::state::AppState;
+use crate::tube::keeper::KeeperRecoveryOutcome;
 use crate::webhooks::{self, AlertEvent};
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,8 +37,9 @@ pub fn clear_signed_out_alert(state: &AppState) {
         .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// If the shared YouTube account is signed out, enqueues at most one admin alert per dead session
-/// (keyed by its opaque cookie fingerprint so each outage notifies once, even after delivery).
+/// If the shared YouTube account is signed out, tries recovery through the optional Unix-socket
+/// keeper (never touching a `Missing` account), and enqueues at most one admin alert per dead
+/// session if the keeper is unconfigured or cannot recover the session.
 pub async fn handle_signed_out_if_needed(state: &Arc<AppState>) {
     let Some(account) = state.tube.engine.account() else {
         return;
@@ -45,17 +48,57 @@ pub async fn handle_signed_out_if_needed(state: &Arc<AppState>) {
         clear_signed_out_alert(state);
         return;
     };
-    if !claim_signed_out_alert(state, &fingerprint) {
-        return;
+    match state
+        .tube
+        .keeper
+        .try_recover_signed_out(
+            &state.tube.engine,
+            &state.tube.youtube_account,
+            &fingerprint,
+        )
+        .await
+    {
+        KeeperRecoveryOutcome::Recovered => {
+            clear_signed_out_alert(state);
+            let db = state.db.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = db.record_audit(
+                    None,
+                    "tube_account_refreshed",
+                    "tube",
+                    "account",
+                    "Refreshed McHub's YouTube account from the keeper",
+                    None,
+                );
+            })
+            .await;
+        }
+        KeeperRecoveryOutcome::Aborted | KeeperRecoveryOutcome::AlreadyAttempted => {}
+        KeeperRecoveryOutcome::NotConfigured => {
+            if claim_signed_out_alert(state, &fingerprint) {
+                webhooks::enqueue_and_dispatch(
+                    Arc::clone(state),
+                    AlertEvent::YouTubeAccountSignedOut {
+                        fingerprint,
+                        detail: None,
+                    },
+                )
+                .await;
+            }
+        }
+        KeeperRecoveryOutcome::Failed(reason) => {
+            if claim_signed_out_alert(state, &fingerprint) {
+                webhooks::enqueue_and_dispatch(
+                    Arc::clone(state),
+                    AlertEvent::YouTubeAccountSignedOut {
+                        fingerprint,
+                        detail: Some(reason),
+                    },
+                )
+                .await;
+            }
+        }
     }
-    webhooks::enqueue_and_dispatch(
-        Arc::clone(state),
-        AlertEvent::YouTubeAccountSignedOut {
-            fingerprint,
-            detail: None,
-        },
-    )
-    .await;
 }
 
 /// Runs until shutdown, the first round right away.

@@ -15,6 +15,7 @@ use super::extras::ExtrasFlights;
 use super::for_you::ForYouCache;
 use super::hls::HlsHub;
 use super::images::ImageProxy;
+use super::keeper::TubeAccountKeeper;
 use super::live::LiveHub;
 use super::media_cache::{MediaCache, MediaFetchError};
 use super::pages::TubePages;
@@ -770,6 +771,7 @@ pub struct TubeService {
     pub pages: TubePages,
     pub account: TubeAccountStore,
     pub youtube_account: YouTubeAccountStore,
+    pub keeper: TubeAccountKeeper,
     /// Wakes `tube::upkeep` as soon as YouTube signs the shared account out.
     pub signed_out_notify: Arc<tokio::sync::Notify>,
     /// Opaque fingerprint of the dead session already alerted, preventing repeated alerts on
@@ -955,6 +957,7 @@ impl TubeService {
             pages: TubePages::default(),
             account: TubeAccountStore::new(db.clone(), crypto.clone()),
             youtube_account,
+            keeper: TubeAccountKeeper::new(tube_cfg.account_keeper_socket.clone()),
             signed_out_notify,
             last_signed_out_alert_fp: Mutex::new(None),
             sponsorblock: SponsorBlockClient::from_config(http.clone(), tube_cfg),

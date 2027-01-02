@@ -401,3 +401,220 @@ async fn signed_out_account_queues_one_alert_per_dead_session() {
     }
     assert_eq!(delivered.load(Ordering::SeqCst), 2);
 }
+
+#[cfg(unix)]
+mod keeper_tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    const KEEPER_ACCOUNT: &str = "/api/hub/admin/tube/account/keeper";
+    const REFRESHED_COOKIES: &str = "SAPISID=first/secret; LOGIN_INFO=AFmmF2s:refreshed";
+
+    struct MockKeeper {
+        path: std::path::PathBuf,
+        seen: Arc<Mutex<Vec<String>>>,
+        replies: Arc<Mutex<VecDeque<Value>>>,
+    }
+
+    impl MockKeeper {
+        fn start(dir: &Path) -> Self {
+            let path = dir.join("keeper.sock");
+            let listener = UnixListener::bind(&path).unwrap();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let replies: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
+            let seen_bg = Arc::clone(&seen);
+            let replies_bg = Arc::clone(&replies);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let seen_bg = Arc::clone(&seen_bg);
+                    let replies_bg = Arc::clone(&replies_bg);
+                    tokio::spawn(async move {
+                        let (reader, mut writer) = stream.into_split();
+                        let mut line = String::new();
+                        let mut reader = BufReader::new(reader);
+                        let _ = reader.read_line(&mut line).await;
+                        seen_bg.lock().unwrap().push(line.trim().to_string());
+                        let reply = replies_bg.lock().unwrap().pop_front().unwrap_or_else(
+                            || json!({"ok": false, "code": "error", "message": "no mock reply"}),
+                        );
+                        let payload = format!("{reply}\n");
+                        let _ = writer.write_all(payload.as_bytes()).await;
+                        let _ = writer.shutdown().await;
+                    });
+                }
+            });
+            Self {
+                path,
+                seen,
+                replies,
+            }
+        }
+
+        fn push(&self, reply: Value) {
+            self.replies.lock().unwrap().push_back(reply);
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_account_never_touches_keeper_and_admin_adopt_uses_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = MockKeeper::start(dir.path());
+        let socket = keeper.path.clone();
+
+        let server = spawn_server_with(dir.path(), move |cfg| {
+            cfg.tube.account_keeper_socket = Some(socket);
+        })
+        .await;
+
+        let (_, health) = server.ask(&server.admin, Method::GET, HEALTH, None).await;
+        assert_eq!(health["account"]["state"], "missing");
+        assert_eq!(health["account_keeper_configured"], true);
+
+        // Upkeep must NEVER touch the keeper while the account is missing.
+        mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+        assert!(keeper.commands().is_empty());
+
+        // Viewers cannot adopt the keeper account.
+        let (status, _) = server
+            .ask(&server.viewer, Method::POST, KEEPER_ACCOUNT, None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(keeper.commands().is_empty());
+
+        // Admin clicks "Use keeper's account": issues `read` only and signs McHub in.
+        server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+        keeper.push(json!({"ok": true, "cookies": COOKIES}));
+        let (status, health) = server
+            .ask(&server.admin, Method::POST, KEEPER_ACCOUNT, None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+        assert_eq!(health["account"]["state"], "signed_in");
+        assert_eq!(keeper.commands(), vec!["read"]);
+        assert!(server.stored().is_some());
+    }
+
+    #[tokio::test]
+    async fn signed_out_account_recovers_via_read_then_renew_and_stops_on_busy_or_other_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let keeper = MockKeeper::start(dir.path());
+        let socket = keeper.path.clone();
+
+        // 1. Seed initial signed-in account.
+        let server = spawn_server_with(dir.path(), move |cfg| {
+            cfg.tube.account_keeper_socket = Some(socket);
+            cfg.alert_ntfy_url = Some("http://127.0.0.1:1/mchub-test".to_string());
+        })
+        .await;
+        server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+        assert_eq!(server.sign_in(COOKIES).await.0, StatusCode::OK);
+
+        // 2. Restart and mark YouTube refusing cookies so the stored session becomes SignedOut.
+        let socket = keeper.path.clone();
+        let server = spawn_server_with(dir.path(), move |cfg| {
+            cfg.tube.account_keeper_socket = Some(socket);
+            cfg.alert_ntfy_url = Some("http://127.0.0.1:1/mchub-test".to_string());
+        })
+        .await;
+        assert_eq!(server.play().await.0, StatusCode::SERVICE_UNAVAILABLE);
+
+        // `read` returns refreshed cookies and YouTube accepts them -> recovers without `renew` or alert.
+        server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+        keeper.push(json!({"ok": true, "cookies": REFRESHED_COOKIES}));
+        mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+        assert_eq!(keeper.commands(), vec!["read"]);
+        let (_, health) = server.ask(&server.admin, Method::GET, HEALTH, None).await;
+        assert_eq!(health["account"]["state"], "signed_in");
+        assert_eq!(
+            server.state.db.alert_outbox_health().unwrap().pending_count,
+            0
+        );
+
+        // 3. Restart into SignedOut again: `read` reports signed_out -> falls back to one `renew`.
+        let socket = keeper.path.clone();
+        let server = spawn_server_with(dir.path(), move |cfg| {
+            cfg.tube.account_keeper_socket = Some(socket);
+            cfg.alert_ntfy_url = Some("http://127.0.0.1:1/mchub-test".to_string());
+        })
+        .await;
+        assert_eq!(server.play().await.0, StatusCode::SERVICE_UNAVAILABLE);
+        server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+        keeper.push(json!({"ok": false, "code": "signed_out", "message": "not signed in"}));
+        keeper.push(json!({"ok": true, "cookies": COOKIES}));
+        mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+        assert_eq!(keeper.commands(), vec!["read", "read", "renew"]);
+        let (_, health) = server.ask(&server.admin, Method::GET, HEALTH, None).await;
+        assert_eq!(health["account"]["state"], "signed_in");
+        assert_eq!(
+            server.state.db.alert_outbox_health().unwrap().pending_count,
+            0
+        );
+
+        // 4. Temporary `busy` on `read`: alerts once, does not launch `renew`, and recovers on a
+        //    later `read` tick once the login window closes.
+        let socket = keeper.path.clone();
+        let server = spawn_server_with(dir.path(), move |cfg| {
+            cfg.tube.account_keeper_socket = Some(socket);
+            cfg.alert_ntfy_url = Some("http://127.0.0.1:1/mchub-test".to_string());
+        })
+        .await;
+        assert_eq!(server.play().await.0, StatusCode::SERVICE_UNAVAILABLE);
+        keeper.push(json!({"ok": false, "code": "busy", "message": "login window open"}));
+        mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+        assert_eq!(keeper.commands(), vec!["read", "read", "renew", "read"]);
+        let (_, health) = server.ask(&server.admin, Method::GET, HEALTH, None).await;
+        assert_eq!(health["account"]["state"], "signed_out");
+        assert_eq!(health["account_keeper_error"], "login window open");
+        assert_eq!(
+            server.state.db.alert_outbox_health().unwrap().pending_count,
+            1
+        );
+
+        // Next tick after the login window closes recovers cleanly via `read` without `renew`.
+        server.youtube.accepts_cookies.store(true, Ordering::SeqCst);
+        keeper.push(json!({"ok": true, "cookies": REFRESHED_COOKIES}));
+        mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+        assert_eq!(
+            keeper.commands(),
+            vec!["read", "read", "renew", "read", "read"]
+        );
+        let (_, health) = server.ask(&server.admin, Method::GET, HEALTH, None).await;
+        assert_eq!(health["account"]["state"], "signed_in");
+        assert!(health.get("account_keeper_error").is_none());
+
+        // 5. Definitive `no_profile` failure stops retrying on subsequent ticks.
+        let socket = keeper.path.clone();
+        let server = spawn_server_with(dir.path(), move |cfg| {
+            cfg.tube.account_keeper_socket = Some(socket);
+            cfg.alert_ntfy_url = Some("http://127.0.0.1:1/mchub-test".to_string());
+        })
+        .await;
+        assert_eq!(server.play().await.0, StatusCode::SERVICE_UNAVAILABLE);
+        keeper.push(json!({"ok": false, "code": "no_profile", "message": "run login first"}));
+        mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+        mchub_server::tube::upkeep::handle_signed_out_if_needed(&server.state).await;
+        assert_eq!(
+            keeper.commands(),
+            vec!["read", "read", "renew", "read", "read", "read"]
+        );
+        let (_, health) = server.ask(&server.admin, Method::GET, HEALTH, None).await;
+        assert_eq!(health["account"]["state"], "signed_out");
+        assert_eq!(health["account_keeper_error"], "run login first");
+    }
+
+    #[tokio::test]
+    async fn unconfigured_keeper_endpoint_returns_service_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = spawn_server(dir.path()).await;
+        let (status, body) = server
+            .ask(&server.admin, Method::POST, KEEPER_ACCOUNT, None)
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "tube_keeper_unconfigured");
+    }
+}

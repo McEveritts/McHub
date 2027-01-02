@@ -140,6 +140,7 @@ mod tests {
         StoredAccount {
             cookies: COOKIES.into(),
             added_at: chrono::Utc::now(),
+            user_session_id: None,
         }
     }
 

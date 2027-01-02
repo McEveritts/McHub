@@ -3,6 +3,8 @@
 //! Module map:
 //! - [`cache`]: ephemeral `tube-cache.sqlite` (player/JS/feed caches) + bounded thumbnail disk cache.
 //! - [`youtube_account`]: the one YouTube account the whole instance asks for videos with.
+//! - [`keeper`]: optional local Unix-socket client for refreshing that account from a dedicated
+//!   browser profile on demand.
 //! - [`account`]: per-user state in `mchub.sqlite` (subscriptions, groups, history, playlists, prefs).
 //! - [`sponsorblock`]: privacy-preserving SponsorBlock lookups, votes and submissions.
 //! - [`dearrow`]: DeArrow titles/thumbnails and Return YouTube Dislike counts.
@@ -51,6 +53,7 @@ pub mod for_you;
 pub mod hls;
 pub mod images;
 pub mod import_review;
+pub mod keeper;
 pub mod live;
 pub mod media_cache;
 pub mod pages;
